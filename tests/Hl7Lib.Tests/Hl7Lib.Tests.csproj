@@ -5,9 +5,9 @@
     <NoWarn>$(NoWarn);CA1707;CA2007;CA1861;CA1515;CA1307;CA1305;CA1062;CA1849;CA1859;CA1825;CA2201</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
-    <PackageReference Include="xunit.v3" Version="4.0.4" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="xunit.runner.visualstudio" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Hl7Lib\Hl7Lib.csproj" />

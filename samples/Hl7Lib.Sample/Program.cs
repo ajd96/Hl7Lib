@@ -1,8 +1,11 @@
 // Hl7Lib walkthrough. Run with:  dotnet run --project samples/Hl7Lib.Sample
 // Everything is written under a temporary folder, which is printed at the end.
 using Hl7Lib;
+using Hl7Lib.Anonymization;
+using Hl7Lib.Audit;
 using Hl7Lib.Output;
 using Hl7Lib.Processing;
+using Hl7Lib.Retention;
 using Hl7Lib.Sources;
 using Hl7Lib.Transfer;
 using Hl7Lib.Validation;
@@ -86,5 +89,28 @@ Console.WriteLine($"5. {single} -> {single.SingleFile}");
 var transfer = new Hl7FileTransfer(new TransferOptions { OverwritePolicy = OverwritePolicy.Overwrite });
 var report = await transfer.TransferFolderAsync(Path.Combine(root, "out"), [Path.Combine(root, "server-c")]);
 Console.WriteLine($"6. {report}");
+
+// 7. Anonymised test data, with an audit trail -------------------------------------------------
+using (var audit = new JsonLinesAuditSink(Path.Combine(root, "audit")))
+{
+    var anonymizer = new Hl7Anonymizer(new Hl7AnonymizerOptions { Key = Hl7Anonymizer.CreateKey() });
+    var anonymised = await new Hl7Pipeline(new()
+    {
+        Audit = audit,
+        Output = new() { Mode = OutputMode.FilePerMessage, Directory = Path.Combine(root, "test-data") },
+    }).RunAsync(Hl7Source.FromStrings([Adt(1)]), anonymizer.Anonymize);
+    Console.WriteLine($"7. {anonymised}, audit run {anonymised.RunId}");
+    Console.WriteLine($"   before: {Adt(1).Split('\r').First(l => l.StartsWith("PID", StringComparison.Ordinal))}");
+    Console.WriteLine($"   after:  {anonymised.Messages[0].Message!.GetSegment("PID")}");
+}
+
+// 8. Retention clean-up (dry run: files here are new, so nothing is old enough) -----------------
+var retention = new Hl7RetentionCleaner(new RetentionOptions
+{
+    Directory = Path.Combine(root, "out"),
+    MaxAge = TimeSpan.FromDays(90),
+    DryRun = true,
+}).Run();
+Console.WriteLine($"8. {retention}");
 
 Console.WriteLine($"\nOutput folder: {root}");

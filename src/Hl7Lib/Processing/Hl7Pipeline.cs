@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
+using Hl7Lib.Audit;
 using Hl7Lib.Output;
 using Hl7Lib.Sources;
 using Hl7Lib.Transfer;
@@ -51,6 +52,7 @@ public sealed class Hl7Pipeline
         private readonly ConcurrentDictionary<long, Hl7MessageResult> _results = new();
         private readonly ConcurrentDictionary<string, byte> _fileNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly Stopwatch _clock = new();
+        private readonly AuditWriter _audit = new(options.Audit, AuditWriter.NewRunId());
         private Hl7FileTransfer? _transfer;
         private List<ITransferDestination>? _destinations;
         private SemaphoreSlim? _transferGate;
@@ -65,6 +67,12 @@ public sealed class Hl7Pipeline
             using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             string? singleFile = null;
             IReadOnlyList<TransferResult> singleFileTransfers = [];
+            _audit.Write(new Hl7AuditEvent
+            {
+                Type = Hl7AuditEventType.RunStarted,
+                SourceId = source.GetType().Name,
+                Detail = $"parallelism={options.MaxDegreeOfParallelism}; output={options.Output.Mode}; validation={options.Validation.Level}; onFailure={options.Validation.OnFailure}",
+            });
 
             if (options.Transfer.Destinations.Count > 0)
             {
@@ -107,7 +115,7 @@ public sealed class Hl7Pipeline
                 {
                     singleFile = await batch.CompleteAsync(ct).ConfigureAwait(false);
                     if (singleFile is not null && _transfer is not null)
-                        singleFileTransfers = await _transfer.SendToAllAsync(singleFile, string.Empty, _destinations!, ct).ConfigureAwait(false);
+                        singleFileTransfers = await _transfer.SendToAllAsync(singleFile, string.Empty, _destinations!, ct, _audit).ConfigureAwait(false);
                 }
             }
             finally
@@ -117,7 +125,15 @@ public sealed class Hl7Pipeline
             }
 
             var ordered = _results.OrderBy(r => r.Key).Select(r => r.Value).ToList();
-            return new Hl7ProcessingResult(ordered, singleFile, singleFileTransfers, _clock.Elapsed, _stopReason);
+            _audit.Write(new Hl7AuditEvent
+            {
+                Type = Hl7AuditEventType.RunCompleted,
+                Outcome = _stopReason is null ? (ct.IsCancellationRequested ? "Cancelled" : "Completed") : "Stopped",
+                File = singleFile,
+                Detail = _stopReason is null ? null : "Stopped early: see StopReason in the result.",
+                Counts = ordered.GroupBy(r => r.Status.ToString()).ToDictionary(g => g.Key, g => (long)g.Count()),
+            });
+            return new Hl7ProcessingResult(ordered, singleFile, singleFileTransfers, _clock.Elapsed, _stopReason, _audit.RunId, _audit.Failures);
         }
 
         private async Task<(Hl7MessageResult Result, Hl7Message? Message)> ProcessOneAsync(Hl7SourceItem item, long index, CancellationToken ct)
@@ -216,7 +232,7 @@ public sealed class Hl7Pipeline
                     await _transferGate!.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
-                        var transfers = await _transfer.SendToAllAsync(written, string.Empty, _destinations!, ct).ConfigureAwait(false);
+                        var transfers = await _transfer.SendToAllAsync(written, string.Empty, _destinations!, ct, _audit).ConfigureAwait(false);
                         result = result with { Transfers = transfers };
                         if (transfers.Any(t => t.Status == TransferStatus.Failed))
                         {
@@ -264,6 +280,7 @@ public sealed class Hl7Pipeline
             }
 
             _results[result.Index] = result;
+            if (_audit.Enabled) _audit.Write(AuditEventFor(result, message));
             long processed = Interlocked.Increment(ref _processed);
             long succeeded = result.Succeeded ? Interlocked.Increment(ref _succeeded) : Interlocked.Read(ref _succeeded);
             options.Progress?.Report(new Hl7Progress(processed, succeeded, processed - succeeded, _clock.Elapsed));
@@ -273,6 +290,48 @@ public sealed class Hl7Pipeline
                 RequestStop(stopCts, $"message '{result.SourceId}' failed validation");
             else if (!options.ContinueOnError && !result.Succeeded)
                 RequestStop(stopCts, $"message '{result.SourceId}' did not succeed ({result.Status})");
+        }
+
+        /// <summary>
+        /// Built from codes, names and paths only: <see cref="Hl7MessageResult.Error"/> is not used, because parser and
+        /// exception messages can quote message content.
+        /// </summary>
+        private static Hl7AuditEvent AuditEventFor(Hl7MessageResult result, Hl7Message? message)
+        {
+            string? controlId = null, messageType = null;
+            if (message is not null)
+            {
+                try
+                {
+                    controlId = message.ControlId;
+                    messageType = message.MessageType;
+                }
+                catch (Hl7Exception)
+                {
+                    // A malformed header: leave them out.
+                }
+            }
+            var codes = result.Validation?.Issues
+                .Where(i => i.Severity == ValidationSeverity.Error)
+                .Select(i => i.Code).Distinct().ToList();
+            string? detail = (result.Exception, result.HandlerException) switch
+            {
+                (not null, _) => result.Exception.GetType().Name,
+                (null, not null) => $"Result handler failed: {result.HandlerException.GetType().Name}",
+                _ => null,
+            };
+            return new Hl7AuditEvent
+            {
+                Type = Hl7AuditEventType.MessageProcessed,
+                Outcome = result.Status.ToString(),
+                Stage = result.Stage.ToString(),
+                SourceId = result.SourceId,
+                ControlId = controlId,
+                MessageType = messageType,
+                File = result.OutputFile,
+                IssueCodes = codes,
+                Detail = detail,
+            };
         }
 
         private void RequestStop(CancellationTokenSource stopCts, string reason)

@@ -7,4 +7,19 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
   </PropertyGroup>
+
+  <!-- Supply-chain protection. See "Supply-chain security" in README.md. -->
+  <PropertyGroup>
+    <!-- Record the exact version and content hash of every package, direct and indirect, in packages.lock.json. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- Release builds must match the lock files exactly: no silent upgrades, no changed packages. -->
+    <RestoreLockedMode Condition="'$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
+    <!-- Check every package, including indirect ones, against known vulnerabilities on each restore.
+         With TreatWarningsAsErrors, any known vulnerability fails the build. -->
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditLevel>low</NuGetAuditLevel>
+    <!-- Builds produce the same output from the same source. -->
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
 </Project>

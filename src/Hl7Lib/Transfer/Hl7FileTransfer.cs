@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
+using Hl7Lib.Audit;
 using Hl7Lib.Output;
 
 namespace Hl7Lib.Transfer;
@@ -79,6 +80,7 @@ public sealed class Hl7FileTransfer
         IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, bool disposeDestinations = true)
     {
         var sw = Stopwatch.StartNew();
+        var audit = new AuditWriter(_options.Audit, AuditWriter.NewRunId());
         var results = new ConcurrentBag<(long Order, TransferResult Result)>();
         try
         {
@@ -87,7 +89,7 @@ public sealed class Hl7FileTransfer
                 new ParallelOptions { MaxDegreeOfParallelism = _options.MaxConcurrentTransfers, CancellationToken = ct },
                 async (item, token) =>
                 {
-                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token).ConfigureAwait(false);
+                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit).ConfigureAwait(false);
                     for (int d = 0; d < fileResults.Count; d++)
                         results.Add((item.Index * destinations.Count + d, fileResults[d]));
                 }).ConfigureAwait(false);
@@ -99,26 +101,41 @@ public sealed class Hl7FileTransfer
                 foreach (var d in destinations) d.Dispose();
             }
         }
-        return new TransferReport(results.OrderBy(r => r.Order).Select(r => r.Result).ToList(), sw.Elapsed);
+        return new TransferReport(results.OrderBy(r => r.Order).Select(r => r.Result).ToList(), sw.Elapsed, audit.RunId, audit.Failures);
     }
 
     /// <summary>Sends one file to every destination; in Move mode deletes the source only if all succeeded.</summary>
     internal async Task<IReadOnlyList<TransferResult>> SendToAllAsync(string file, string relativeFolder,
-        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct)
+        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, AuditWriter? audit = null)
     {
         var list = new List<TransferResult>(destinations.Count);
         foreach (var d in destinations)
-            list.Add(await d.SendAsync(file, relativeFolder, ct).ConfigureAwait(false));
+        {
+            var r = await d.SendAsync(file, relativeFolder, ct).ConfigureAwait(false);
+            list.Add(r);
+            audit?.Write(new Hl7AuditEvent
+            {
+                Type = Hl7AuditEventType.FileTransferred,
+                Outcome = r.Status.ToString(),
+                File = r.SourceFile,
+                Destination = r.DestinationFile ?? r.Destination,
+                Sha256 = r.Sha256,
+                Detail = r.Error,
+                Counts = new Dictionary<string, long> { ["attempts"] = r.Attempts },
+            });
+        }
 
         if (_options.Mode == TransferMode.Move && list.All(r => r.Status != TransferStatus.Failed))
         {
             try
             {
                 File.Delete(file);
+                audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Deleted", File = file });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 list = list.Select(r => r with { Error = $"Copied, but the source file could not be deleted: {ex.Message}" }).ToList();
+                audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Failed", File = file, Detail = ex.GetType().Name });
             }
         }
         return list;

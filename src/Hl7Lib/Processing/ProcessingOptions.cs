@@ -101,6 +101,13 @@ public sealed class Hl7ProcessingOptions
     /// <summary>Called after each message, e.g. to update a database row. Must be thread-safe.</summary>
     public List<IHl7ResultHandler> ResultHandlers { get; } = [];
 
+    /// <summary>
+    /// Receives an audit trail of the run: start, one event per message (status, stage, file, validation rule codes)
+    /// and per file transfer, and a summary at the end. No field values are recorded. A failing sink never stops the
+    /// run; failures are counted in <see cref="Hl7ProcessingResult.AuditFailures"/>. Default null: no audit.
+    /// </summary>
+    public Hl7Lib.Audit.IHl7AuditSink? Audit { get; set; }
+
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxDegreeOfParallelism, 1);
@@ -200,14 +207,23 @@ public sealed record Hl7MessageResult
 public sealed class Hl7ProcessingResult
 {
     internal Hl7ProcessingResult(IReadOnlyList<Hl7MessageResult> messages, string? singleFile,
-        IReadOnlyList<TransferResult> singleFileTransfers, TimeSpan elapsed, string? stopReason)
+        IReadOnlyList<TransferResult> singleFileTransfers, TimeSpan elapsed, string? stopReason,
+        string runId = "", long auditFailures = 0)
     {
+        RunId = runId;
+        AuditFailures = auditFailures;
         Messages = messages;
         SingleFile = singleFile;
         SingleFileTransfers = singleFileTransfers;
         Elapsed = elapsed;
         StopReason = stopReason;
     }
+
+    /// <summary>Identifies this run in the audit trail.</summary>
+    public string RunId { get; }
+
+    /// <summary>How many audit events could not be written (always 0 without <see cref="Hl7ProcessingOptions.Audit"/>).</summary>
+    public long AuditFailures { get; }
 
     /// <summary>One result per message, in input order.</summary>
     public IReadOnlyList<Hl7MessageResult> Messages { get; }

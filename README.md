@@ -7,6 +7,7 @@ A lightweight HL7 v2 library for .NET 11. It can:
 - write `.hl7` files, one per message or one combined file
 - process large batches in parallel
 - copy or move the finished files to local or network folders on Windows, macOS and Linux
+- keep an audit trail with no patient data, make anonymised test data, and delete files past their retention period
 
 An optional package reads messages from Microsoft SQL Server and writes results back to it.
 
@@ -14,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 117 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 141 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -45,6 +46,18 @@ export HL7LIB_SQL_CONNECTION="Server=localhost,1433;Database=Hl7Test;User Id=sa;
 dotnet test --project tests/Hl7Lib.SqlServer.Tests
 ```
 
+Before a release, run the release check. It restores from the lock files only, builds in Release, fails on any
+known-vulnerable package, runs every test, scans for committed secrets and writes a CycloneDX SBOM (software bill
+of materials) per package to `artifacts/sbom/`. It runs locally; nothing runs on GitHub.
+
+```bash
+./build/release-check.sh
+```
+
+```powershell
+./build/release-check.ps1
+```
+
 ## How it fits together
 
 ```
@@ -66,6 +79,9 @@ dotnet test --project tests/Hl7Lib.SqlServer.Tests
 | `Output/` | `Hl7FileWriter`, `Hl7FileReader`, `OutputOptions`, `FileNamingStrategy` |
 | `Transfer/` | `Hl7FileTransfer`, `FileSystemDestination`, `ITransferDestination`, `NetworkShareConnection` |
 | `Processing/` | `Hl7Pipeline`, `Hl7ProcessingOptions`, `Hl7ProcessingResult` |
+| `Audit/` | `IHl7AuditSink`, `Hl7AuditEvent`, `JsonLinesAuditSink`, `CallbackAuditSink` |
+| `Anonymization/` | `Hl7Anonymizer`, `Hl7AnonymizerOptions`, `AnonymizeRule` |
+| `Retention/` | `Hl7RetentionCleaner`, `RetentionOptions`, `RetentionReport` |
 
 ## Editing messages
 
@@ -291,6 +307,93 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 
 Your numbers will differ; run the benchmark on the target server. The full BenchmarkDotNet suite runs without `--quick`.
 
+## Audit trail
+
+Set `Audit` to record who processed which message, where each file went and what was deleted. Events hold
+message control IDs (MSH-10), message types, statuses, validation rule codes, file paths and SHA-256 hashes;
+they never hold field values or exception text, which can quote patient data.
+
+```csharp
+using var audit = new JsonLinesAuditSink(@"D:\HL7\Audit");   // audit-20261217.jsonl, one JSON object per line
+
+var options = new Hl7ProcessingOptions { Audit = audit, /* ... */ };
+var result = await new Hl7Pipeline(options).RunAsync(source);
+// result.RunId links every event of this run; result.AuditFailures counts events that could not be written.
+```
+
+```json
+{"timestamp":"2026-12-17T10:15:02.1234567Z","type":"MessageProcessed","runId":"3f2a…","host":"HL7-APP01","account":"HOSP\\svc-hl7","outcome":"Invalid","sourceId":"adt_0042.hl7","controlId":"MSG00042","messageType":"ADT^A01","stage":"ValidateBefore","issueCodes":["REQUIRED"]}
+```
+
+| Event | When |
+|---|---|
+| `RunStarted`, `RunCompleted` | Start and end of a pipeline run; the end carries counts per status |
+| `MessageProcessed` | Each message, whatever its outcome, with its output or quarantine file |
+| `FileTransferred` | Each file and destination, with the SHA-256 hash and number of attempts (`TransferOptions.Audit` for standalone transfers) |
+| `SourceFileDeleted` | A Move transfer deleting its source |
+| `RetentionDelete` | The retention clean-up deleting (or failing to delete) a file |
+
+- A failing sink never stops processing. Check `AuditFailures` and alert on it.
+- To send events to your logging system instead, use `new CallbackAuditSink(e => logger.LogInformation("{Audit}", e.ToJson()))`.
+- `SourceId` is the input file name. If your feeds name files after patients, those names will appear.
+- Protect the audit log from the service that writes it: give the service append-only rights to the folder, or
+  forward events to a central log store, so a compromised service cannot rewrite its own history.
+
+## Test-data anonymiser
+
+`Hl7Anonymizer` turns real messages into realistic test data. Names, identifiers, addresses, phone numbers and
+free text are replaced; dates are moved; message structure, codes and results are kept.
+
+```csharp
+var anonymizer = new Hl7Anonymizer(new Hl7AnonymizerOptions { Key = key });   // key: 32+ secret bytes
+await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample"), anonymizer.Anonymize);
+```
+
+| Data | What happens |
+|---|---|
+| Identifiers (PID-2/3/4/18/19/21, MRG, visit and order numbers) | Same-shape pseudonym, e.g. `12345` → `80417`, `C123` → `K905`. Assigning authority and type code kept |
+| Names (patient, mother, alias, next of kin, guarantor, insured) | Fictional surname and given name; middle names removed; title (MRS) and name type kept |
+| Staff (attending, ordering, entered by...) | ID and name pseudonymised; title kept |
+| Dates (birth, death, admit, observation, message time...) | All moved by the same number of days, so ages and intervals stay true; precision and time of day kept |
+| Addresses | Fictional street; postcode cut to its district (`LS1 1AA` → `LS1`); city and country kept |
+| Phone numbers, emails | Digits pseudonymised, format kept; emails become `user…@example.invalid` |
+| `NTE-3`, text `OBX-5` (TX, FT, ST, CF) | `[REDACTED]`; embedded documents (ED, RP) emptied; numeric and coded results kept |
+| Z segments | Removed (set `RemoveZSegments = false` and add rules to keep them) |
+
+- **Same key, same pseudonym.** With a fixed `Key`, `MRN 12345` becomes the same value in every message and run,
+  so merges and follow-up messages still link up. Store the key like a password: with it, someone can check whether
+  a guessed identifier matches. Without a key, each `Hl7Anonymizer` uses a random one.
+- **Change the rules** with `options.Rules.Add(new AnonymizeRule("PID", 7, AnonymizeAction.Keep))`; the last rule
+  for a field wins. `Hl7Anonymizer.DefaultRules` lists the defaults.
+- **It is best-effort.** It covers the standard HL7 v2.5.1 locations of personal data in common segments. Data a
+  sender puts somewhere unusual is not found. Review a sample of the output before it leaves a controlled
+  environment, and follow your information governance rules.
+
+## Retention clean-up
+
+`Hl7RetentionCleaner` deletes HL7 files older than your retention period. Run it on a schedule (Task Scheduler,
+cron, or a hosted service).
+
+```csharp
+var report = new Hl7RetentionCleaner(new RetentionOptions
+{
+    Directory = @"D:\HL7\Archive",
+    MaxAge = TimeSpan.FromDays(90),
+    Recursive = true,
+    DryRun = true,          // try first: lists what would be deleted
+    Audit = audit,
+}).Run();
+Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 failed.
+```
+
+- Only `*.hl7` and quarantine reports (`*.errors.txt`) are deleted by default; change `Patterns` to suit. `*` is refused.
+- Leftover temporary files from this library (`name.hl7.1a2b3c4d.tmp`) older than a day are removed too.
+- Symbolic links, junctions, hidden and system files are skipped and never followed. A drive or filesystem root
+  is refused, and `MaxAge` must be at least an hour.
+- `DeleteEmptyFolders = true` tidies up date-based sub-folders.
+- Deleting a file does not overwrite its data. Keep patient data on encrypted volumes (BitLocker, LUKS, FileVault)
+  so deleted files cannot be recovered from the disk.
+
 ## Security
 
 A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `tests/Hl7Lib.Tests/SecurityTests.cs` checks each one.
@@ -309,6 +412,22 @@ A security review covered dependencies, the .NET runtime patch level, Microsoft'
 | Repeated message IDs overwriting each other | Within a run, a repeated file name gets a unique suffix, whatever the overwrite policy |
 | Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF and tab are decoded |
 | Typos or hostile paths such as `PID-5000000` | Path numbers are limited to 99,999 |
+
+### Supply chain
+
+| Protection | Where |
+|---|---|
+| One place for package versions (Central Package Management), including transitive dependencies | `Directory.Packages.props` |
+| Lock files with exact versions and content hashes; release builds refuse anything that differs | `packages.lock.json` in each project; `RestoreLockedMode` when `ContinuousIntegrationBuild=true` |
+| Packages come only from nuget.org (no dependency confusion with a private feed) | `nuget.config`: `<clear/>` and `packageSourceMapping` |
+| Every package must be signed by nuget.org | `nuget.config`: `signatureValidationMode=require` and `trustedSigners` |
+| Build warns on any known vulnerability, including in transitive packages | `NuGetAudit` (mode `all`, level `low`) in `Directory.Build.props` |
+| Software bill of materials | CycloneDX tool pinned in `.config/dotnet-tools.json`; written by the release check |
+
+To update a package, change its version in `Directory.Packages.props`, then run `dotnet restore --force-evaluate`
+and commit the changed lock files.
+
+### Your environment
 
 **What you still need to provide:** HL7 v2 itself has no encryption or authentication, so protection in transit and at rest comes from the environment:
 - Enable SMB encryption on shares (`Set-SmbShare -EncryptData $true`).

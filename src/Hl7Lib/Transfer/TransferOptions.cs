@@ -59,6 +59,12 @@ public sealed class TransferOptions
     /// </summary>
     public bool FollowSymbolicLinks { get; set; }
 
+    /// <summary>
+    /// Records one audit event per file and destination, and one when a moved source file is deleted.
+    /// Inside <see cref="Hl7Lib.Processing.Hl7Pipeline"/>, <see cref="Hl7Lib.Processing.Hl7ProcessingOptions.Audit"/> is used instead.
+    /// </summary>
+    public Hl7Lib.Audit.IHl7AuditSink? Audit { get; set; }
+
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfNegative(RetryCount);
@@ -102,12 +108,25 @@ public sealed record TransferResult(
 public sealed class TransferReport
 {
     public TransferReport(IReadOnlyList<TransferResult> results, TimeSpan elapsed)
+        : this(results, elapsed, string.Empty, 0)
     {
+    }
+
+    internal TransferReport(IReadOnlyList<TransferResult> results, TimeSpan elapsed, string runId, long auditFailures)
+    {
+        RunId = runId;
+        AuditFailures = auditFailures;
         Results = results;
         Elapsed = elapsed;
     }
 
     public IReadOnlyList<TransferResult> Results { get; }
+
+    /// <summary>Identifies this transfer run in the audit trail.</summary>
+    public string RunId { get; }
+
+    /// <summary>How many audit events could not be written.</summary>
+    public long AuditFailures { get; }
     public TimeSpan Elapsed { get; }
     public int SucceededCount => Results.Count(r => r.Status == TransferStatus.Succeeded);
     public int SkippedCount => Results.Count(r => r.Status == TransferStatus.Skipped);
