@@ -152,7 +152,9 @@ public sealed class PipelineTests : IDisposable
         Assert.Equal(9, result.SucceededCount);
         var failed = Assert.Single(result.Messages, r => r.Status == Hl7MessageStatus.Failed);
         Assert.Equal(Hl7ProcessingStage.Modify, failed.Stage);
-        Assert.Contains("lookup failed", failed.Error);
+        Assert.Contains("InvalidOperationException", failed.Error);
+        Assert.DoesNotContain("lookup failed", failed.Error); // exception text stays out of Error...
+        Assert.Equal("lookup failed", failed.Exception!.Message); // ...but is available to your own code
     }
 
     [Fact]
@@ -264,7 +266,8 @@ public sealed class PipelineTests : IDisposable
         var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromString(TestData.Adt(1)), Ct);
 
         Assert.Equal(1, result.HandlerErrorCount);
-        Assert.Contains("database down", result.Messages[0].HandlerError);
+        Assert.Equal("ThrowingHandler failed: InvalidOperationException", result.Messages[0].HandlerError);
+        Assert.Equal("database down", result.Messages[0].HandlerException!.Message);
     }
 
     [Fact]

@@ -17,6 +17,26 @@ public enum OverwritePolicy
 }
 
 /// <summary>
+/// Permissions for new files and folders on Linux and macOS. Windows ignores these: new files there take the
+/// folder's access control list. The process umask can only remove permissions from these, never add them.
+/// </summary>
+public sealed class FilePermissions
+{
+    /// <summary>Owner read/write, group read (0640): patient data is not readable by other local accounts.</summary>
+    public static FilePermissions Default => new();
+
+    /// <summary>Use the operating system's defaults (typically 0644 files, 0755 folders: readable by everyone).</summary>
+    public static FilePermissions OperatingSystemDefault => new() { FileMode = null, DirectoryMode = null };
+
+    /// <summary>Mode for new files. Default 0640. Null uses the OS default.</summary>
+    public UnixFileMode? FileMode { get; set; } = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+
+    /// <summary>Mode for new folders. Default 0750. Null uses the OS default. Existing folders are not changed.</summary>
+    public UnixFileMode? DirectoryMode { get; set; } =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+}
+
+/// <summary>
 /// Writes files so a reader never sees a half-written file: content goes to <c>name.hl7.xxxx.tmp</c>
 /// in the target folder, is flushed to disk, then renamed to the final name.
 /// </summary>
@@ -26,11 +46,11 @@ internal static class SafeFile
 
     /// <summary>Writes a file safely. Returns the final path, or null when skipped because the file exists.</summary>
     public static async Task<string?> WriteAsync(string path, OverwritePolicy policy,
-        Func<Stream, CancellationToken, Task> write, CancellationToken ct)
+        Func<Stream, CancellationToken, Task> write, CancellationToken ct, FilePermissions? permissions = null)
     {
         string fullPath = Path.GetFullPath(path);
         string dir = Path.GetDirectoryName(fullPath)!;
-        Directory.CreateDirectory(dir);
+        CreateDirectory(dir, permissions);
 
         if (policy == OverwritePolicy.Skip && File.Exists(fullPath)) return null;
         if (policy == OverwritePolicy.Fail && File.Exists(fullPath)) throw AlreadyExists(fullPath);
@@ -38,14 +58,7 @@ internal static class SafeFile
         string temp = TempPathFor(fullPath);
         try
         {
-            var fs = new FileStream(temp, new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = FileShare.None,
-                Options = FileOptions.Asynchronous,
-                BufferSize = 64 * 1024,
-            });
+            var fs = new FileStream(temp, NewFileOptions(permissions));
             await using (fs.ConfigureAwait(false))
             {
                 await write(fs, ct).ConfigureAwait(false);
@@ -86,6 +99,31 @@ internal static class SafeFile
                 }
                 throw new IOException($"Could not find a free file name for '{Path.GetFileName(finalPath)}'.");
         }
+    }
+
+    /// <summary>Creates a folder (and missing parents); on Linux/macOS new folders get the configured mode.</summary>
+    public static void CreateDirectory(string dir, FilePermissions? permissions)
+    {
+        if (permissions?.DirectoryMode is { } mode && !OperatingSystem.IsWindows())
+            Directory.CreateDirectory(dir, mode);
+        else
+            Directory.CreateDirectory(dir);
+    }
+
+    /// <summary>Options for creating a new file exclusively; on Linux/macOS it gets the configured mode.</summary>
+    public static FileStreamOptions NewFileOptions(FilePermissions? permissions, int bufferSize = 64 * 1024)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous,
+            BufferSize = bufferSize,
+        };
+        if (permissions?.FileMode is { } mode && !OperatingSystem.IsWindows())
+            options.UnixCreateMode = mode;
+        return options;
     }
 
     public static string TempPathFor(string finalPath) =>

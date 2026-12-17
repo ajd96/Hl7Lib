@@ -11,7 +11,14 @@ namespace Hl7Lib.Sources;
 /// <param name="RawText">The message text, or null when <paramref name="Message"/> is supplied.</param>
 /// <param name="Message">An already-parsed message. The pipeline modifies this instance in place.</param>
 /// <param name="SourcePath">The file the message came from, when it came from a file.</param>
-public sealed record Hl7SourceItem(string Id, string? RawText, Hl7Message? Message = null, string? SourcePath = null);
+public sealed record Hl7SourceItem(string Id, string? RawText, Hl7Message? Message = null, string? SourcePath = null)
+{
+    /// <summary>
+    /// Set when the item could not be read (too large, unreadable file...). The pipeline reports the item as
+    /// invalid at the Parse stage and carries on with the rest.
+    /// </summary>
+    public string? ReadError { get; init; }
+}
 
 /// <summary>Somewhere messages come from: memory, a stream, a folder, a database...</summary>
 public interface IHl7Source
@@ -23,6 +30,12 @@ public interface IHl7Source
 /// <summary>Factory methods for the built-in sources.</summary>
 public static class Hl7Source
 {
+    /// <summary>
+    /// The largest file or stream read by default: 100 MB. Larger inputs are reported as errors rather than read,
+    /// so one huge or hostile file cannot exhaust memory. Messages with large embedded documents may need more.
+    /// </summary>
+    public const long DefaultMaxInputBytes = 100L * 1024 * 1024;
+
     /// <summary>A single string. If it holds several messages (or a batch file) each is returned separately.</summary>
     public static IHl7Source FromString(string text, string id = "memory") => FromStrings([text], id);
 
@@ -39,19 +52,32 @@ public static class Hl7Source
         new DelegateSource(ct => ReadMessages(messages, idPrefix, ct));
 
     /// <summary>A stream of HL7 text holding one or more messages. The stream is read to the end but not closed.</summary>
-    public static IHl7Source FromStream(Stream stream, string id = "stream", Encoding? encoding = null) =>
-        new DelegateSource(ct => ReadStream(stream, id, encoding, ct));
+    public static IHl7Source FromStream(Stream stream, string id = "stream", Encoding? encoding = null, long maxBytes = DefaultMaxInputBytes) =>
+        new DelegateSource(ct => ReadStream(stream, id, encoding, maxBytes, ct));
 
     /// <summary>A single file holding one or more messages.</summary>
-    public static IHl7Source FromFile(string path, Encoding? encoding = null) =>
-        new DelegateSource(ct => ReadFile(path, encoding, ct));
+    public static IHl7Source FromFile(string path, Encoding? encoding = null, long maxBytes = DefaultMaxInputBytes) =>
+        new DelegateSource(ct => ReadFile(path, encoding, maxBytes, ct));
 
     /// <summary>
     /// Every matching file in a folder (and optionally its sub-folders), in name order.
-    /// Files are read one at a time, so large folders do not fill memory.
+    /// Files are read one at a time, so large folders do not fill memory. Hidden and system files are skipped, and
+    /// so are symbolic links and junctions unless <paramref name="followSymbolicLinks"/> is true (a link planted in
+    /// the folder could otherwise make the service read files from anywhere it has access to). Files that cannot be
+    /// read, or are larger than <paramref name="maxFileBytes"/>, are reported as failed items; the run carries on.
     /// </summary>
-    public static IHl7Source FromFolder(string directory, string searchPattern = "*.hl7", bool recursive = false, Encoding? encoding = null) =>
-        new DelegateSource(ct => ReadFolder(directory, searchPattern, recursive, encoding, ct));
+    public static IHl7Source FromFolder(string directory, string searchPattern = "*.hl7", bool recursive = false, Encoding? encoding = null,
+        bool followSymbolicLinks = false, long maxFileBytes = DefaultMaxInputBytes) =>
+        new DelegateSource(ct => ReadFolder(directory, searchPattern, recursive, encoding, followSymbolicLinks, maxFileBytes, ct));
+
+    /// <summary>Folder enumeration settings shared by folder sources and folder transfers.</summary>
+    internal static EnumerationOptions FolderEnumeration(bool recursive, bool followSymbolicLinks) => new()
+    {
+        RecurseSubdirectories = recursive,
+        MatchCasing = MatchCasing.CaseInsensitive, // same behaviour on Windows, macOS and Linux
+        IgnoreInaccessible = true,                 // an unreadable sub-folder is skipped rather than ending the run
+        AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (followSymbolicLinks ? 0 : FileAttributes.ReparsePoint),
+    };
 
     /// <summary>Several sources one after another.</summary>
     public static IHl7Source Combine(params IHl7Source[] sources) =>
@@ -80,22 +106,46 @@ public static class Hl7Source
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
-    private static async IAsyncEnumerable<Hl7SourceItem> ReadStream(Stream stream, string id, Encoding? encoding,
+    private static async IAsyncEnumerable<Hl7SourceItem> ReadStream(Stream stream, string id, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
         using var reader = new StreamReader(stream, encoding ?? Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-        string text = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+        string? text = await ReadBoundedAsync(reader, maxBytes, ct).ConfigureAwait(false);
+        if (text is null)
+        {
+            yield return new Hl7SourceItem(id, null) { ReadError = $"The stream is larger than the {maxBytes:N0}-byte limit." };
+            yield break;
+        }
         int n = 0;
         foreach (var item in SplitText(text, () => $"{id}#{++n}", sourcePath: null))
             yield return item;
     }
 
-    private static async IAsyncEnumerable<Hl7SourceItem> ReadFile(string path, Encoding? encoding,
+    private static async IAsyncEnumerable<Hl7SourceItem> ReadFile(string path, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        string text = await File.ReadAllTextAsync(path, encoding ?? Encoding.UTF8, ct).ConfigureAwait(false);
         string name = Path.GetFileName(path);
-        var parts = SplitOrRaw(text);
+        string? text = null;
+        string? error = null;
+        try
+        {
+            long length = new FileInfo(path).Length;
+            if (length > maxBytes)
+                error = $"The file is {length:N0} bytes, larger than the {maxBytes:N0}-byte limit.";
+            else
+                text = await File.ReadAllTextAsync(path, encoding ?? Encoding.UTF8, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = $"The file could not be read: {ex.GetType().Name}.";
+        }
+        if (error is not null)
+        {
+            yield return new Hl7SourceItem(name, null, SourcePath: path) { ReadError = error };
+            yield break;
+        }
+
+        var parts = SplitOrRaw(text!);
         int n = 0;
         foreach (string part in parts)
         {
@@ -106,22 +156,18 @@ public static class Hl7Source
     }
 
     private static async IAsyncEnumerable<Hl7SourceItem> ReadFolder(string directory, string pattern, bool recursive, Encoding? encoding,
-        [EnumeratorCancellation] CancellationToken ct)
+        bool followSymbolicLinks, long maxFileBytes, [EnumeratorCancellation] CancellationToken ct)
     {
         if (!Directory.Exists(directory))
             throw new DirectoryNotFoundException($"Input folder not found: {directory}");
 
-        var files = Directory.EnumerateFiles(directory, pattern, new EnumerationOptions
-        {
-            RecurseSubdirectories = recursive,
-            MatchCasing = MatchCasing.CaseInsensitive, // same behaviour on Windows, macOS and Linux
-            IgnoreInaccessible = false,
-        }).Order(StringComparer.OrdinalIgnoreCase);
+        var files = Directory.EnumerateFiles(directory, pattern, FolderEnumeration(recursive, followSymbolicLinks))
+            .Order(StringComparer.OrdinalIgnoreCase);
 
         foreach (string file in files)
         {
             ct.ThrowIfCancellationRequested();
-            await foreach (var item in ReadFile(file, encoding, ct).ConfigureAwait(false))
+            await foreach (var item in ReadFile(file, encoding, maxFileBytes, ct).ConfigureAwait(false))
                 yield return item;
         }
     }
@@ -133,6 +179,20 @@ public static class Hl7Source
             await foreach (var item in source.ReadAsync(ct).ConfigureAwait(false))
                 yield return item;
         }
+    }
+
+    /// <summary>Reads text up to <paramref name="maxChars"/> characters; returns null if there is more.</summary>
+    internal static async Task<string?> ReadBoundedAsync(TextReader reader, long maxChars, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        char[] buffer = new char[64 * 1024];
+        int read;
+        while ((read = await reader.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            if (sb.Length + (long)read > maxChars) return null;
+            sb.Append(buffer, 0, read);
+        }
+        return sb.ToString();
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>

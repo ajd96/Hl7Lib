@@ -65,6 +65,7 @@ public sealed class Hl7Field
     {
         ThrowIfDelimiterField();
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
         var reps = Expand();
         while (reps.Count < number) reps.Add(Hl7Repetition.Parse(string.Empty, Encoding));
         return reps[number - 1];
@@ -85,6 +86,7 @@ public sealed class Hl7Field
     {
         ThrowIfDelimiterField();
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
         var reps = Expand();
         if (number <= reps.Count) reps.RemoveAt(number - 1);
         if (reps.Count == 0) reps.Add(Hl7Repetition.Parse(string.Empty, Encoding));
@@ -154,6 +156,7 @@ public sealed class Hl7Repetition
     public Hl7Component Component(int number)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
         while (_components.Count < number) _components.Add(Hl7Component.Parse(string.Empty, Encoding));
         return _components[number - 1];
     }
@@ -203,6 +206,7 @@ public sealed class Hl7Component
     public string GetSubComponent(int number)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
         return number <= _subComponents.Count ? Encoding.Unescape(_subComponents[number - 1]) : string.Empty;
     }
 
@@ -215,6 +219,7 @@ public sealed class Hl7Component
     internal void SetRawSubComponent(int number, string raw)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
         if (raw.Contains(Encoding.SubComponentSeparator))
             throw new Hl7PathException("A sub-component value cannot contain the sub-component separator.");
         while (_subComponents.Count < number) _subComponents.Add(string.Empty);

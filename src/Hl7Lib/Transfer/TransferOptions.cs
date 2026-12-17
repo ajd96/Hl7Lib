@@ -47,6 +47,18 @@ public sealed class TransferOptions
     /// <summary>Keep the source file's last-modified time on the copy. Default: true.</summary>
     public bool PreserveTimestamps { get; set; } = true;
 
+    /// <summary>
+    /// Linux/macOS permissions for copied files and new destination folders. Default: 0640 files, 0750 folders.
+    /// On Windows (including shares), copies take the destination folder's access control list.
+    /// </summary>
+    public FilePermissions Permissions { get; set; } = FilePermissions.Default;
+
+    /// <summary>
+    /// Follow symbolic links and junctions when sending a folder. Default false: links are skipped, so a link
+    /// planted in the source folder cannot make the service copy files from elsewhere.
+    /// </summary>
+    public bool FollowSymbolicLinks { get; set; }
+
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfNegative(RetryCount);

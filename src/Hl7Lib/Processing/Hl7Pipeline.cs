@@ -49,6 +49,7 @@ public sealed class Hl7Pipeline
     {
         private readonly IHl7Validator? _validator = options.Validation.GetValidator();
         private readonly ConcurrentDictionary<long, Hl7MessageResult> _results = new();
+        private readonly ConcurrentDictionary<string, byte> _fileNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly Stopwatch _clock = new();
         private Hl7FileTransfer? _transfer;
         private List<ITransferDestination>? _destinations;
@@ -80,7 +81,7 @@ public sealed class Hl7Pipeline
                     string path = Path.Combine(Path.GetFullPath(options.Output.Directory!), options.Output.ResolveSingleFileName(DateTime.Now));
                     batch = new BatchFileWriter(path, options.Output.File, options.Output.UseBatchEnvelope ? options.Output.BatchEnvelope : null);
                     await batch.StartAsync(ct).ConfigureAwait(false);
-                    _appender = new OrderedAppender(batch);
+                    _appender = new OrderedAppender(batch, Math.Max(16, options.MaxDegreeOfParallelism * 4));
                 }
 
                 try
@@ -90,6 +91,9 @@ public sealed class Hl7Pipeline
                         new ParallelOptions { MaxDegreeOfParallelism = options.MaxDegreeOfParallelism, CancellationToken = stopCts.Token },
                         async (entry, token) =>
                         {
+                            // Single-file mode: do not run too far ahead of the oldest unfinished message,
+                            // so finished messages waiting for their turn cannot fill memory.
+                            if (_appender is not null) await _appender.WaitForTurnAsync(entry.Index, token).ConfigureAwait(false);
                             var (result, message) = await ProcessOneAsync(entry.Item, entry.Index, token).ConfigureAwait(false);
                             await CompleteAsync(entry.Item, result, message, stopCts, token).ConfigureAwait(false);
                         }).ConfigureAwait(false);
@@ -128,6 +132,12 @@ public sealed class Hl7Pipeline
 
             // 1. Parse
             Hl7Message message;
+            if (item.ReadError is not null)
+            {
+                var unreadable = new ValidationResult([new ValidationIssue(ValidationSeverity.Error, "message", "READ", item.ReadError)]);
+                return (await InvalidAsync(baseResult with { Stage = Hl7ProcessingStage.Parse, Error = item.ReadError }, item, null, unreadable, ct)
+                    .ConfigureAwait(false), null);
+            }
             if (item.Message is not null)
             {
                 message = item.Message;
@@ -143,7 +153,7 @@ public sealed class Hl7Pipeline
             ValidationResult? validation = null;
             if (_validator is not null && options.Validation.When.HasFlag(ValidationStage.BeforeModify))
             {
-                validation = _validator.Validate(message);
+                validation = SafeValidate(message);
                 if (Fails(validation))
                     return (await InvalidAsync(baseResult with { Stage = Hl7ProcessingStage.ValidateBefore }, item, message, validation, ct)
                         .ConfigureAwait(false), message);
@@ -165,7 +175,7 @@ public sealed class Hl7Pipeline
             // 4. Validate after modifying
             if (_validator is not null && options.Validation.When.HasFlag(ValidationStage.AfterModify))
             {
-                validation = _validator.Validate(message);
+                validation = SafeValidate(message);
                 if (Fails(validation))
                     return (await InvalidAsync(baseResult with { Stage = Hl7ProcessingStage.ValidateAfter }, item, message, validation, ct)
                         .ConfigureAwait(false), message);
@@ -179,9 +189,17 @@ public sealed class Hl7Pipeline
                 string? written;
                 try
                 {
-                    string name = options.Output.FileNaming.GetFileName(message, item, index) + options.Output.FileExtension;
-                    string path = Path.Combine(options.Output.Directory!, name);
-                    written = await Hl7FileWriter.WriteAsync(message, path, options.Output.File, ct).ConfigureAwait(false);
+                    string baseName = options.Output.FileNaming.GetFileName(message, item, index);
+                    var fileOptions = options.Output.File;
+                    if (!_fileNames.TryAdd(baseName, 0))
+                    {
+                        // Another message in this run already uses this name (e.g. a repeated control ID): give this one a
+                        // unique name, so it can never overwrite or be confused with the other.
+                        baseName = $"{baseName}_{index + 1}";
+                        fileOptions = fileOptions.WithOverwritePolicy(OverwritePolicy.Rename);
+                    }
+                    string path = Path.Combine(options.Output.Directory!, baseName + options.Output.FileExtension);
+                    written = await Hl7FileWriter.WriteAsync(message, path, fileOptions, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -240,7 +258,8 @@ public sealed class Hl7Pipeline
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    result = result with { HandlerError = $"{handler.GetType().Name}: {ex.Message}" };
+                    // Exception text can quote data (e.g. a SQL conversion error), so only its type is recorded here.
+                    result = result with { HandlerError = $"{handler.GetType().Name} failed: {ex.GetType().Name}", HandlerException = ex };
                 }
             }
 
@@ -280,21 +299,24 @@ public sealed class Hl7Pipeline
             {
                 string dir = Path.GetFullPath(options.Validation.QuarantineDirectory!);
                 string name = FileNamingStrategy.BySourceName.GetFileName(message ?? PlaceholderMessage, item, result.Index);
-                string original = item.RawText ?? message?.ToString() ?? string.Empty;
-                var fileOptions = new Hl7FileWriteOptions { OverwritePolicy = OverwritePolicy.Rename, TextEncoding = options.Output.File.TextEncoding };
-
-                byte[] content = fileOptions.TextEncoding.GetBytes(original);
-                string? written = await SafeFile.WriteAsync(Path.Combine(dir, name + ".hl7"), OverwritePolicy.Rename,
-                    (s, token) => s.WriteAsync(content, token).AsTask(), ct).ConfigureAwait(false);
+                string? original = item.RawText ?? message?.ToString();
+                var permissions = options.Output.File.Permissions;
+                string? written = null;
+                if (original is not null)
+                {
+                    byte[] content = options.Output.File.TextEncoding.GetBytes(original);
+                    written = await SafeFile.WriteAsync(Path.Combine(dir, name + ".hl7"), OverwritePolicy.Rename,
+                        (s, token) => s.WriteAsync(content, token).AsTask(), ct, permissions).ConfigureAwait(false);
+                }
 
                 // The report lists locations and rule codes only, never field values.
                 string report = $"Source: {item.Id}{Environment.NewLine}Stage: {result.Stage}{Environment.NewLine}{validation}{Environment.NewLine}";
                 byte[] reportBytes = Encoding.UTF8.GetBytes(report);
-                string reportPath = Path.ChangeExtension(written!, ".errors.txt");
-                await SafeFile.WriteAsync(reportPath, OverwritePolicy.Rename,
-                    (s, token) => s.WriteAsync(reportBytes, token).AsTask(), ct).ConfigureAwait(false);
+                string reportPath = written is null ? Path.Combine(dir, name + ".errors.txt") : Path.ChangeExtension(written, ".errors.txt");
+                string? reportWritten = await SafeFile.WriteAsync(reportPath, OverwritePolicy.Rename,
+                    (s, token) => s.WriteAsync(reportBytes, token).AsTask(), ct, permissions).ConfigureAwait(false);
 
-                return result with { Status = Hl7MessageStatus.Quarantined, OutputFile = written };
+                return result with { Status = Hl7MessageStatus.Quarantined, OutputFile = written ?? reportWritten };
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -309,9 +331,30 @@ public sealed class Hl7Pipeline
             {
                 Status = Hl7MessageStatus.Failed,
                 Stage = stage,
-                Error = $"{ex.GetType().Name}: {ex.Message}",
+                // Exceptions from your modification code can quote patient data, so only their type goes in Error
+                // (which can end up in logs or the database); the exception itself is kept in Exception.
+                Error = stage == Hl7ProcessingStage.Modify
+                    ? $"{ex.GetType().Name} thrown by the modification. See Exception for details."
+                    : $"{ex.GetType().Name}: {ex.Message}",
+                Exception = ex,
                 Message = options.RetainMessages ? message : null,
             };
+
+        /// <summary>
+        /// A validator that throws (a bug in a custom rule, a regular expression timeout...) fails only this message.
+        /// </summary>
+        private ValidationResult SafeValidate(Hl7Message message)
+        {
+            try
+            {
+                return _validator!.Validate(message);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new ValidationResult([new ValidationIssue(ValidationSeverity.Error, "message", "VALIDATOR_ERROR",
+                    $"The validator failed with {ex.GetType().Name}.")]);
+            }
+        }
 
         public void Dispose()
         {
@@ -330,13 +373,45 @@ public sealed class Hl7Pipeline
 
     /// <summary>
     /// Writes messages to the combined file in input order even though workers finish in any order:
-    /// results that arrive early wait in memory until the ones before them have been written.
+    /// results that arrive early wait in memory until the ones before them have been written. At most
+    /// <paramref name="window"/> messages may be in progress or waiting, which caps the memory used.
     /// </summary>
-    private sealed class OrderedAppender(BatchFileWriter writer) : IDisposable
+    private sealed class OrderedAppender(BatchFileWriter writer, int window) : IDisposable
     {
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly Dictionary<long, string?> _pending = [];
+        private readonly Lock _advanceLock = new();
+        private TaskCompletionSource _advanced = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private long _next;
+
+        /// <summary>
+        /// Waits until <paramref name="index"/> is within the window of the oldest unwritten message. Never blocks
+        /// that oldest message itself, so the run always makes progress.
+        /// </summary>
+        public async Task WaitForTurnAsync(long index, CancellationToken ct)
+        {
+            while (true)
+            {
+                Task advanced;
+                lock (_advanceLock)
+                {
+                    if (index < Interlocked.Read(ref _next) + window) return;
+                    advanced = _advanced.Task;
+                }
+                await advanced.WaitAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        private void SignalAdvance()
+        {
+            TaskCompletionSource previous;
+            lock (_advanceLock)
+            {
+                previous = _advanced;
+                _advanced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            previous.TrySetResult();
+        }
 
         public async Task SubmitAsync(long index, string? text, CancellationToken ct)
         {
@@ -344,11 +419,14 @@ public sealed class Hl7Pipeline
             try
             {
                 _pending[index] = text;
+                bool advanced = false;
                 while (_pending.Remove(_next, out string? ready))
                 {
                     if (ready is not null) await writer.AppendAsync(ready, ct).ConfigureAwait(false);
-                    _next++;
+                    Interlocked.Increment(ref _next);
+                    advanced = true;
                 }
+                if (advanced) SignalAdvance();
             }
             finally
             {

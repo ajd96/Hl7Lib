@@ -16,7 +16,7 @@ public static class Hl7FileWriter
         options ??= new();
         byte[] bytes = options.TextEncoding.GetBytes(message.ToString(options.SegmentTerminator));
         return SafeFile.WriteAsync(path, options.OverwritePolicy,
-            (s, ct) => s.WriteAsync(bytes, ct).AsTask(), cancellationToken);
+            (s, ct) => s.WriteAsync(bytes, ct).AsTask(), cancellationToken, options.Permissions);
     }
 
     /// <summary>
@@ -82,18 +82,11 @@ internal sealed class BatchFileWriter : IAsyncDisposable
 
     public async Task StartAsync(CancellationToken ct)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_finalPath)!);
+        SafeFile.CreateDirectory(Path.GetDirectoryName(_finalPath)!, _options.Permissions);
         if (_options.OverwritePolicy == OverwritePolicy.Fail && File.Exists(_finalPath))
             throw new IOException($"The file '{Path.GetFileName(_finalPath)}' already exists.");
 
-        _stream = new FileStream(_tempPath, new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew,
-            Access = FileAccess.Write,
-            Share = FileShare.None,
-            Options = FileOptions.Asynchronous,
-            BufferSize = 64 * 1024,
-        });
+        _stream = new FileStream(_tempPath, SafeFile.NewFileOptions(_options.Permissions));
 
         if (_envelope is not null)
         {

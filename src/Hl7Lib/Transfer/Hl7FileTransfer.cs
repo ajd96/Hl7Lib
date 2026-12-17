@@ -55,11 +55,7 @@ public sealed class Hl7FileTransfer
         string root = Path.GetFullPath(sourceDirectory);
         if (!Directory.Exists(root)) throw new DirectoryNotFoundException($"Source folder not found: {sourceDirectory}");
 
-        var files = Directory.EnumerateFiles(root, searchPattern, new EnumerationOptions
-        {
-            RecurseSubdirectories = recursive,
-            MatchCasing = MatchCasing.CaseInsensitive,
-        })
+        var files = Directory.EnumerateFiles(root, searchPattern, Hl7Lib.Sources.Hl7Source.FolderEnumeration(recursive, _options.FollowSymbolicLinks))
         .Where(f => !f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
         .Order(StringComparer.OrdinalIgnoreCase)
         .Select(f => (f, Path.GetDirectoryName(Path.GetRelativePath(root, f)) ?? string.Empty));
@@ -167,7 +163,7 @@ public sealed class FileSystemDestination : ITransferDestination
             {
                 EnsureConnected();
                 string dir = string.IsNullOrEmpty(relativeFolder) ? _destination.Path : Path.Combine(_destination.Path, relativeFolder);
-                Directory.CreateDirectory(dir);
+                SafeFile.CreateDirectory(dir, _options.Permissions);
                 string target = Path.Combine(dir, Path.GetFileName(sourceFile));
 
                 if (File.Exists(target))
@@ -179,7 +175,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 }
 
                 temp = SafeFile.TempPathFor(target);
-                string hash = await CopyWithHashAsync(sourceFile, temp, cancellationToken).ConfigureAwait(false);
+                string hash = await CopyWithHashAsync(sourceFile, temp, _options.Permissions, cancellationToken).ConfigureAwait(false);
 
                 if (_options.VerifyChecksum)
                 {
@@ -252,13 +248,13 @@ public sealed class FileSystemDestination : ITransferDestination
         }
     }
 
-    private static async Task<string> CopyWithHashAsync(string source, string temp, CancellationToken ct)
+    private static async Task<string> CopyWithHashAsync(string source, string temp, FilePermissions permissions, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
         await using (input.ConfigureAwait(false))
         {
-            var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous);
+            var output = new FileStream(temp, SafeFile.NewFileOptions(permissions, BufferSize));
             await using (output.ConfigureAwait(false))
             {
                 byte[] buffer = new byte[BufferSize];

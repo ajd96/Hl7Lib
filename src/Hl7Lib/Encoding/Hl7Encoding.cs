@@ -89,7 +89,8 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
 
     /// <summary>
     /// Converts escape sequences back to plain text. Sequences this library does not interpret
-    /// (formatting such as <c>\.br\</c>, character set changes, <c>\Z..\</c>) are kept as they are.
+    /// (formatting such as <c>\.br\</c>, character set changes, <c>\Z..\</c>) are kept as they are, and so are
+    /// <c>\Xhh\</c> sequences that would produce control characters other than CR, LF and tab.
     /// </summary>
     public string Unescape(string? value)
     {
@@ -159,14 +160,23 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
             if (!byte.TryParse(hex.AsSpan(b * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bytes[b]))
                 return null;
         }
+        string text;
         try
         {
-            return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes);
+            text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes);
         }
         catch (DecoderFallbackException)
         {
-            return System.Text.Encoding.Latin1.GetString(bytes);
+            text = System.Text.Encoding.Latin1.GetString(bytes);
         }
+
+        // Only CR, LF and tab are decoded among control characters. Others (NUL, ESC...) could upset logs,
+        // terminals or downstream systems, so those sequences are left as they are, still escaped.
+        foreach (char c in text)
+        {
+            if (char.IsControl(c) && c is not ('\r' or '\n' or '\t')) return null;
+        }
+        return text;
     }
 
     public bool Equals(Hl7Encoding? other) =>

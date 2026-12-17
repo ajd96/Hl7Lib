@@ -30,6 +30,18 @@ public sealed class Hl7FileWriteOptions
 
     /// <summary>Text written between messages in a multi-message file without batch headers. Default: nothing.</summary>
     public string MessageSeparator { get; set; } = string.Empty;
+
+    /// <summary>Linux/macOS permissions for new files and folders. Default: 0640 files, 0750 folders.</summary>
+    public FilePermissions Permissions { get; set; } = FilePermissions.Default;
+
+    internal Hl7FileWriteOptions WithOverwritePolicy(OverwritePolicy policy) => new()
+    {
+        TextEncoding = TextEncoding,
+        OverwritePolicy = policy,
+        SegmentTerminator = SegmentTerminator,
+        MessageSeparator = MessageSeparator,
+        Permissions = Permissions,
+    };
 }
 
 /// <summary>Values for the FHS/BHS batch header segments. Unset values are left empty.</summary>
@@ -132,7 +144,13 @@ public sealed class FileNamingStrategy
         if (string.IsNullOrWhiteSpace(name)) return "message";
         var sb = new StringBuilder(name.Length);
         foreach (char c in name)
-            sb.Append(c < 32 || c is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*' ? '_' : c);
+        {
+            // Control characters and invisible formatting characters (e.g. U+202E right-to-left override, which can
+            // make "a\u202Egpj.exe" display as "aexe.jpg") are replaced as well as characters Windows forbids.
+            bool unsafeChar = char.IsControl(c) || CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Format
+                || c is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*';
+            sb.Append(unsafeChar ? '_' : c);
+        }
 
         string result = sb.ToString().Trim().TrimEnd('.');
         if (result.Length == 0) return "message";

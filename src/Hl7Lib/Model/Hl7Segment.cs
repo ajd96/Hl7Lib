@@ -32,6 +32,7 @@ public sealed class Hl7Segment
     public Hl7Field Field(int number)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
         var fields = EnsureFields();
         while (fields.Count < number) fields.Add(Hl7Field.Parse(string.Empty, Encoding));
         return fields[number - 1];

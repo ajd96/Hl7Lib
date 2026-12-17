@@ -138,6 +138,26 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.Equal("1", rows["Pending"]);
     }
 
+    [Fact]
+    public async Task Oversized_messages_fail_individually_without_being_read()
+    {
+        RequireDatabase();
+        await InsertAsync(Adt(1));
+        await InsertAsync(Adt(2) + new string('x', 5000));
+        await InsertAsync(Adt(3));
+
+        var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            Query = $"SELECT MessageId, MessageText FROM {_table} ORDER BY MessageId",
+            MaxMessageLength = 1000,
+        });
+        var result = await new Hl7Pipeline().RunAsync(source, Ct);
+
+        Assert.Equal([Hl7MessageStatus.Succeeded, Hl7MessageStatus.Invalid, Hl7MessageStatus.Succeeded], result.Messages.Select(m => m.Status));
+        Assert.Contains("limit", result.Messages[1].Error);
+    }
+
     private Task InsertAsync(string text) =>
         ExecuteAsync($"INSERT INTO {_table} (MessageText) VALUES (@t)", ("@t", text));
 

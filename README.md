@@ -14,7 +14,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 86 unit and integration tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 117 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -138,6 +138,7 @@ var back = await Hl7FileReader.ReadAsync(@"D:\HL7\Out\batch.hl7");
 
 **How files are written:**
 - UTF-8 without a byte-order mark. The text encoding and segment terminator are configurable.
+- On Linux and macOS, new files are `0640` (owner read/write, group read) and new folders `0750`, so other local accounts can't read patient data. Set `Permissions = FilePermissions.OperatingSystemDefault` to use the OS defaults instead. Windows applies the folder's access control list.
 - Each file is written to `name.hl7.xxxxxxxx.tmp`, flushed to disk, then renamed. A system watching the folder never sees half a file.
 - If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`. `Overwrite`, `Skip` and `Fail` are also available.
 - File names are cleaned so they're valid on Windows, macOS and Linux.
@@ -176,7 +177,8 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 
 **Input sources:**
 - From memory: `FromString`, `FromStrings`, `FromMessages` (already-parsed messages, modified in place), `FromAsyncStrings`, `FromStream`.
-- From disk: `FromFile`, `FromFolder`.
+- From disk: `FromFile`, `FromFolder`. Folder sources skip hidden files and symbolic links (pass `followSymbolicLinks: true` to follow links).
+- Inputs larger than 100 MB (`Hl7Source.DefaultMaxInputBytes`, adjustable per source) and unreadable files are reported as failed items rather than read, and the run carries on.
 - Several sources in sequence: `Combine`.
 - A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
 
@@ -259,6 +261,8 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 
 **Writing back:**
 - Write-back runs after each message. It can use `@id`, `@status` (Processed / Invalid / Quarantined / Failed / Skipped), `@message`, `@error`, `@outputFile` and `@processedAt`.
+- `@error` never includes the text of exceptions thrown by your modification code or by SQL Server, only their type, because such text can quote patient data. The full exceptions are on `Exception` and `HandlerException` in the results, for your own logging.
+- Messages longer than `MaxMessageLength` (default 100 million characters) are reported as failed without being read into memory.
 - Use `OnlyFor` to limit which outcomes update the database.
 - If write-back blocks against the query that is still reading the same table, set `ReadAllRowsFirst = true`, or enable `READ_COMMITTED_SNAPSHOT` on the database.
 
@@ -286,6 +290,33 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
   - Use `Transfer.MaxConcurrentTransfers` to protect network shares.
 
 Your numbers will differ; run the benchmark on the target server. The full BenchmarkDotNet suite runs without `--quick`.
+
+## Security
+
+A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `tests/Hl7Lib.Tests/SecurityTests.cs` checks each one.
+
+| Risk | Protection |
+|---|---|
+| Path traversal through message values used as file names (e.g. MSH-10 = `../../x`) | File names are cleaned of `/ \ : * ? " < > \|`, control characters and invisible Unicode characters (such as right-to-left override), and of Windows device names |
+| HL7 segment injection (a value containing a line break and a fake segment) | Values are escaped on set; raw values and new segments containing line breaks are rejected |
+| SQL injection | Queries and updates take parameters only |
+| Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux/macOS |
+| Half-written or swapped files | Exclusive creation, temp file then no-overwrite rename |
+| A bad message, a buggy rule or a slow pattern stopping a whole batch | Each is reported as a failed message; patterns time out after 1 second |
+| Memory exhaustion | 100 MB input limit; single-file runs stay within a small window of the oldest unfinished message |
+| Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default |
+| Patient data in error text | Library messages never include field values; exception text from your code is kept out of `Error` and `@error` |
+| Repeated message IDs overwriting each other | Within a run, a repeated file name gets a unique suffix, whatever the overwrite policy |
+| Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF and tab are decoded |
+| Typos or hostile paths such as `PID-5000000` | Path numbers are limited to 99,999 |
+
+**What you still need to provide:** HL7 v2 itself has no encryption or authentication, so protection in transit and at rest comes from the environment:
+- Enable SMB encryption on shares (`Set-SmbShare -EncryptData $true`).
+- Use encrypted SQL connections. Use `TrustServerCertificate=true` only for test servers.
+- Restrict who can write to input folders and destination shares. The SHA-256 check detects corruption in transit, not tampering by someone who can write to the destination.
+- Load SQL `Query`/`Command` text and share passwords from trusted configuration or a secrets store, never from message content or user input.
+- Keep `NetworkShareConnection` lifetimes short: Windows makes the connection available to everything running under the same account until it is closed.
+- Keep the .NET runtime patched (monthly Patch Tuesday updates).
 
 ## Known limits
 

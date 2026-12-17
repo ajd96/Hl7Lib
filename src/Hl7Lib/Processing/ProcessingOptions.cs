@@ -173,12 +173,25 @@ public sealed record Hl7MessageResult
 
     public ValidationResult? Validation { get; init; }
 
+    /// <summary>
+    /// What went wrong. Contains no field values from the library itself; for exceptions thrown by your
+    /// modification code only the exception type is included (the exception is in <see cref="Exception"/>).
+    /// </summary>
     public string? Error { get; init; }
+
+    /// <summary>
+    /// The exception behind a Failed result, for logging in your own code. Its message may quote patient data
+    /// if your code put it there, so treat it as sensitive.
+    /// </summary>
+    public Exception? Exception { get; init; }
 
     public IReadOnlyList<TransferResult> Transfers { get; init; } = [];
 
     /// <summary>Set when a result handler (e.g. SQL write-back) failed for this message.</summary>
     public string? HandlerError { get; init; }
+
+    /// <summary>The exception behind <see cref="HandlerError"/>. Treat its message as sensitive.</summary>
+    public Exception? HandlerException { get; init; }
 
     public bool Succeeded => Status == Hl7MessageStatus.Succeeded;
 }

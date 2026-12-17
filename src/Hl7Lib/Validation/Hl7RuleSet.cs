@@ -89,7 +89,22 @@ public sealed class MessageTypeRules : IHl7Validator
 
     internal void Check(Hl7Message message, List<ValidationIssue> issues)
     {
-        foreach (var rule in _rules) rule(message, issues);
+        foreach (var rule in _rules)
+        {
+            try
+            {
+                rule(message, issues);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                issues.Add(new(ValidationSeverity.Error, "message", "PATTERN_TIMEOUT", "A pattern rule took too long to check and was stopped."));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // A bug in a custom rule fails this message instead of stopping a whole batch.
+                issues.Add(new(ValidationSeverity.Error, "message", "RULE_ERROR", $"A validation rule failed with {ex.GetType().Name}."));
+            }
+        }
     }
 
     /// <summary>The message must contain at least <paramref name="minOccurs"/> (and at most <paramref name="maxOccurs"/>) of a segment.</summary>

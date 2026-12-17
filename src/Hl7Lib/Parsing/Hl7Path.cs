@@ -40,11 +40,17 @@ public sealed partial record Hl7Path
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Hl7Path> Cache = new(StringComparer.Ordinal);
     private const int MaxCacheSize = 4096;
 
+    /// <summary>
+    /// The largest segment occurrence, field, repetition, component or sub-component number accepted (99,999).
+    /// Stops a typo or hostile value such as <c>PID-5000000</c> from creating millions of empty fields.
+    /// </summary>
+    public const int MaxIndex = 99_999;
+
     public static Hl7Path Parse(string path)
     {
         if (path is not null && Cache.TryGetValue(path, out var cached)) return cached;
         if (!TryParse(path, out var result))
-            throw new Hl7PathException($"'{path}' is not a valid HL7 path. Expected a form such as PID-5-1, OBX[2]-5 or PID-3(2)-1.");
+            throw new Hl7PathException($"'{path}' is not a valid HL7 path. Expected a form such as PID-5-1, OBX[2]-5 or PID-3(2)-1, with numbers from 1 to {MaxIndex:N0}.");
         if (Cache.Count < MaxCacheSize) Cache.TryAdd(path!, result);
         return result;
     }
@@ -56,7 +62,10 @@ public sealed partial record Hl7Path
         var m = PathRegex().Match(path.Trim());
         if (!m.Success) return false;
 
-        static int? Num(Group g) => g.Success ? int.Parse(g.Value, CultureInfo.InvariantCulture) : null;
+        static int? Num(Group g) =>
+            !g.Success ? null
+            : int.TryParse(g.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n <= MaxIndex ? n
+            : 0; // too large: rejected by the range check below
         int occ = Num(m.Groups["occ"]) ?? 1;
         int field = Num(m.Groups["field"])!.Value;
         int? rep = Num(m.Groups["rep"]);

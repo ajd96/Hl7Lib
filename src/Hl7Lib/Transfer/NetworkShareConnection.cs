@@ -30,6 +30,8 @@ public sealed record NetworkShareCredential(string UserName, string Password)
 /// using var target = NetworkShareConnection.Connect(@"\\SERVER-B\Inbound", credentialB);
 /// // ... copy files ...
 /// </code>
+/// Windows makes the connection available to everything running under the same account until it is
+/// disconnected, so keep its lifetime short (a <c>using</c> block around the copy).
 /// On macOS and Linux, mount the share with the operating system (e.g. <c>mount -t cifs</c>, or Finder's
 /// "Connect to Server") and use the mounted folder path instead.
 /// </summary>
@@ -74,7 +76,9 @@ public sealed class NetworkShareConnection : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _ = WNetCancelConnection2(_shareRoot, 0, true);
+        // Not forced: if another program (or this one) still has files open on the share, Windows keeps the
+        // connection rather than breaking their work.
+        _ = WNetCancelConnection2(_shareRoot, 0, false);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
