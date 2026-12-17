@@ -1,0 +1,107 @@
+using Hl7Lib.Output;
+
+namespace Hl7Lib.Transfer;
+
+public enum TransferMode
+{
+    /// <summary>Leave the source file in place.</summary>
+    Copy,
+
+    /// <summary>Delete the source file once it has reached every destination.</summary>
+    Move,
+}
+
+public enum TransferStatus
+{
+    Succeeded,
+    Skipped,
+    Failed,
+}
+
+/// <summary>How files are copied or moved to their destinations.</summary>
+public sealed class TransferOptions
+{
+    public TransferMode Mode { get; set; } = TransferMode.Copy;
+
+    /// <summary>
+    /// Used by <see cref="Hl7Lib.Processing.Hl7Pipeline"/>: where finished files are delivered.
+    /// Strings convert automatically, e.g. <c>Destinations = { @"\\server\share\inbound", "/mnt/archive" }</c>.
+    /// </summary>
+    public List<TransferDestination> Destinations { get; } = [];
+
+    /// <summary>Default: <see cref="OverwritePolicy.Fail"/>, so a file already in the destination is reported, not replaced.</summary>
+    public OverwritePolicy OverwritePolicy { get; set; } = OverwritePolicy.Fail;
+
+    /// <summary>Re-read each copy and compare its SHA-256 hash with the source. Default: true.</summary>
+    public bool VerifyChecksum { get; set; } = true;
+
+    /// <summary>Extra attempts after a transient I/O error, such as a brief network drop. Default: 3.</summary>
+    public int RetryCount { get; set; } = 3;
+
+    /// <summary>The wait before the first retry; it doubles on each later retry. Default: 1 second.</summary>
+    public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The most files copied at the same time, so a network share is not flooded. Default: 4.</summary>
+    public int MaxConcurrentTransfers { get; set; } = 4;
+
+    /// <summary>Keep the source file's last-modified time on the copy. Default: true.</summary>
+    public bool PreserveTimestamps { get; set; } = true;
+
+    internal void Validate()
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(RetryCount);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxConcurrentTransfers, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(RetryDelay, TimeSpan.Zero);
+    }
+}
+
+/// <summary>
+/// A folder files are delivered to: a local folder (<c>C:\Out</c>, <c>/var/hl7/out</c>), a Windows share
+/// (<c>\\server\share\hl7</c>) or a network drive mounted on macOS/Linux (<c>/Volumes/HL7</c>, <c>/mnt/hl7</c>).
+/// </summary>
+/// <param name="Path">The destination folder. It is created if it does not exist.</param>
+/// <param name="Credential">
+/// Windows only: the account used to connect to the share in <paramref name="Path"/>. Leave null to use the
+/// account the application runs as (recommended). On macOS and Linux, mount the share first instead.
+/// </param>
+public sealed record TransferDestination(string Path, NetworkShareCredential? Credential = null)
+{
+    public static implicit operator TransferDestination(string path) => new(path);
+
+    public static TransferDestination FromString(string path) => new(path);
+
+    public override string ToString() => Path;
+}
+
+/// <summary>The outcome of sending one file to one destination.</summary>
+public sealed record TransferResult(
+    string SourceFile,
+    string Destination,
+    TransferStatus Status,
+    string? DestinationFile = null,
+    int Attempts = 0,
+    string? Error = null,
+    string? Sha256 = null)
+{
+    public bool Succeeded => Status == TransferStatus.Succeeded;
+}
+
+/// <summary>The outcome of a transfer run.</summary>
+public sealed class TransferReport
+{
+    public TransferReport(IReadOnlyList<TransferResult> results, TimeSpan elapsed)
+    {
+        Results = results;
+        Elapsed = elapsed;
+    }
+
+    public IReadOnlyList<TransferResult> Results { get; }
+    public TimeSpan Elapsed { get; }
+    public int SucceededCount => Results.Count(r => r.Status == TransferStatus.Succeeded);
+    public int SkippedCount => Results.Count(r => r.Status == TransferStatus.Skipped);
+    public int FailedCount => Results.Count(r => r.Status == TransferStatus.Failed);
+    public bool AllSucceeded => FailedCount == 0;
+
+    public override string ToString() =>
+        $"{Results.Count} transfers: {SucceededCount} succeeded, {SkippedCount} skipped, {FailedCount} failed in {Elapsed.TotalSeconds:F1}s";
+}

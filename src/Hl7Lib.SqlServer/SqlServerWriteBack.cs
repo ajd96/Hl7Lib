@@ -1,0 +1,107 @@
+using System.Data;
+using System.Text.RegularExpressions;
+using Hl7Lib.Processing;
+using Hl7Lib.Sources;
+using Microsoft.Data.SqlClient;
+
+namespace Hl7Lib.SqlServer;
+
+/// <summary>Settings for updating SQL Server after each message is processed.</summary>
+public sealed class SqlWriteBackOptions
+{
+    public required string ConnectionString { get; set; }
+
+    /// <summary>
+    /// The statement run for each message. It can use these parameters:
+    /// <list type="bullet">
+    /// <item><c>@id</c>: the row key read by <see cref="SqlServerSource"/>.</item>
+    /// <item><c>@status</c>: see <see cref="StatusText"/>.</item>
+    /// <item><c>@message</c>: the processed HL7 text (NULL if it could not be parsed).</item>
+    /// <item><c>@error</c>: the error description, or NULL.</item>
+    /// <item><c>@outputFile</c>: the file written, or NULL.</item>
+    /// <item><c>@processedAt</c>: the UTC time.</item>
+    /// </list>
+    /// For example:
+    /// <c>UPDATE dbo.Hl7Messages SET Status = @status, ProcessedAt = @processedAt, Error = @error WHERE MessageId = @id</c>.
+    /// </summary>
+    public required string Command { get; set; }
+
+    public int CommandTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// The <c>@status</c> value for each outcome. Default: Processed, Skipped, Invalid, Quarantined, Failed.
+    /// </summary>
+    public Func<Hl7MessageStatus, string> StatusText { get; set; } = status => status switch
+    {
+        Hl7MessageStatus.Succeeded => "Processed",
+        _ => status.ToString(),
+    };
+
+    /// <summary>Only update rows for these outcomes. Default: every outcome.</summary>
+    public HashSet<Hl7MessageStatus>? OnlyFor { get; set; }
+}
+
+/// <summary>
+/// Updates a SQL Server row after each message completes (e.g. marks it Processed or Failed, or stores the
+/// modified message). Add it to <see cref="Hl7ProcessingOptions.ResultHandlers"/>. It is thread-safe: each call
+/// uses its own pooled connection.
+/// </summary>
+public sealed partial class SqlServerWriteBack : IHl7ResultHandler
+{
+    private readonly SqlWriteBackOptions _options;
+    private readonly HashSet<string> _usedParameters;
+
+    public SqlServerWriteBack(SqlWriteBackOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ConnectionString);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.Command);
+        _options = options;
+        _usedParameters = ParameterRegex().Matches(options.Command).Select(m => m.Groups[1].Value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    [GeneratedRegex(@"@(\w+)")]
+    private static partial Regex ParameterRegex();
+
+    public async ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (_options.OnlyFor is { } only && !only.Contains(result.Status)) return;
+
+        var connection = new SqlConnection(_options.ConnectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var command = new SqlCommand(_options.Command, connection) { CommandTimeout = _options.CommandTimeoutSeconds };
+            await using (command.ConfigureAwait(false))
+            {
+                Add(command, "id", SqlDbType.NVarChar, 450, result.SourceId);
+                Add(command, "status", SqlDbType.NVarChar, 50, _options.StatusText(result.Status));
+                Add(command, "message", SqlDbType.NVarChar, -1, message?.ToString());
+                Add(command, "error", SqlDbType.NVarChar, -1, result.Error ?? result.HandlerError);
+                Add(command, "outputFile", SqlDbType.NVarChar, 4000, result.OutputFile);
+                if (_usedParameters.Contains("processedAt"))
+                    command.Parameters.Add(new SqlParameter("@processedAt", SqlDbType.DateTime2) { Value = DateTime.UtcNow });
+
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void Add(SqlCommand command, string name, SqlDbType type, int size, string? value)
+    {
+        if (!_usedParameters.Contains(name)) return;
+        command.Parameters.Add(new SqlParameter("@" + name, type, size) { Value = (object?)value ?? DBNull.Value });
+    }
+}
+
+/// <summary>Adds <c>Hl7Source.FromSqlServer(...)</c>.</summary>
+public static class Hl7SqlSourceExtensions
+{
+    extension(Hl7Source)
+    {
+        /// <summary>Reads messages from SQL Server, one row per message.</summary>
+        public static IHl7Source FromSqlServer(SqlSourceOptions options) => new SqlServerSource(options);
+    }
+}

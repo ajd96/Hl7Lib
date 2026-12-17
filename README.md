@@ -1,1 +1,295 @@
 # Hl7Lib
+
+A lightweight HL7 v2 library for .NET 11. It can:
+
+- parse and modify HL7 v2 messages
+- validate them
+- write `.hl7` files, one per message or one combined file
+- process large batches in parallel
+- copy or move the finished files to local or network folders on Windows, macOS and Linux
+
+An optional package reads messages from Microsoft SQL Server and writes results back to it.
+
+| Project | What it is |
+|---|---|
+| `src/Hl7Lib` | The library. No third-party dependencies. |
+| `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
+| `tests/Hl7Lib.Tests` | 86 unit and integration tests (xUnit v3). |
+| `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
+| `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
+| `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
+
+## Build and test
+
+You need the .NET 11 SDK.
+
+```bash
+dotnet build Hl7Lib.slnx
+```
+
+```bash
+dotnet test --project tests/Hl7Lib.Tests
+```
+
+```bash
+dotnet run --project samples/Hl7Lib.Sample
+```
+
+To run the SQL Server tests, point them at an empty test database (Docker works well):
+
+```bash
+export HL7LIB_SQL_CONNECTION="Server=localhost,1433;Database=Hl7Test;User Id=sa;Password=...;Encrypt=true;TrustServerCertificate=true"
+```
+
+```bash
+dotnet test --project tests/Hl7Lib.SqlServer.Tests
+```
+
+## How it fits together
+
+```
+ Sources                     Hl7Pipeline (per message, optionally in parallel)        Output              Transfer
+ ─────────────               ─────────────────────────────────────────────────        ──────────          ─────────────────
+ Strings / messages   ──►   Parse → Validate → Modify (your code) → Validate   ──►   One file each  ──►  Local folders
+ Streams / async lists                     │                                         or one combined     \\server\share
+ Files / folders                           └─ invalid ─► quarantine folder           file (FHS/BHS)      /mnt, /Volumes
+ SQL Server                                                                                              + SQL write-back
+```
+
+| Folder | Main types |
+|---|---|
+| `Model/` | `Hl7Message`, `Hl7Segment`, `Hl7Field`, `Hl7Repetition`, `Hl7Component` |
+| `Encoding/` | `Hl7Encoding`: the delimiters declared in MSH-1/MSH-2, plus escaping (`\F\ \S\ \T\ \R\ \E\ \Xhh\`) |
+| `Parsing/` | `Hl7Parser`, `Hl7BatchSplitter`, `Hl7Path` |
+| `Validation/` | `StructuralValidator`, `Hl7RuleSet`, `ValidationResult` |
+| `Sources/` | `Hl7Source` factory methods, `IHl7Source` |
+| `Output/` | `Hl7FileWriter`, `Hl7FileReader`, `OutputOptions`, `FileNamingStrategy` |
+| `Transfer/` | `Hl7FileTransfer`, `FileSystemDestination`, `ITransferDestination`, `NetworkShareConnection` |
+| `Processing/` | `Hl7Pipeline`, `Hl7ProcessingOptions`, `Hl7ProcessingResult` |
+
+## Editing messages
+
+```csharp
+var msg = Hl7Message.Parse(text);          // accepts CR, LF or CRLF; strips MLLP framing
+
+string family = msg["PID-5-1"];            // or msg.GetValue("PID.5.1")
+msg["MSH-5"] = "NEW_RECEIVER";
+msg.SetValue("PID-5-1", "O'BRIEN|SMITH");  // delimiters escaped for you -> O'BRIEN\F\SMITH
+msg.SetValue("PID-3(2)-1", "NHS123");      // repetition 2 of PID-3
+msg["OBX[2]-5"] = "140";                   // the 2nd OBX segment
+msg.SetValueInAll("OBX-11", "F");          // every OBX
+msg.SetRawValue("PID-5", "SMITH^JOHN");    // already-encoded text
+
+msg.AddSegment("NTE|1||Comment");
+msg.InsertSegmentAfter("PID", "PD1|||Practice");
+msg.RemoveSegments("NK1");
+
+string hl7 = msg.ToString();               // segments end with \r, as the standard requires
+```
+
+**Path syntax:** `SEG[occurrence]-field(repetition)-component-subcomponent`.
+- All numbers are 1-based, and `-` or `.` can be used as separators.
+- MSH numbering follows the standard: MSH-1 is the field separator and MSH-2 is the encoding characters.
+
+**Reading values:**
+- Values come back as plain text, with escape sequences decoded.
+- If the addressed item still has parts (e.g. the whole of `PID-5`), its encoded text is returned instead.
+- A missing segment or field reads as an empty string. Setting a value on a missing segment throws `Hl7PathException`.
+
+**Round-tripping:** parsing is lazy. Segments and fields are only split up when you read or change them, so anything you don't touch is written back byte-for-byte.
+
+**Thread safety:** an `Hl7Message` isn't thread-safe, even for reads, because of the lazy parsing. The pipeline gives each message to exactly one worker, so you don't need to do anything there.
+
+## Validation
+
+There are three levels:
+
+| Level | Checks |
+|---|---|
+| **Structural** (default) | The message starts with MSH; segment IDs are valid; MSH-9, MSH-10, MSH-11 and MSH-12 are present; MSH-7 is a valid date; the version is a known HL7 v2 version. |
+| **Rules** | Structural checks plus your own `Hl7RuleSet` (see below). |
+| **Full conformance** | Not built in. Plug any validator in through `IHl7Validator`, e.g. a wrapper around NHapi. |
+
+```csharp
+var rules = new Hl7RuleSet()
+    .ForAllMessages().RequireField("PID-3")
+    .ForMessageType("ADT^A01")                 // or "ADT" for any trigger, or "*"
+        .RequireSegment("PV1")
+        .SegmentOrder("MSH", "EVN", "PID", "PV1")
+        .AllowedValues("PID-8", "M", "F", "O", "U")
+        .MaxLength("PID-5-1", 50)
+        .IsDateTime("PID-7")
+        .Matches("PID-3-1", @"^\d+$", "must be numeric")
+        .Custom("PV1", m => m["PV1-2"] == "I" && m["PV1-3"] == "" ? "Inpatients need a location." : null);
+
+ValidationResult result = rules.Validate(msg);
+```
+
+Each issue has a severity, a location (e.g. `OBX[2]-11`) and a rule code. Issue text never includes field values, so reports and logs don't expose patient data.
+
+## Writing `.hl7` files
+
+```csharp
+await Hl7FileWriter.WriteAsync(msg, @"D:\HL7\Out\MSG00001.hl7");
+await Hl7FileWriter.WriteManyAsync(messages, @"D:\HL7\Out\batch.hl7",
+    envelope: new BatchEnvelopeOptions { SendingApplication = "HL7LIB" });   // FHS/BHS ... BTS/FTS
+var back = await Hl7FileReader.ReadAsync(@"D:\HL7\Out\batch.hl7");
+```
+
+**How files are written:**
+- UTF-8 without a byte-order mark. The text encoding and segment terminator are configurable.
+- Each file is written to `name.hl7.xxxxxxxx.tmp`, flushed to disk, then renamed. A system watching the folder never sees half a file.
+- If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`. `Overwrite`, `Skip` and `Fail` are also available.
+- File names are cleaned so they're valid on Windows, macOS and Linux.
+
+## Processing many messages (the pipeline)
+
+```csharp
+var options = new Hl7ProcessingOptions
+{
+    MaxDegreeOfParallelism = Environment.ProcessorCount,   // default 1
+    Validation = new()
+    {
+        Level = ValidationLevel.Rules, RuleSet = rules,
+        When = ValidationStage.Both,                       // before and after your changes
+        OnFailure = FailureAction.Quarantine,              // or Skip / Stop
+        QuarantineDirectory = @"D:\HL7\Quarantine",
+    },
+    Output = new()
+    {
+        Mode = OutputMode.FilePerMessage,                  // or SingleFile / None (results stay in memory)
+        Directory = @"D:\HL7\Out",
+        FileNaming = FileNamingStrategy.ByControlId,       // BySourceName, ByMessageTypeAndTimestamp, Custom(...)
+    },
+    Transfer = new() { Mode = TransferMode.Copy, VerifyChecksum = true, RetryCount = 3 },
+};
+options.Transfer.Destinations.Add(@"\\SERVER-B\Inbound\HL7");
+options.Transfer.Destinations.Add("/mnt/archive/hl7");
+
+var result = await new Hl7Pipeline(options).RunAsync(
+    Hl7Source.FromFolder(@"D:\HL7\In", "*.hl7", recursive: true),
+    msg => msg["MSH-5"] = "NEW_RECEIVER",
+    cancellationToken);
+
+Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarantined, ..."
+```
+
+**Input sources:**
+- From memory: `FromString`, `FromStrings`, `FromMessages` (already-parsed messages, modified in place), `FromAsyncStrings`, `FromStream`.
+- From disk: `FromFile`, `FromFolder`.
+- Several sources in sequence: `Combine`.
+- A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
+
+**Output modes:**
+- `FilePerMessage`: one `.hl7` file for each message.
+- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind.
+- `None`: no files are written. Processed messages come back in `result.SucceededMessages`.
+
+**Results:**
+- Each message gets its own outcome, in input order: status, failing stage, validation issues, output file and transfer results.
+- A message that fails to parse, fails validation, or throws in your code doesn't stop the run, unless you choose `FailureAction.Stop` or `ContinueOnError = false`.
+
+**Async changes:** if your change calls a database or API, pass `async (msg, ct) => { ... }`.
+
+## Copying files between servers (Windows, macOS, Linux)
+
+```csharp
+var transfer = new Hl7FileTransfer(new TransferOptions
+{
+    Mode = TransferMode.Copy,            // Move deletes the source once every destination has it
+    VerifyChecksum = true,               // SHA-256 of the copy is compared with the source
+    RetryCount = 3,                      // retries brief network drops, waiting longer each time
+    MaxConcurrentTransfers = 4,
+    OverwritePolicy = OverwritePolicy.Fail,
+});
+
+await transfer.TransferFileAsync(@"\\SERVER-A\HL7\Completed\ADT_0001.hl7", @"\\SERVER-B\Inbound\HL7");
+await transfer.TransferFilesAsync(files, [@"\\SERVER-B\Inbound\HL7", @"\\SERVER-C\Archive"]);
+await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\Inbound\HL7"], "*.hl7", recursive: true);
+```
+
+**What it supports:**
+- Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on macOS (`/Volumes/...`) or Linux (`/mnt/...`).
+- Each copy is written as a `.tmp` file and renamed when complete. In-progress `.tmp` files are ignored as sources.
+- Sub-folders are recreated at the destination.
+
+**Which account connects to a share:**
+- **Recommended:** run the app as a domain service account that has read access on the source share and write access on the destination share. No password is stored anywhere.
+- **Windows only, a specific account:** give the destination a credential, or connect explicitly. Load the password from a secrets store, never from code.
+
+  ```csharp
+  var cred = new NetworkShareCredential(@"DOMAIN\svc-hl7", passwordFromVault);
+  options.Transfer.Destinations.Add(new TransferDestination(@"\\SERVER-B\Inbound\HL7", cred));
+
+  using var source = NetworkShareConnection.Connect(@"\\SERVER-A\HL7", credA);   // for reading
+  ```
+
+  Windows allows one account per server per session. If you see error 1219, another connection to that server is using a different account.
+- **macOS and Linux:** .NET can't log in to SMB shares itself. Mount the share with the OS (`mount -t cifs`, `/etc/fstab`, Finder's "Connect to Server") and use the mounted path.
+- **Network:** SMB (TCP 445) must be open between the servers.
+
+**Other destinations:** implement `ITransferDestination` (e.g. SFTP or cloud storage) and pass it to `TransferFilesAsync`.
+
+## SQL Server (`Hl7Lib.SqlServer`)
+
+```csharp
+var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+{
+    ConnectionString = config["Hl7Db"],    // e.g. Integrated Security=true;Encrypt=true
+    Query = "SELECT MessageId, MessageText FROM dbo.Hl7Messages WHERE Status = @status ORDER BY MessageId",
+    Parameters = { ["@status"] = "Pending" },
+    IdColumn = "MessageId",
+    MessageColumn = "MessageText",          // nvarchar/varchar/text, or UTF-8 varbinary
+});
+
+options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
+{
+    ConnectionString = config["Hl7Db"],
+    Command = "UPDATE dbo.Hl7Messages SET Status = @status, Processed = @message, Error = @error, " +
+              "ProcessedAt = @processedAt WHERE MessageId = @id",
+}));
+
+var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"] = "NEW_RECEIVER");
+```
+
+**Reading:**
+- Rows are streamed one at a time, so large tables don't fill memory.
+- Queries take parameters only; never build the SQL text from user input.
+- Line endings stored in the database (often `\n` or `\r\n`) are converted to `\r`.
+
+**Writing back:**
+- Write-back runs after each message. It can use `@id`, `@status` (Processed / Invalid / Quarantined / Failed / Skipped), `@message`, `@error`, `@outputFile` and `@processedAt`.
+- Use `OnlyFor` to limit which outcomes update the database.
+- If write-back blocks against the query that is still reading the same table, set `ReadAllRowsFirst = true`, or enable `READ_COMMITTED_SNAPSHOT` on the database.
+
+**Accounts:** use one that can only read the source table, plus update rights where write-back needs them.
+
+## Parallelism: measured results
+
+`dotnet run -c Release --project benchmarks/Hl7Lib.Benchmarks -- --quick` on a 4-core Linux cloud machine (best of 3):
+
+| Workload | Messages | 1 worker | 4 workers | 16 workers |
+|---|---|---|---|---|
+| Parse + edit in memory | 500 | 25 ms | 19 ms (1.3×) | 10 ms (2.4×) |
+| Parse + edit in memory | 5,000 | 112 ms | 42 ms (2.6×) | 45 ms (2.5×) |
+| Parse + edit + write one file each (local disk) | 500 | 203 ms | 104 ms (2.0×) | 93 ms (2.2×) |
+| Parse + edit + write one file each (local disk) | 5,000 | 1,375 ms | 697 ms (2.0×) | 650 ms (2.1×) |
+| Parse + edit + 2 ms lookup per message (e.g. database) | 500 | 2,000 ms | 499 ms (4.0×) | 127 ms (15.8×) |
+
+**What this means:**
+- **500 messages of plain editing** take well under a second however you run them, so parallelism hardly matters.
+- **Writing files** roughly halves the time. Each file is flushed to disk for safety, and that is the limit.
+- **Slow per-message work** (database lookups, API calls, network shares) is where parallelism really pays off. Speed-up rises almost in line with the number of workers, even beyond the number of cores, because workers spend their time waiting.
+- **Suggested settings:**
+  - Start with `Environment.ProcessorCount` for CPU or disk work.
+  - Use a higher number when the per-message work waits on another system, but keep it within what that system can handle.
+  - Use `Transfer.MaxConcurrentTransfers` to protect network shares.
+
+Your numbers will differ; run the benchmark on the target server. The full BenchmarkDotNet suite runs without `--quick`.
+
+## Known limits
+
+- **No network transport (MLLP):** this library works with messages and files, not live connections.
+- **No full HL7 conformance checking:** there are no per-version message structures or code tables. Use `IHl7Validator` to plug one in.
+- **Shares on macOS and Linux** must be mounted by the OS before use.
+- **Windows share login not tested here:** `NetworkShareConnection` calls the Windows API and was compiled and analysed, but couldn't be run on the Linux build machine. Test it on your Windows servers before production use.

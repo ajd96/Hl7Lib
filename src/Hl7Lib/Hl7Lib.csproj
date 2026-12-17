@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Hl7Lib</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <PackageId>Hl7Lib</PackageId>
+    <Version>1.0.0</Version>
+    <Description>Lightweight HL7 v2 library: parse, modify, validate, write .hl7 files, process in parallel and transfer to local or network locations.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hl7Lib.Tests" />
+  </ItemGroup>
+</Project>

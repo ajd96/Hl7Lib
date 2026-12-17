@@ -1,0 +1,152 @@
+using System.Data;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Hl7Lib.Sources;
+using Microsoft.Data.SqlClient;
+
+namespace Hl7Lib.SqlServer;
+
+/// <summary>Where to read HL7 messages from in SQL Server.</summary>
+public sealed class SqlSourceOptions
+{
+    /// <summary>
+    /// For example <c>Server=sql01;Database=Hl7;Integrated Security=true;Encrypt=true</c> (Windows authentication),
+    /// or a SQL login / Microsoft Entra ID connection string. Load it from configuration, not source code.
+    /// </summary>
+    public required string ConnectionString { get; set; }
+
+    /// <summary>
+    /// A SELECT returning one row per message, e.g.
+    /// <c>SELECT MessageId, MessageText FROM dbo.Hl7Messages WHERE Status = @status ORDER BY MessageId</c>.
+    /// Put values in <see cref="Parameters"/>; never build the query by joining user input into the text.
+    /// </summary>
+    public required string Query { get; set; }
+
+    /// <summary>Query parameters, e.g. <c>["@status"] = "Pending"</c>. A <see cref="SqlParameter"/> value is used as-is.</summary>
+    public Dictionary<string, object?> Parameters { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The column holding each row's key, used for results, file names and write-back. Default: <c>MessageId</c>.</summary>
+    public string IdColumn { get; set; } = "MessageId";
+
+    /// <summary>The column holding the HL7 text (<c>nvarchar</c>, <c>varchar</c>, <c>text</c> or UTF-8 <c>varbinary</c>). Default: <c>MessageText</c>.</summary>
+    public string MessageColumn { get; set; } = "MessageText";
+
+    public int CommandTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// Read every row before processing starts, closing the query first. Use this when write-back updates the
+    /// same table and you see blocking. Default false: rows are streamed one at a time so memory stays low.
+    /// </summary>
+    public bool ReadAllRowsFirst { get; set; }
+
+    /// <summary>The text encoding of <c>varbinary</c> message columns. Default: UTF-8.</summary>
+    public Encoding BinaryEncoding { get; set; } = Encoding.UTF8;
+}
+
+/// <summary>
+/// Reads HL7 messages from SQL Server, one row per message. Rows are streamed, so large tables do not fill memory.
+/// </summary>
+public sealed class SqlServerSource : IHl7Source
+{
+    private readonly SqlSourceOptions _options;
+
+    public SqlServerSource(SqlSourceOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ConnectionString);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.Query);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.IdColumn);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.MessageColumn);
+        _options = options;
+    }
+
+    public async IAsyncEnumerable<Hl7SourceItem> ReadAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        if (_options.ReadAllRowsFirst)
+        {
+            var rows = new List<Hl7SourceItem>();
+            await foreach (var row in ReadRowsAsync(cancellationToken).ConfigureAwait(false)) rows.Add(row);
+            foreach (var row in rows) yield return row;
+            yield break;
+        }
+
+        await foreach (var row in ReadRowsAsync(cancellationToken).ConfigureAwait(false))
+            yield return row;
+    }
+
+    private async IAsyncEnumerable<Hl7SourceItem> ReadRowsAsync([EnumeratorCancellation] CancellationToken ct)
+    {
+        var connection = new SqlConnection(_options.ConnectionString);
+        await using (connection.ConfigureAwait(false))
+        {
+            await connection.OpenAsync(ct).ConfigureAwait(false);
+            var command = new SqlCommand(_options.Query, connection) { CommandTimeout = _options.CommandTimeoutSeconds };
+            await using (command.ConfigureAwait(false))
+            {
+                foreach (var (name, value) in _options.Parameters)
+                {
+                    if (value is SqlParameter p) command.Parameters.Add(p);
+                    else command.Parameters.AddWithValue(name.StartsWith('@') ? name : "@" + name, value ?? DBNull.Value);
+                }
+
+                // SequentialAccess streams large nvarchar(max) values instead of buffering whole rows;
+                // columns must then be read in ordinal order.
+                var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                {
+                    int idOrdinal = GetOrdinal(reader, _options.IdColumn);
+                    int msgOrdinal = GetOrdinal(reader, _options.MessageColumn);
+                    bool binary = reader.GetFieldType(msgOrdinal) == typeof(byte[]);
+
+                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                        string id;
+                        string text;
+                        if (idOrdinal < msgOrdinal)
+                        {
+                            id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
+                            text = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            text = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
+                            id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
+                        }
+                        yield return new Hl7SourceItem(id, text);
+                    }
+                }
+            }
+        }
+    }
+
+    private static int GetOrdinal(SqlDataReader reader, string column)
+    {
+        try
+        {
+            return reader.GetOrdinal(column);
+        }
+        catch (IndexOutOfRangeException)
+        {
+            throw new InvalidOperationException($"The query does not return a column named '{column}'.");
+        }
+    }
+
+    private static async Task<string> ReadIdAsync(SqlDataReader reader, int ordinal, CancellationToken ct) =>
+        await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)
+            ? string.Empty
+            : Convert.ToString(reader.GetValue(ordinal), CultureInfo.InvariantCulture) ?? string.Empty;
+
+    private async Task<string> ReadMessageAsync(SqlDataReader reader, int ordinal, bool binary, CancellationToken ct)
+    {
+        if (await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)) return string.Empty;
+        if (binary)
+        {
+            using var stream = reader.GetStream(ordinal);
+            using var sr = new StreamReader(stream, _options.BinaryEncoding);
+            return await sr.ReadToEndAsync(ct).ConfigureAwait(false);
+        }
+        using var textReader = reader.GetTextReader(ordinal);
+        return await textReader.ReadToEndAsync(ct).ConfigureAwait(false);
+    }
+}

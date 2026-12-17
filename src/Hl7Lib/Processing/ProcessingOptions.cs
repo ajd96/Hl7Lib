@@ -1,0 +1,232 @@
+using Hl7Lib.Output;
+using Hl7Lib.Sources;
+using Hl7Lib.Transfer;
+using Hl7Lib.Validation;
+
+namespace Hl7Lib.Processing;
+
+public enum ValidationLevel
+{
+    None,
+
+    /// <summary>Basic structure and required MSH fields (<see cref="StructuralValidator"/>).</summary>
+    Structural,
+
+    /// <summary>Structural checks plus your <see cref="ValidationOptions.RuleSet"/>.</summary>
+    Rules,
+}
+
+[Flags]
+public enum ValidationStage
+{
+    BeforeModify = 1,
+    AfterModify = 2,
+    Both = BeforeModify | AfterModify,
+}
+
+public enum FailureAction
+{
+    /// <summary>Report the message as invalid and carry on with the others.</summary>
+    Skip,
+
+    /// <summary>Copy the original message and a list of its problems to the quarantine folder, then carry on.</summary>
+    Quarantine,
+
+    /// <summary>Stop the whole run.</summary>
+    Stop,
+}
+
+public sealed class ValidationOptions
+{
+    /// <summary>Default: <see cref="ValidationLevel.Structural"/>.</summary>
+    public ValidationLevel Level { get; set; } = ValidationLevel.Structural;
+
+    /// <summary>The rules used at <see cref="ValidationLevel.Rules"/>.</summary>
+    public Hl7RuleSet? RuleSet { get; set; }
+
+    /// <summary>A custom validator (e.g. an adapter to a full-conformance library). Replaces the level's validator when set.</summary>
+    public IHl7Validator? Validator { get; set; }
+
+    /// <summary>Default: <see cref="ValidationStage.Both"/>.</summary>
+    public ValidationStage When { get; set; } = ValidationStage.Both;
+
+    /// <summary>What happens to a message that fails validation or cannot be parsed. Default: <see cref="FailureAction.Skip"/>.</summary>
+    public FailureAction OnFailure { get; set; } = FailureAction.Skip;
+
+    /// <summary>Required with <see cref="FailureAction.Quarantine"/>.</summary>
+    public string? QuarantineDirectory { get; set; }
+
+    public bool TreatWarningsAsErrors { get; set; }
+
+    internal IHl7Validator? GetValidator() => Validator ?? Level switch
+    {
+        ValidationLevel.None => null,
+        ValidationLevel.Structural => StructuralValidator.Instance,
+        _ => RuleSet ?? throw new InvalidOperationException("ValidationLevel.Rules needs a RuleSet (or a custom Validator)."),
+    };
+}
+
+/// <summary>Settings for <see cref="Hl7Pipeline"/>.</summary>
+public sealed class Hl7ProcessingOptions
+{
+    /// <summary>
+    /// How many messages are processed at the same time. Default 1 (one at a time). Use
+    /// <c>Environment.ProcessorCount</c> to use every core, or a higher number when the per-message work
+    /// waits on a database, API or network share.
+    /// </summary>
+    public int MaxDegreeOfParallelism { get; set; } = 1;
+
+    public ValidationOptions Validation { get; set; } = new();
+
+    public OutputOptions Output { get; set; } = new();
+
+    /// <summary>Delivery of output files. Nothing is transferred unless <see cref="TransferOptions.Destinations"/> has entries.</summary>
+    public TransferOptions Transfer { get; set; } = new();
+
+    /// <summary>
+    /// Default true: a failed message is reported and the run carries on. When false, the run stops at the first
+    /// message that does not succeed.
+    /// </summary>
+    public bool ContinueOnError { get; set; } = true;
+
+    /// <summary>
+    /// Keep each processed <see cref="Hl7Message"/> in the results (needed to get messages back in memory).
+    /// Default true; set false for very large runs that only write files.
+    /// </summary>
+    public bool RetainMessages { get; set; } = true;
+
+    /// <summary>Receives a progress update after each message. Called from worker threads.</summary>
+    public IProgress<Hl7Progress>? Progress { get; set; }
+
+    /// <summary>Called after each message, e.g. to update a database row. Must be thread-safe.</summary>
+    public List<IHl7ResultHandler> ResultHandlers { get; } = [];
+
+    internal void Validate()
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxDegreeOfParallelism, 1);
+        if (Output.Mode != OutputMode.None && string.IsNullOrWhiteSpace(Output.Directory))
+            throw new InvalidOperationException("Output.Directory is required when Output.Mode writes files.");
+        if (Validation.OnFailure == FailureAction.Quarantine && string.IsNullOrWhiteSpace(Validation.QuarantineDirectory))
+            throw new InvalidOperationException("Validation.QuarantineDirectory is required with FailureAction.Quarantine.");
+        if (Transfer.Destinations.Count > 0 && Output.Mode == OutputMode.None)
+            throw new InvalidOperationException("Transfer destinations need output files: set Output.Mode to FilePerMessage or SingleFile.");
+        _ = Validation.GetValidator();
+        Transfer.Validate();
+    }
+}
+
+public sealed record Hl7Progress(long Processed, long Succeeded, long NotSucceeded, TimeSpan Elapsed);
+
+/// <summary>Runs after each message completes, whatever its outcome (e.g. SQL write-back).</summary>
+public interface IHl7ResultHandler
+{
+    /// <param name="result">The outcome.</param>
+    /// <param name="message">The processed message, or null if it could not be parsed.</param>
+    /// <param name="cancellationToken">Cancelled when the run is cancelled.</param>
+    ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken);
+}
+
+public enum Hl7MessageStatus
+{
+    Succeeded,
+
+    /// <summary>Not written because a file with the same name exists and the policy is Skip.</summary>
+    Skipped,
+
+    /// <summary>Failed validation (or could not be parsed) and was skipped.</summary>
+    Invalid,
+
+    /// <summary>Failed validation (or could not be parsed) and was copied to the quarantine folder.</summary>
+    Quarantined,
+
+    /// <summary>An error while modifying, writing or transferring the message.</summary>
+    Failed,
+}
+
+public enum Hl7ProcessingStage
+{
+    Parse,
+    ValidateBefore,
+    Modify,
+    ValidateAfter,
+    Output,
+    Transfer,
+    Completed,
+}
+
+/// <summary>The outcome for one message.</summary>
+public sealed record Hl7MessageResult
+{
+    public required long Index { get; init; }
+    public required string SourceId { get; init; }
+    public string? SourcePath { get; init; }
+    public required Hl7MessageStatus Status { get; init; }
+
+    /// <summary>Where processing finished: <see cref="Hl7ProcessingStage.Completed"/>, or the stage that failed.</summary>
+    public Hl7ProcessingStage Stage { get; init; } = Hl7ProcessingStage.Completed;
+
+    /// <summary>The processed message (when <see cref="Hl7ProcessingOptions.RetainMessages"/> is true).</summary>
+    public Hl7Message? Message { get; init; }
+
+    /// <summary>The file written for this message (per-message mode), or the quarantine file.</summary>
+    public string? OutputFile { get; init; }
+
+    public ValidationResult? Validation { get; init; }
+
+    public string? Error { get; init; }
+
+    public IReadOnlyList<TransferResult> Transfers { get; init; } = [];
+
+    /// <summary>Set when a result handler (e.g. SQL write-back) failed for this message.</summary>
+    public string? HandlerError { get; init; }
+
+    public bool Succeeded => Status == Hl7MessageStatus.Succeeded;
+}
+
+/// <summary>The outcome of a pipeline run.</summary>
+public sealed class Hl7ProcessingResult
+{
+    internal Hl7ProcessingResult(IReadOnlyList<Hl7MessageResult> messages, string? singleFile,
+        IReadOnlyList<TransferResult> singleFileTransfers, TimeSpan elapsed, string? stopReason)
+    {
+        Messages = messages;
+        SingleFile = singleFile;
+        SingleFileTransfers = singleFileTransfers;
+        Elapsed = elapsed;
+        StopReason = stopReason;
+    }
+
+    /// <summary>One result per message, in input order.</summary>
+    public IReadOnlyList<Hl7MessageResult> Messages { get; }
+
+    /// <summary>The combined file in <see cref="OutputMode.SingleFile"/> mode.</summary>
+    public string? SingleFile { get; }
+
+    public IReadOnlyList<TransferResult> SingleFileTransfers { get; }
+
+    public TimeSpan Elapsed { get; }
+
+    /// <summary>Why the run stopped early, or null if it processed everything.</summary>
+    public string? StopReason { get; }
+
+    public bool WasStopped => StopReason is not null;
+
+    public int Total => Messages.Count;
+    public int SucceededCount => Messages.Count(m => m.Status == Hl7MessageStatus.Succeeded);
+    public int SkippedCount => Messages.Count(m => m.Status == Hl7MessageStatus.Skipped);
+    public int InvalidCount => Messages.Count(m => m.Status == Hl7MessageStatus.Invalid);
+    public int QuarantinedCount => Messages.Count(m => m.Status == Hl7MessageStatus.Quarantined);
+    public int FailedCount => Messages.Count(m => m.Status == Hl7MessageStatus.Failed);
+    public int HandlerErrorCount => Messages.Count(m => m.HandlerError is not null);
+
+    public IEnumerable<string> OutputFiles =>
+        SingleFile is not null ? [SingleFile] : Messages.Where(m => m.Status == Hl7MessageStatus.Succeeded && m.OutputFile is not null).Select(m => m.OutputFile!);
+
+    public IEnumerable<Hl7Message> SucceededMessages =>
+        Messages.Where(m => m.Succeeded && m.Message is not null).Select(m => m.Message!);
+
+    public override string ToString() =>
+        $"{Total} messages in {Elapsed.TotalSeconds:F2}s: {SucceededCount} succeeded, {InvalidCount} invalid, " +
+        $"{QuarantinedCount} quarantined, {FailedCount} failed, {SkippedCount} skipped" +
+        (WasStopped ? $" (stopped: {StopReason})" : string.Empty);
+}

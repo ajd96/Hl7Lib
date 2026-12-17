@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Hl7Lib/Hl7Lib.csproj" />
+    <Project Path="src/Hl7Lib.SqlServer/Hl7Lib.SqlServer.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Hl7Lib.Tests/Hl7Lib.Tests.csproj" />
+    <Project Path="tests/Hl7Lib.SqlServer.Tests/Hl7Lib.SqlServer.Tests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Hl7Lib.Sample/Hl7Lib.Sample.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Hl7Lib.Benchmarks/Hl7Lib.Benchmarks.csproj" />
+  </Folder>
+</Solution>
