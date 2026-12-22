@@ -21,8 +21,8 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
 
         if (all.Distinct().Count() != all.Length)
             throw new Hl7ParseException("HL7 delimiter characters must all be different.");
-        if (all.Any(c => c is '\r' or '\n' || char.IsLetterOrDigit(c) || char.IsWhiteSpace(c)))
-            throw new Hl7ParseException("HL7 delimiter characters cannot be letters, digits, white space or line breaks.");
+        if (all.Any(c => char.IsLetterOrDigit(c) || char.IsWhiteSpace(c) || char.IsControl(c) || char.IsSurrogate(c)))
+            throw new Hl7ParseException("HL7 delimiter characters cannot be letters, digits, white space or control characters.");
 
         FieldSeparator = fieldSeparator;
         ComponentSeparator = componentSeparator;
@@ -65,7 +65,7 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         return new Hl7Encoding(field, enc[0], enc[1], enc[2], enc[3], enc.Length == 5 ? enc[4] : null);
     }
 
-    /// <summary>Escapes delimiter characters and line breaks in plain text so it can be stored in a message.</summary>
+    /// <summary>Escapes delimiter characters, line breaks and MLLP framing characters in plain text so it can be stored in a message.</summary>
     public string Escape(string? value)
     {
         if (string.IsNullOrEmpty(value)) return string.Empty;
@@ -82,6 +82,8 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
             else if (TruncationCharacter == c) Append(sb, "P");
             else if (c == '\r') Append(sb, "X0D");
             else if (c == '\n') Append(sb, "X0A");
+            else if (c == Hl7Parser.MllpStart) Append(sb, "X0B");
+            else if (c == Hl7Parser.MllpEnd) Append(sb, "X1C");
             else sb.Append(c);
         }
         return sb.ToString();
@@ -90,7 +92,8 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
     /// <summary>
     /// Converts escape sequences back to plain text. Sequences this library does not interpret
     /// (formatting such as <c>\.br\</c>, character set changes, <c>\Z..\</c>) are kept as they are, and so are
-    /// <c>\Xhh\</c> sequences that would produce control characters other than CR, LF and tab.
+    /// <c>\Xhh\</c> sequences that would produce control characters other than CR, LF, tab and the two
+    /// MLLP framing characters, which <see cref="Escape"/> writes that way.
     /// </summary>
     public string Unescape(string? value)
     {
@@ -142,7 +145,7 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         {
             if (c == EscapeCharacter || c == FieldSeparator || c == ComponentSeparator ||
                 c == SubComponentSeparator || c == RepetitionSeparator || c == TruncationCharacter ||
-                c is '\r' or '\n')
+                c is '\r' or '\n' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd)
                 return true;
         }
         return false;
@@ -157,7 +160,9 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         var bytes = new byte[hex.Length / 2];
         for (int b = 0; b < bytes.Length; b++)
         {
-            if (!byte.TryParse(hex.AsSpan(b * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bytes[b]))
+            // Checked first because TryParse would also accept a space in place of a digit.
+            if (!char.IsAsciiHexDigit(hex[b * 2]) || !char.IsAsciiHexDigit(hex[b * 2 + 1])
+                || !byte.TryParse(hex.AsSpan(b * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bytes[b]))
                 return null;
         }
         string text;
@@ -170,11 +175,11 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
             text = System.Text.Encoding.Latin1.GetString(bytes);
         }
 
-        // Only CR, LF and tab are decoded among control characters. Others (NUL, ESC...) could upset logs,
+        // Only CR, LF, tab and the MLLP framing characters (which Escape produces) are decoded among control characters. Others (NUL, ESC...) could upset logs,
         // terminals or downstream systems, so those sequences are left as they are, still escaped.
         foreach (char c in text)
         {
-            if (char.IsControl(c) && c is not ('\r' or '\n' or '\t')) return null;
+            if (char.IsControl(c) && c is not ('\r' or '\n' or '\t' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd)) return null;
         }
         return text;
     }

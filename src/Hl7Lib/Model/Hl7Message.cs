@@ -236,6 +236,10 @@ public sealed class Hl7Message
     private Hl7Segment ParseNewSegment(string segmentText)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(segmentText);
+        if (_segments.Count >= Hl7Path.MaxIndex)
+            throw new InvalidOperationException($"A message can have at most {Hl7Path.MaxIndex:N0} segments.");
+        if (segmentText.AsSpan().IndexOfAny(Hl7Parser.MllpStart, Hl7Parser.MllpEnd) >= 0)
+            throw new Hl7ParseException("A segment cannot contain MLLP framing characters (0x0B, 0x1C). Set the value as plain text to have them escaped.");
         string name = segmentText.Length >= 3 ? segmentText[..3] : segmentText;
         if (Hl7Segment.IsHeaderName(name) || Hl7Segment.IsBatchName(name))
             throw new InvalidOperationException("A message can only have one MSH segment, and FHS/BHS/BTS/FTS belong to batch files.");

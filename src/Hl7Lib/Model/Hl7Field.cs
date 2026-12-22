@@ -271,6 +271,10 @@ public sealed class Hl7Component
 /// <summary>Helpers for encoded text.</summary>
 internal static class RawText
 {
+    /// <summary>Characters that would break up a message if written inside a segment.</summary>
+    public static readonly System.Buffers.SearchValues<char> LineBreaksAndFraming =
+        System.Buffers.SearchValues.Create(['\r', '\n', Hl7Parser.MllpStart, Hl7Parser.MllpEnd]);
+
     /// <summary>The n-th (1-based) part of delimited text, without splitting the rest; empty when there are fewer parts.</summary>
     public static ReadOnlySpan<char> Part(ReadOnlySpan<char> text, char separator, int number)
     {
@@ -286,13 +290,13 @@ internal static class RawText
     }
 
     /// <summary>
-    /// Refuses line breaks and higher-level delimiters in encoded text: a line break would start a new, forged segment
-    /// when the message is written.
+    /// Refuses line breaks, MLLP framing characters and higher-level delimiters in encoded text: a line break would start
+    /// a new, forged segment when the message is written, and a framing character could end the message early.
     /// </summary>
     public static void ThrowIfContains(string raw, params ReadOnlySpan<char> delimiters)
     {
-        if (raw.AsSpan().IndexOfAny('\r', '\n') >= 0)
-            throw new Hl7PathException("Encoded text cannot contain line breaks. Set the value as plain text to have them escaped.");
+        if (raw.AsSpan().IndexOfAny(LineBreaksAndFraming) >= 0)
+            throw new Hl7PathException("Encoded text cannot contain line breaks or MLLP framing characters (0x0B, 0x1C). Set the value as plain text to have them escaped.");
         if (raw.AsSpan().IndexOfAny(delimiters) >= 0)
             throw new Hl7PathException("The text contains delimiters that are not valid at this level. Set it as plain text to have them escaped.");
     }

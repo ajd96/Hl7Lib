@@ -340,15 +340,15 @@ public sealed class HardeningTests : IDisposable
     [Fact]
     public void Tiny_hostile_messages_do_not_use_huge_amounts_of_memory()
     {
-        // 4 MB of delimiters in MSH-9: reading the type once built an object for each one (about 190 times the size).
-        string message = "MSH|^~\\&|A|B|C|D|2026||" + new string('^', 4_000_000) + "|1|P|2.5.1\r";
+        // Almost the most delimiters allowed, in MSH-9: reading the type once built an object for each one (about 190 times the size).
+        string message = "MSH|^~\\&|A|B|C|D|2026||" + new string('^', 900_000) + "|1|P|2.5.1\r";
         long before = GC.GetAllocatedBytesForCurrentThread();
         var parsed = Hl7Message.Parse(message);
         StructuralValidator.Instance.Validate(parsed);
         long used = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.True(used < 100_000_000, $"{used:N0} bytes");
+        Assert.True(used < 25_000_000, $"{used:N0} bytes");
 
-        Assert.Throws<Hl7ParseException>(() => Hl7Message.Parse("MSH|^~\\&|A|B|C|D|2026||" + new string('^', 5_000_001)));
+        Assert.Throws<Hl7ParseException>(() => Hl7Message.Parse("MSH|^~\\&|A|B|C|D|2026||" + new string('^', Hl7Parser.MaxDelimiters + 1)));
         Assert.Throws<Hl7ParseException>(() => Hl7Message.Parse("MSH|^~\\&|A\r" + string.Concat(Enumerable.Repeat("NTE\r", 100_000))));
         Assert.Throws<Hl7ParseException>(() => Hl7Parser.ParseMany(string.Concat(Enumerable.Repeat("MSH|^~\\&\r", 250_001))));
     }

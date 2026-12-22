@@ -8,14 +8,17 @@ public static class Hl7Parser
 
     /// <summary>
     /// The most delimiters (fields, repetitions, components and sub-components together) accepted in one message:
-    /// 5 million. Real messages have thousands; the limit stops a small hostile message, made of almost nothing but
+    /// 1 million. Real messages have thousands; the limit stops a small hostile message, made of almost nothing but
     /// delimiters, from using many times its own size in memory. Segments, and fields in one segment, are limited to
     /// <see cref="Hl7Path.MaxIndex"/>.
     /// </summary>
-    public const int MaxDelimiters = 5_000_000;
+    public const int MaxDelimiters = 1_000_000;
 
-    private const char MllpStart = '\x0B';
-    private const char MllpEnd = '\x1C';
+    /// <summary>MLLP puts this before each message sent over a network.</summary>
+    internal const char MllpStart = '\x0B';
+
+    /// <summary>MLLP puts this, then a carriage return, after each message.</summary>
+    internal const char MllpEnd = '\x1C';
     private static readonly char[] MllpChars = [MllpStart, MllpEnd];
 
     /// <summary>Parses exactly one message.</summary>
@@ -114,7 +117,13 @@ public static class Hl7BatchSplitter
 
     /// <summary>Returns the text of each message, with segments separated by carriage returns.</summary>
     /// <exception cref="Hl7ParseException">A segment comes before the first MSH, or there are too many messages.</exception>
-    public static IEnumerable<string> Split(string? text)
+    public static IEnumerable<string> Split(string? text) => Split(text, keepStrayText: false);
+
+    /// <summary>
+    /// With <paramref name="keepStrayText"/>, segments that belong to no message are returned as an item of their own,
+    /// which does not parse, instead of making the whole text unreadable.
+    /// </summary>
+    internal static List<string> Split(string? text, bool keepStrayText)
     {
         var messages = new List<string>();
         var current = new System.Text.StringBuilder();
@@ -128,7 +137,7 @@ public static class Hl7BatchSplitter
                 Flush();
                 if (envelope) continue;
             }
-            else if (current.Length == 0)
+            else if (current.Length == 0 && !keepStrayText)
             {
                 throw new Hl7ParseException("Found a segment before the first MSH segment.");
             }
