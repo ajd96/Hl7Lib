@@ -15,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 246 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 288 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -129,7 +129,7 @@ There are three levels:
 ```csharp
 var rules = new Hl7RuleSet()
     .ForAllMessages().RequireField("PID-3")
-    .ForMessageType("ADT^A01")                 // or "ADT" for any trigger, or "*"
+    .ForMessageType("ADT^A01")                 // or "ADT" for any trigger, "*^A01", or "*"
         .RequireSegment("PV1")
         .SegmentOrder("MSH", "EVN", "PID", "PV1")
         .AllowedValues("PID-8", "M", "F", "O", "U")
@@ -143,6 +143,8 @@ ValidationResult result = rules.Validate(msg);
 
 **How the rules work:**
 - Setting `Validation.RuleSet` in the pipeline is enough to run the rules. Combining it with `Level = Structural` is refused, because the rules would silently not run.
+- `ForMessageType` ignores upper and lower case, and the third part of `ADT^A01^ADT_A01`. A type that could never match, such as `ADT_A01`, throws an `ArgumentException`.
+- If you set a custom `Validation.Validator` as well as a `RuleSet`, both run.
 - `RequireField` needs real content: `^^^`, spaces and the HL7 delete marker `""` count as missing, and so does a message without the segment. For optional segments, use `RequireField("OBX-11", onlyIfSegmentPresent: true)`.
 - A path that names a component but no repetition (`PID-3-1`) checks every repetition. `RequireField` is satisfied if one of them has a value.
 
@@ -170,6 +172,7 @@ Files, streams and `varbinary` columns are decoded with the character set in eac
 ISO 8859-1 to 8859-9 and 8859-15, GB 18030, Big5, KS X 1001 and Windows-1252. Without one, UTF-8 is assumed.
 
 - Conversions are strict. Text that doesn't fit is reported as a failed message; characters are never replaced with `?` or `�`, which would corrupt names.
+- Japanese text using ISO 2022 escape sequences (`ISO IR87`) is reported as failed unless you pass the encoding, e.g. `iso-2022-jp`, for reading and as `TextEncoding` for writing.
 - If a sender uses Latin-1 but leaves MSH-18 empty, pass the encoding: `Hl7Source.FromFolder(path, encoding: Encoding.Latin1)`.
 - To convert messages, set MSH-18 in your change, e.g. `msg["MSH-18"] = "UNICODE UTF-8"`. Output follows it.
 
@@ -215,12 +218,13 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 
 **Output modes:**
 - `FilePerMessage`: one `.hl7` file for each message.
-- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind. Messages are reported (results, handlers such as SQL write-back, audit) only once the file is complete and transferred; if that fails, they are all reported as failed.
+- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind. Messages are reported (results, handlers such as SQL write-back, audit) only once the file is complete and transferred; if that fails, they are all reported as failed. With result handlers and `RetainMessages = false`, processed messages wait in a private temporary file beside the output, not in memory.
 - `None`: no files are written. Processed messages come back in `result.SucceededMessages`.
 
 **Results:**
 - Each message gets its own outcome, in input order: status, failing stage, validation issues, output file and transfer results.
 - A message that fails to parse, fails validation, or throws in your code doesn't stop the run, unless you choose `FailureAction.Stop` or `ContinueOnError = false`. A timeout in your code counts as that message failing.
+- With `Transfer.OverwritePolicy = Skip`, a message whose file was already at a destination is reported as `Skipped`, not succeeded, because that destination did not receive it.
 - When a run stops early, messages already being processed are finished and reported. Only your `CancellationToken` cancels them.
 
 **Async changes:** if your change calls a database or API, pass `async (msg, ct) => { ... }`.
@@ -311,7 +315,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 - `@error` never includes the text of exceptions thrown by your modification code or by SQL Server, only their type, because such text can quote patient data. The full exceptions are on `Exception` and `HandlerException` in the results, for your own logging.
 - Messages longer than `MaxMessageLength` (default 100 million characters) are reported as failed without being read into memory.
 - An update that changes no rows is reported in `HandlerError`, because the message would be processed again next time. Set `RequireRowChange = false` if that is normal. It can't be detected under `SET NOCOUNT ON`.
-- `@id` is text. Binary keys arrive as `0x0A1B…`: compare with `CONVERT(varbinary(8), @id, 1)`. Dates are in ISO 8601 with full precision.
+- `@id` is text. Binary keys arrive as `0x0A1B…`: compare with `CONVERT(varbinary(8), @id, 1)`. Dates are in ISO 8601 with the full precision of the column.
 - Use `OnlyFor` to limit which outcomes update the database.
 - If write-back blocks against the query that is still reading the same table, set `ReadAllRowsFirst = true`, or enable `READ_COMMITTED_SNAPSHOT` on the database.
 
@@ -366,8 +370,8 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 | `SourceFileDeleted` | A Move transfer deleting its source |
 | `RetentionDelete` | The retention clean-up deleting (or failing to delete) a file |
 
-- Each file has one writer. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, so collect `audit-*.jsonl`.
-- To read a log while it is being written from .NET, open it with `FileShare.ReadWrite`.
+- Each file has one writer. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, and so does an account that may not write to the first one's file. Collect `audit-*.jsonl`.
+- To read a log while it is being written: on Windows, open it with `FileShare.ReadWrite`. On Linux and macOS, use tools such as `tail` or a log shipper; .NET programs there can't open it until the writer closes it.
 - Every run ends with `RunCompleted`, with the outcome `Completed`, `Stopped`, `Cancelled` or `Failed`.
 - A failing sink never stops processing. Check `AuditFailures` and alert on it.
 - To send events to your logging system instead, use `new CallbackAuditSink(e => logger.LogInformation("{Audit}", e.ToJson()))`.
@@ -390,10 +394,12 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
 | Identifiers (PID-2/3/4/18/19/21, MRG, visit, order and message control numbers) | Same-shape pseudonym, e.g. `12345` → `80417`, `C123` → `K905`. Two identifiers never share a pseudonym. Assigning authority and type code kept |
 | Names (patient, mother, alias, next of kin, guarantor, insured) | Fictional surname and given name; title (MRS) and name type kept; the rest removed |
 | Staff (attending, ordering, entered by...) | ID and name pseudonymised; title kept |
-| Dates (birth, death, admit, observation, message time...) | Moved by up to a year, by a different amount for each patient, so ages and intervals stay true; precision and time of day kept. Invalid dates removed |
+| Clinical dates (admission, observation, death...) | Moved by up to a year, by a different amount for each patient, so the intervals between them stay true; precision and time of day kept. Invalid dates removed |
+| Message times (MSH-7, EVN-2, PID-33) | Moved by a separate amount for each patient, so knowing when a message was sent doesn't reveal the clinical dates. They no longer line up with the clinical dates |
+| Dates of birth | Moved with the clinical dates, then up to a year earlier. Ages come out up to a year too high |
 | Addresses | Fictional street and town; UK and US postcodes cut to their area (`LS1 1AA` → `LS1`), others removed; country kept |
 | Phone numbers, emails | Digits pseudonymised, format kept; emails become `user…@example.invalid` |
-| Codes (OBX-3, DG1-3, PV1-2...) | Code and coding system kept if they look like codes; descriptions and original text removed |
+| Codes (OBX-3, DG1-3, PV1-2...) | Code and coding system kept if they look like codes; descriptions and original text removed. Values with 8 or more digits in a row are removed as likely dates, patient or phone numbers, except OIDs, UUIDs, and SNOMED CT, dm+d and NDC codes sent with their coding system |
 | Results (`OBX-5`) | By the type in OBX-2: numbers and codes kept (numbers with 8 or more whole digits are removed, as they are more likely IDs); names, identifiers, dates, addresses and phone numbers as above; text and unknown types `[REDACTED]`; embedded documents removed |
 | Comments (`NTE-3`) | `[REDACTED]` |
 | Everything else, including all Z segments | Removed |
@@ -402,7 +408,13 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
   so merges and follow-up messages still link up. Store the key like a password: with it, someone can turn
   pseudonyms back into real identifiers. Without a key, each `Hl7Anonymizer` uses a random one.
 - **Leave `DateShiftDays` unset.** A fixed number moves every patient's dates by the same amount, so one known date
-  reveals all the others. `GetDateShiftDays(patientId)` returns the offset used for a patient (from the first PID-3 ID).
+  reveals all the others. `GetDateShiftDays(patientId)` returns the offset used for a patient (from the
+  PID-3 ID that sorts first, whatever order they are sent in). A patient sent with different sets of IDs can still get
+  different offsets.
+- **Clinical dates can still be guessed** by someone who knows when an event happened, e.g. that a patient was admitted
+  the day the message was sent. That reveals the patient's other clinical dates, but the date of birth only to within a year.
+- **Exact ages:** if your tests need them, add `new AnonymizeRule("PID", 7, AnonymizeAction.Date)`. The date of birth
+  then moves with the clinical dates, and can be worked out from any one of them.
 - **Keep more** by adding rules, including for your Z segments: `new AnonymizeRule("ZPI", 2, AnonymizeAction.Code)`.
   Only the fields you list are kept. `RedactTextObservations = false` keeps text results; check they are safe first.
 - **Change the rules** with `options.Rules.Add(new AnonymizeRule("PID", 7, AnonymizeAction.Keep))`; the last rule

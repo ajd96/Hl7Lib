@@ -89,4 +89,14 @@ public sealed class CharsetTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => Hl7FileReader.ReadSingleAsync(file, maxBytes: 100, cancellationToken: Ct));
         Assert.Equal("DOE", (await Hl7FileReader.ReadSingleAsync(file, cancellationToken: Ct))["PID-5.1"]);
     }
+
+    [Fact]
+    public async Task Iso_2022_text_is_refused_unless_the_encoding_is_given()
+    {
+        var japanese = CodePagesEncodingProvider.Instance.GetEncoding("iso-2022-jp")!;
+        byte[] bytes = japanese.GetBytes(Message("ASCII~ISO IR87", "山田^太郎"));
+
+        Assert.Equal(Hl7MessageStatus.Invalid, Assert.Single((await RunFile(bytes)).Messages).Status);
+        Assert.Equal("山田^太郎", Hl7Message.Parse(Hl7Charset.Decode(bytes, japanese))["PID-5"]);
+    }
 }

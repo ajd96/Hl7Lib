@@ -51,6 +51,11 @@ public static class Hl7Charset
             if (bytes.StartsWith(candidate.Preamble)) return GetString(Strict(candidate), bytes[candidate.Preamble.Length..], candidate.WebName);
         }
         if (encoding is not null) return GetString(Strict(encoding), bytes, encoding.WebName);
+
+        // ISO 2022 (e.g. ISO IR87 Japanese) writes other alphabets with 7-bit bytes between escape sequences, so it looks
+        // like ASCII: refuse it here, or names would come out as gibberish without any error.
+        if (HasIso2022Escape(bytes))
+            throw new Hl7ParseException("The text uses ISO 2022 escape sequences (e.g. ISO IR87), which are not supported by default. Pass the encoding explicitly (e.g. iso-2022-jp) to read this file.");
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
 
         // Decode one message at a time: a batch can mix character sets. CR and LF never appear inside a multi-byte
@@ -99,6 +104,18 @@ public static class Hl7Charset
         {
             throw new Hl7Exception("The message has characters that its character set cannot represent. Change MSH-18 (e.g. to UNICODE UTF-8) or set TextEncoding.");
         }
+    }
+
+    /// <summary>ESC followed by a character that selects a character set.</summary>
+    private static bool HasIso2022Escape(ReadOnlySpan<byte> bytes)
+    {
+        int i;
+        while ((i = bytes.IndexOf((byte)0x1B)) >= 0)
+        {
+            bytes = bytes[(i + 1)..];
+            if (bytes.Length > 0 && bytes[0] is >= (byte)'$' and <= (byte)'/') return true;
+        }
+        return false;
     }
 
     /// <summary>The first character set named in MSH-18 of a header line.</summary>

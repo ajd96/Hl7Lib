@@ -54,7 +54,10 @@ public sealed class ValidationOptions
     /// <summary>Your rules. Setting them is enough to use them (see <see cref="Level"/>).</summary>
     public Hl7RuleSet? RuleSet { get; set; }
 
-    /// <summary>A custom validator (e.g. an adapter to a full-conformance library). Replaces the level's validator when set.</summary>
+    /// <summary>
+    /// A custom validator (e.g. an adapter to a full-conformance library). It replaces the built-in structural checks. When
+    /// <see cref="RuleSet"/> is set too, both run.
+    /// </summary>
     public IHl7Validator? Validator { get; set; }
 
     /// <summary>Default: <see cref="ValidationStage.Both"/>.</summary>
@@ -68,14 +71,21 @@ public sealed class ValidationOptions
 
     public bool TreatWarningsAsErrors { get; set; }
 
-    internal IHl7Validator? GetValidator() => Validator ?? Level switch
+    internal IHl7Validator? GetValidator() => Level switch
     {
-        ValidationLevel.None => null,
+        ValidationLevel.None => Validator,
         ValidationLevel.Structural when RuleSet is not null => throw new InvalidOperationException(
             "Validation.RuleSet is set but Level is Structural, so the rules would not run. Remove the Level setting or use ValidationLevel.Rules."),
-        ValidationLevel.Structural => StructuralValidator.Instance,
-        _ => RuleSet ?? throw new InvalidOperationException("ValidationLevel.Rules needs a RuleSet (or a custom Validator)."),
+        ValidationLevel.Structural => Validator ?? StructuralValidator.Instance,
+        _ when RuleSet is null => Validator ?? throw new InvalidOperationException("ValidationLevel.Rules needs a RuleSet (or a custom Validator)."),
+        _ when Validator is null || ReferenceEquals((Validator as MessageTypeRules)?.RuleSet ?? Validator, RuleSet) => RuleSet,
+        _ => new BothValidators(Validator, RuleSet),
     };
+
+    private sealed class BothValidators(IHl7Validator first, IHl7Validator second) : IHl7Validator
+    {
+        public ValidationResult Validate(Hl7Message message) => ValidationResult.Combine(first.Validate(message), second.Validate(message));
+    }
 }
 
 /// <summary>Settings for <see cref="Hl7Pipeline"/>.</summary>
@@ -156,7 +166,10 @@ public enum Hl7MessageStatus
 {
     Succeeded,
 
-    /// <summary>Not written because a file with the same name exists and the policy is Skip.</summary>
+    /// <summary>
+    /// Not written, or not delivered to at least one destination, because a file with the same name exists there and the
+    /// policy is Skip.
+    /// </summary>
     Skipped,
 
     /// <summary>Failed validation (or could not be parsed) and was skipped.</summary>

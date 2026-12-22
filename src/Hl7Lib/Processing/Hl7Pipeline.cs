@@ -51,13 +51,14 @@ public sealed class Hl7Pipeline
         private readonly IHl7Validator? _validator = options.Validation.GetValidator();
         private readonly ConcurrentDictionary<long, Hl7MessageResult> _results = new();
         private readonly ConcurrentDictionary<string, byte> _fileNames = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<long, (Hl7MessageResult Result, Hl7Message? Message)> _awaitingFile = new();
+        private readonly ConcurrentDictionary<long, AwaitingFile> _awaitingFile = new();
         private readonly Stopwatch _clock = new();
         private readonly AuditWriter _audit = new(options.Audit, AuditWriter.NewRunId());
         private Hl7FileTransfer? _transfer;
         private List<ITransferDestination>? _destinations;
         private SemaphoreSlim? _transferGate;
         private OrderedAppender? _appender;
+        private MessageSpool? _spool;
         private string? _stopReason;
         private long _processed;
         private long _succeeded;
@@ -121,6 +122,7 @@ public sealed class Hl7Pipeline
                     string path = Path.Combine(Path.GetFullPath(options.Output.Directory!), options.Output.ResolveSingleFileName(DateTime.Now));
                     batch = new BatchFileWriter(path, options.Output.File, options.Output.UseBatchEnvelope ? options.Output.BatchEnvelope : null);
                     await batch.StartAsync(ct).ConfigureAwait(false);
+                    if (options.ResultHandlers.Count > 0 && !options.RetainMessages) _spool = new MessageSpool(path, options.Output.File.Permissions);
                     _appender = new OrderedAppender(batch, Math.Max(16, options.MaxDegreeOfParallelism * 4));
                 }
 
@@ -202,18 +204,18 @@ public sealed class Hl7Pipeline
 
                 if (file is not null && _transfer is not null)
                 {
-                    string? error = null;
+                    (Hl7MessageStatus Status, string Error)? problem;
                     try
                     {
                         transfers = await _transfer.SendToAllAsync(file, string.Empty, _destinations!, ct, _audit).ConfigureAwait(false);
-                        error = TransferErrors(transfers);
+                        problem = NotDelivered(transfers);
                     }
                     catch (OperationCanceledException)
                     {
-                        error = "The run was cancelled during the transfer.";
+                        problem = (Hl7MessageStatus.Failed, "The run was cancelled during the transfer.");
                     }
-                    if (error is not null)
-                        outcome = r => r with { Status = Hl7MessageStatus.Failed, Stage = Hl7ProcessingStage.Transfer, Error = error, OutputFile = file, Transfers = transfers };
+                    if (problem is var (status, error))
+                        outcome = r => r with { Status = status, Stage = Hl7ProcessingStage.Transfer, Error = error, OutputFile = file, Transfers = transfers };
                 }
             }
 
@@ -225,12 +227,38 @@ public sealed class Hl7Pipeline
         private Task RecordAwaitingAsync(Func<Hl7MessageResult, Hl7MessageResult> outcome) =>
             Parallel.ForEachAsync(_awaitingFile,
                 new ParallelOptions { MaxDegreeOfParallelism = options.MaxDegreeOfParallelism, CancellationToken = CancellationToken.None },
-                async (held, _) => await RecordAsync(outcome(held.Value.Result), held.Value.Message).ConfigureAwait(false));
+                async (held, _) =>
+                {
+                    var (result, message, spooled, controlId, messageType) = held.Value;
+                    result = outcome(result);
+                    if (spooled is { } location)
+                    {
+                        try
+                        {
+                            message = await _spool!.ReadAsync(location).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Hl7Exception)
+                        {
+                            // Without the message the handlers could store the wrong thing (e.g. NULL), so they are not called.
+                            result = result with { HandlerError = $"The handlers were not called: the message could not be read back ({ex.GetType().Name}).", HandlerException = ex };
+                            Record(result, controlId, messageType);
+                            return;
+                        }
+                    }
+                    await RecordAsync(result, message, controlId, messageType).ConfigureAwait(false);
+                });
 
-        private static string? TransferErrors(IReadOnlyList<TransferResult> transfers) =>
-            transfers.Any(t => t.Status == TransferStatus.Failed)
-                ? string.Join("; ", transfers.Where(t => t.Status == TransferStatus.Failed).Select(t => $"{t.Destination}: {t.Error}"))
-                : null;
+        /// <summary>Why a file did not reach every destination, or null when it did.</summary>
+        private static (Hl7MessageStatus Status, string Error)? NotDelivered(IReadOnlyList<TransferResult> transfers)
+        {
+            if (transfers.All(t => t.Succeeded)) return null;
+            var status = transfers.Any(t => t.Status == TransferStatus.Failed) ? Hl7MessageStatus.Failed : Hl7MessageStatus.Skipped;
+            return (status, string.Join("; ", transfers.Where(t => !t.Succeeded).Select(t => $"{t.Destination}: {t.Error}")));
+        }
+
+        /// <summary>A message in the combined file whose outcome is not known until that file is in place.</summary>
+        private sealed record AwaitingFile(Hl7MessageResult Result, Hl7Message? Message, (long Offset, int Length)? Spooled,
+            string? ControlId, string? MessageType);
 
         private async Task<(Hl7MessageResult Result, Hl7Message? Message)> ProcessOneAsync(Hl7SourceItem item, long index, CancellationToken ct)
         {
@@ -333,8 +361,8 @@ public sealed class Hl7Pipeline
                         entered = true;
                         var transfers = await _transfer.SendToAllAsync(written, string.Empty, _destinations!, ct, _audit).ConfigureAwait(false);
                         result = result with { Transfers = transfers };
-                        if (TransferErrors(transfers) is { } errors)
-                            return (result with { Status = Hl7MessageStatus.Failed, Stage = Hl7ProcessingStage.Transfer, Error = errors }, message);
+                        if (NotDelivered(transfers) is var (status, error))
+                            return (result with { Status = status, Stage = Hl7ProcessingStage.Transfer, Error = error }, message);
                     }
                     catch (OperationCanceledException)
                     {
@@ -352,14 +380,20 @@ public sealed class Hl7Pipeline
 
         private async Task CompleteAsync(Hl7MessageResult result, Hl7Message? message, CancellationTokenSource stopCts, CancellationToken ct)
         {
+            (long, int)? spooled = null;
             if (_appender is not null)
             {
                 byte[]? bytes = null;
                 try
                 {
-                    if (result.Succeeded) bytes = Hl7Charset.Encode(message!.ToString(options.Output.File.SegmentTerminator), options.Output.File.TextEncoding);
+                    if (result.Succeeded)
+                    {
+                        byte[] encoded = Hl7Charset.Encode(message!.ToString(options.Output.File.SegmentTerminator), options.Output.File.TextEncoding);
+                        if (_spool is not null) spooled = await _spool.WriteAsync(message, ct).ConfigureAwait(false);
+                        bytes = encoded;
+                    }
                 }
-                catch (Hl7Exception ex)
+                catch (Exception ex) when (ex is Hl7Exception or IOException or UnauthorizedAccessException)
                 {
                     result = Failed(result, Hl7ProcessingStage.Output, ex, message);
                 }
@@ -376,7 +410,11 @@ public sealed class Hl7Pipeline
 
             // In single-file mode a good message is only recorded once the whole file is in place (FinishSingleFileAsync).
             if (_appender is not null && result.Succeeded)
-                _awaitingFile[result.Index] = (result, options.ResultHandlers.Count > 0 || _audit.Enabled ? message : null);
+            {
+                // The whole run waits here, so hold on to messages only if the caller asked to keep them anyway.
+                var (controlId, messageType) = _audit.Enabled ? HeaderOf(message) : default;
+                _awaitingFile[result.Index] = new(result, _spool is null && options.ResultHandlers.Count > 0 ? message : null, spooled, controlId, messageType);
+            }
             else
                 await RecordAsync(result, message).ConfigureAwait(false);
 
@@ -392,8 +430,9 @@ public sealed class Hl7Pipeline
         }
 
         /// <summary>Tells the result handlers and the audit trail about a message's final outcome.</summary>
-        private async Task RecordAsync(Hl7MessageResult result, Hl7Message? message)
+        private async Task RecordAsync(Hl7MessageResult result, Hl7Message? message, string? controlId = null, string? messageType = null)
         {
+            if (_audit.Enabled && message is not null) (controlId, messageType) = HeaderOf(message);
             foreach (var handler in options.ResultHandlers)
             {
                 try
@@ -407,29 +446,33 @@ public sealed class Hl7Pipeline
                 }
             }
 
+            Record(result, controlId, messageType);
+        }
+
+        private void Record(Hl7MessageResult result, string? controlId, string? messageType)
+        {
             _results[result.Index] = result;
-            if (_audit.Enabled) _audit.Write(AuditEventFor(result, message));
+            if (_audit.Enabled) _audit.Write(AuditEventFor(result, controlId, messageType));
+        }
+
+        private static (string? ControlId, string? MessageType) HeaderOf(Hl7Message? message)
+        {
+            try
+            {
+                return (message?.ControlId, message?.MessageType);
+            }
+            catch (Hl7Exception)
+            {
+                return default; // a malformed header: leave them out
+            }
         }
 
         /// <summary>
         /// Built from codes, names and paths only: <see cref="Hl7MessageResult.Error"/> is not used, because parser and
         /// exception messages can quote message content.
         /// </summary>
-        private static Hl7AuditEvent AuditEventFor(Hl7MessageResult result, Hl7Message? message)
+        private static Hl7AuditEvent AuditEventFor(Hl7MessageResult result, string? controlId, string? messageType)
         {
-            string? controlId = null, messageType = null;
-            if (message is not null)
-            {
-                try
-                {
-                    controlId = message.ControlId;
-                    messageType = message.MessageType;
-                }
-                catch (Hl7Exception)
-                {
-                    // A malformed header: leave them out.
-                }
-            }
             var codes = result.Validation?.Issues
                 .Where(i => i.Severity == ValidationSeverity.Error)
                 .Select(i => i.Code).Distinct().ToList();
@@ -552,6 +595,7 @@ public sealed class Hl7Pipeline
         {
             _transferGate?.Dispose();
             _appender?.Dispose();
+            _spool?.Dispose();
         }
 
         private static async IAsyncEnumerable<(Hl7SourceItem Item, long Index)> WithIndex(IAsyncEnumerable<Hl7SourceItem> items,
@@ -560,6 +604,51 @@ public sealed class Hl7Pipeline
             long i = 0;
             await foreach (var item in items.WithCancellation(ct).ConfigureAwait(false))
                 yield return (item, i++);
+        }
+    }
+
+    /// <summary>
+    /// Keeps processed messages on disk, not in memory, until the combined file is in place and the result handlers can be
+    /// called. The file is private like the output, is deleted at the end of the run, and has a temporary file's name, so
+    /// the retention clean-up removes it after a crash.
+    /// </summary>
+    private sealed class MessageSpool : IDisposable
+    {
+        private readonly string _path;
+        private readonly FileStream _file;
+        private long _length;
+
+        public MessageSpool(string finalPath, FilePermissions permissions)
+        {
+            _path = SafeFile.TempPathFor(finalPath);
+            var fileOptions = SafeFile.NewFileOptions(permissions);
+            fileOptions.Access = FileAccess.ReadWrite;
+            _file = new FileStream(_path, fileOptions);
+        }
+
+        public async Task<(long Offset, int Length)> WriteAsync(Hl7Message message, CancellationToken ct)
+        {
+            byte[] bytes = Encoding.Unicode.GetBytes(message.ToString());
+            long offset = Interlocked.Add(ref _length, bytes.Length) - bytes.Length; // each worker writes its own part of the file
+            await RandomAccess.WriteAsync(_file.SafeFileHandle, bytes, offset, ct).ConfigureAwait(false);
+            return (offset, bytes.Length);
+        }
+
+        public async Task<Hl7Message> ReadAsync((long Offset, int Length) location)
+        {
+            byte[] bytes = new byte[location.Length];
+            for (int done = 0, read; done < bytes.Length; done += read)
+            {
+                read = await RandomAccess.ReadAsync(_file.SafeFileHandle, bytes.AsMemory(done), location.Offset + done).ConfigureAwait(false);
+                if (read == 0) throw new EndOfStreamException();
+            }
+            return Hl7Message.Parse(Encoding.Unicode.GetString(bytes));
+        }
+
+        public void Dispose()
+        {
+            _file.Dispose();
+            SafeFile.TryDelete(_path);
         }
     }
 

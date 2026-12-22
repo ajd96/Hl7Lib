@@ -21,8 +21,10 @@ public sealed class Hl7RuleSet : IHl7Validator
 
     /// <summary>
     /// Starts a group of rules for a message type: <c>ADT^A01</c> (code and trigger),
-    /// <c>ADT</c> (any ADT message) or <c>*</c> (all messages).
+    /// <c>ADT</c> or <c>ADT^*</c> (any ADT message), <c>*^A01</c> (that trigger with any code) or <c>*</c> (all messages).
+    /// Upper and lower case are the same. A third part, as in <c>ADT^A01^ADT_A01</c>, is accepted but not compared.
     /// </summary>
+    /// <exception cref="ArgumentException">The text is not a message type, so its rules would never run.</exception>
     public MessageTypeRules ForMessageType(string messageType)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(messageType);
@@ -39,8 +41,8 @@ public sealed class Hl7RuleSet : IHl7Validator
         var issues = new List<ValidationIssue>();
         if (IncludeStructuralChecks) issues.AddRange(StructuralValidator.Instance.Validate(message).Issues);
 
-        string code = message.Header.GetValue(9, 1);
-        string trigger = message.Header.GetValue(9, 2);
+        string code = message.Header.GetValue(9, 1).Trim();
+        string trigger = message.Header.GetValue(9, 2).Trim();
         foreach (var group in _groups.Where(g => g.AppliesTo(code, trigger)))
             group.Check(message, issues);
 
@@ -62,10 +64,16 @@ public sealed class MessageTypeRules : IHl7Validator
     internal MessageTypeRules(Hl7RuleSet owner, string messageType)
     {
         _owner = owner;
-        string[] parts = messageType.Split('^', 2);
+        string[] parts = messageType.Split('^', StringSplitOptions.TrimEntries);
+        if (parts.Length > 3 || !IsPart(parts[0]) || (parts.Length > 1 && !IsPart(parts[1])))
+            throw new ArgumentException(
+                $"'{messageType}' is not a message type, so its rules would never run. Use a form such as ADT^A01, ADT or *.", nameof(messageType));
         _code = parts[0];
-        _trigger = parts.Length > 1 ? parts[1] : null;
+        _trigger = parts.Length > 1 && parts[1] != "*" ? parts[1] : null;
     }
+
+    /// <summary>Letters and digits, or *. A structure name such as ADT_A01 covers several triggers, so it is refused.</summary>
+    private static bool IsPart(string part) => part == "*" || (part.Length > 0 && part.All(char.IsAsciiLetterOrDigit));
 
     public string MessageType => _trigger is null ? _code : $"{_code}^{_trigger}";
 
@@ -85,7 +93,8 @@ public sealed class MessageTypeRules : IHl7Validator
     public MessageTypeRules ForAllMessages() => _owner.ForAllMessages();
 
     internal bool AppliesTo(string code, string trigger) =>
-        _code == "*" || (_code == code && (_trigger is null || _trigger == trigger));
+        (_code == "*" || _code.Equals(code, StringComparison.OrdinalIgnoreCase))
+        && (_trigger is null || _trigger.Equals(trigger, StringComparison.OrdinalIgnoreCase));
 
     internal void Check(Hl7Message message, List<ValidationIssue> issues)
     {

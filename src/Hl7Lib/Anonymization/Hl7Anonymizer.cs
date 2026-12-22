@@ -23,7 +23,8 @@ public enum AnonymizeAction
     /// <summary>
     /// A coded or structural value (CWE, CE, IS, ID, PL, SI...): components 1, 3, 4, 6, 7 and 8 are kept when they look
     /// like codes (short, no spaces). Descriptions and original text (components 2, 5, 9...) are removed, because senders
-    /// type free text there.
+    /// type free text there. A value with 8 or more digits in a row is removed too, as it is more likely a date, patient
+    /// number or phone number; OIDs, and SNOMED CT, dm+d and NDC codes with their coding system in the field, are kept.
     /// </summary>
     Code,
 
@@ -59,6 +60,19 @@ public enum AnonymizeAction
     /// and phone numbers are handled as above; text and unknown types are redacted; embedded documents are removed.
     /// </summary>
     ObservationValue,
+
+    /// <summary>
+    /// When the message was sent or recorded: moved like <see cref="Date"/>, but by a separate offset per patient. People
+    /// often know when a message was sent, and with a shared offset that would reveal all the patient's other dates.
+    /// </summary>
+    SentDate,
+
+    /// <summary>
+    /// A date of birth: moved like <see cref="Date"/> and then up to a year earlier, by an amount of its own per patient,
+    /// so that someone who knows the date of one event still cannot work out the date of birth. Ages come out up to a
+    /// year too high. Use <see cref="Date"/> instead where exact ages matter more.
+    /// </summary>
+    BirthDate,
 }
 
 /// <summary>One rule: what to do to a field in every segment with that name.</summary>
@@ -81,9 +95,11 @@ public sealed class Hl7AnonymizerOptions
 
     /// <summary>
     /// Days every date is moved by. Default null (recommended): a different offset for each patient, between −365 and +365
-    /// days and never 0, derived from the key and the patient's first identifier. One patient's dates all move together, so
-    /// ages and intervals are preserved, but knowing one patient's real date reveals nothing about the others. A fixed
-    /// number moves everyone by the same amount: one known date then unlocks the whole data set.
+    /// days and never 0, derived from the key and the patient's identifiers. One patient's clinical dates all move
+    /// together, so the intervals between them are preserved, but knowing one patient's real date reveals nothing about the
+    /// others. Message times and dates of birth have offsets of their own (see <see cref="AnonymizeAction.SentDate"/> and
+    /// <see cref="AnonymizeAction.BirthDate"/>). A fixed number moves every date of everyone by the same amount: one known
+    /// date then unlocks the whole data set.
     /// </summary>
     public int? DateShiftDays { get; set; }
 
@@ -189,19 +205,22 @@ public sealed partial class Hl7Anonymizer
         // Header. The control ID is pseudonymised because it often contains the real date and time.
         Add("MSH", AnonymizeAction.Keep, 3, 4, 5, 6, 9, 11, 12, 18, 21);
         Add("MSH", AnonymizeAction.Code, 15, 16, 17, 19);
-        Add("MSH", AnonymizeAction.Date, 7);
+        Add("MSH", AnonymizeAction.SentDate, 7);
         Add("MSH", AnonymizeAction.Identifier, 10);
         Add("MSA", AnonymizeAction.Code, 1);
         Add("MSA", AnonymizeAction.Identifier, 2);
         Add("EVN", AnonymizeAction.Code, 1, 4);
-        Add("EVN", AnonymizeAction.Date, 2, 3, 6);
+        Add("EVN", AnonymizeAction.SentDate, 2);
+        Add("EVN", AnonymizeAction.Date, 3, 6);
         Add("EVN", AnonymizeAction.Staff, 5);
 
         // Patient
         Add("PID", AnonymizeAction.Code, 1, 8, 30);
         Add("PID", AnonymizeAction.Identifier, 2, 3, 4, 18, 19, 21);
         Add("PID", AnonymizeAction.Name, 5, 6, 9);
-        Add("PID", AnonymizeAction.Date, 7, 29, 33);
+        Add("PID", AnonymizeAction.BirthDate, 7);
+        Add("PID", AnonymizeAction.Date, 29);
+        Add("PID", AnonymizeAction.SentDate, 33);
         Add("PID", AnonymizeAction.Address, 11);
         Add("PID", AnonymizeAction.Phone, 13, 14);
         Add("PD1", AnonymizeAction.Staff, 4);
@@ -213,17 +232,19 @@ public sealed partial class Hl7Anonymizer
         Add("NK1", AnonymizeAction.Name, 2, 30);
         Add("NK1", AnonymizeAction.Address, 4, 32);
         Add("NK1", AnonymizeAction.Phone, 5, 6, 31);
-        Add("NK1", AnonymizeAction.Date, 8, 9, 16);
+        Add("NK1", AnonymizeAction.Date, 8, 9);
+        Add("NK1", AnonymizeAction.BirthDate, 16);
         Add("NK1", AnonymizeAction.Identifier, 33, 37);
         Add("GT1", AnonymizeAction.Code, 1, 9, 10, 11);
         Add("GT1", AnonymizeAction.Identifier, 2, 12);
         Add("GT1", AnonymizeAction.Name, 3, 4);
         Add("GT1", AnonymizeAction.Address, 5);
         Add("GT1", AnonymizeAction.Phone, 6, 7);
-        Add("GT1", AnonymizeAction.Date, 8);
+        Add("GT1", AnonymizeAction.BirthDate, 8);
         Add("IN1", AnonymizeAction.Code, 1, 2, 3, 15, 17);
         Add("IN1", AnonymizeAction.Name, 16);
-        Add("IN1", AnonymizeAction.Date, 12, 13, 18);
+        Add("IN1", AnonymizeAction.Date, 12, 13);
+        Add("IN1", AnonymizeAction.BirthDate, 18);
         Add("IN1", AnonymizeAction.Address, 19);
         Add("IN1", AnonymizeAction.Identifier, 36, 49);
 
@@ -296,10 +317,10 @@ public sealed partial class Hl7Anonymizer
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        // Before anything is changed: the dates of the header and of each patient move by that patient's offset.
+        // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
         string fallback = message.ToString();
         var shifts = message.Segments.Where(s => s.Name.Equals("PID", StringComparison.OrdinalIgnoreCase)).Select(s => ShiftFor(s, fallback)).ToList();
-        int shift = shifts.Count > 0 ? shifts[0] : ShiftFor(null, fallback);
+        var shift = shifts.Count > 0 ? shifts[0] : ShiftFor(null, fallback);
 
         message.RemoveSegmentsWhere(s => !_rules.ContainsKey(s.Name));
 
@@ -319,25 +340,51 @@ public sealed partial class Hl7Anonymizer
         return message.ToString();
     }
 
-    /// <summary>The number of days a patient's dates move by, given their first identifier (PID-3-1).</summary>
+    /// <summary>
+    /// The number of days a patient's clinical dates (admission, observation...) move by. The identifier is a PID-3-1 value;
+    /// for a patient with several, the one that sorts first, so the order they are sent in makes no difference.
+    /// </summary>
     public int GetDateShiftDays(string patientId)
     {
         ArgumentNullException.ThrowIfNull(patientId);
         if (_fixedShift is { } days) return days;
-        int n = Number("date-shift", patientId.Trim().ToUpperInvariant(), 730); // 0..729
-        return n < 365 ? n - 365 : n - 364;                                  // -365..-1, 1..365
+        return Offset("date-shift", patientId);
     }
 
-    private int ShiftFor(Hl7Segment? pid, string wholeMessage)
+    /// <summary>−365..−1 or 1..365.</summary>
+    private int Offset(string purpose, string id)
+    {
+        int n = Number(purpose, id.Trim().ToUpperInvariant(), 730); // 0..729
+        return n < 365 ? n - 365 : n - 364;
+    }
+
+    /// <summary>The days one patient's dates move by. Knowing one of the three must not reveal the others.</summary>
+    private readonly record struct Shifts(int Clinical, int Sent, int Birth);
+
+    private Shifts ShiftsFor(string id)
+    {
+        if (_fixedShift is { } days) return new(days, days, days);
+        int clinical = GetDateShiftDays(id);
+        // Earlier, never later, so nobody is born after their own admission.
+        int birth = clinical - 1 - Number("birth-shift", id.Trim().ToUpperInvariant(), 365);
+        return new(clinical, Offset("sent-shift", id), birth);
+    }
+
+    private Shifts ShiftFor(Hl7Segment? pid, string wholeMessage)
     {
         foreach (int field in (int[])[3, 2, 18, 19])
         {
-            if (pid?.GetValue(field, 1) is { } id && !string.IsNullOrWhiteSpace(id)) return GetDateShiftDays(id);
+            // Systems list a patient's identifiers in different orders, so pick one by its value rather than its position.
+            string? id = pid?.GetRawValue(field).Split(pid.Encoding.RepetitionSeparator)
+                .Select(rep => pid.Plain(Hl7Field.SlicePart(rep, pid.Encoding, 1, 1, null).ToString()).Trim().ToUpperInvariant())
+                .Where(v => v.Length > 0 && v != "\"\"")
+                .Min(StringComparer.Ordinal);
+            if (id is not null) return ShiftsFor(id);
         }
-        return GetDateShiftDays("message\u001f" + wholeMessage); // nobody to stay consistent with: an offset for this message alone
+        return ShiftsFor("message\u001f" + wholeMessage); // nobody to stay consistent with: offsets for this message alone
     }
 
-    private void AnonymizeSegment(Hl7Segment segment, Dictionary<int, AnonymizeAction> rules, int shift)
+    private void AnonymizeSegment(Hl7Segment segment, Dictionary<int, AnonymizeAction> rules, Shifts shift)
     {
         // OBX-5 depends on OBX-2, so look at it before the loop changes anything.
         string valueType = segment.GetValue(2, 1).Trim().ToUpperInvariant();
@@ -365,7 +412,7 @@ public sealed partial class Hl7Anonymizer
         _ => AnonymizeAction.Redact,
     };
 
-    private void Apply(Hl7Segment s, int f, AnonymizeAction action, int shift)
+    private void Apply(Hl7Segment s, int f, AnonymizeAction action, Shifts shift)
     {
         switch (action)
         {
@@ -391,7 +438,7 @@ public sealed partial class Hl7Anonymizer
                 string value = e.Unescape(input[c - 1]);
                 string? result = value.Trim().Length == 0 ? null
                     : number ? KeepNumber(value)
-                    : MapComponent(action, c, value, input[c - 1], shift, e);
+                    : MapComponent(action, c, value, input, shift, e);
                 output[c - 1] = result ?? string.Empty;
             }
             return string.Join(e.ComponentSeparator, output).TrimEnd(e.ComponentSeparator);
@@ -400,9 +447,15 @@ public sealed partial class Hl7Anonymizer
     }
 
     /// <summary>The encoded replacement for one component, or null to remove it.</summary>
-    private string? MapComponent(AnonymizeAction action, int c, string value, string raw, int shift, Hl7Encoding e)
+    private string? MapComponent(AnonymizeAction action, int c, string value, string[] components, Shifts shift, Hl7Encoding e)
     {
-        string? KeepCode(int maxLength = 40) => IsCode(raw, maxLength, e) ? raw : null;
+        string raw = components[c - 1];
+
+        // Components 1 and 4 are codes; their coding systems are in 3 and 6.
+        string system = action is AnonymizeAction.Code or AnonymizeAction.ObservationValue && c is 1 or 4 && components.Length >= c + 2
+            ? e.Unescape(components[c + 1])
+            : string.Empty;
+        string? KeepCode(int maxLength = 40) => IsCode(raw, maxLength, system, e) ? raw : null;
 
         return (action, c) switch
         {
@@ -423,7 +476,9 @@ public sealed partial class Hl7Anonymizer
             (AnonymizeAction.Staff, 9 or 13) => KeepCode(),
             (AnonymizeAction.Staff, 10) => KeepCode(3),
 
-            (AnonymizeAction.Date, 1) => ShiftDate(value, shift),
+            (AnonymizeAction.Date, 1) => ShiftDate(value, shift.Clinical),
+            (AnonymizeAction.SentDate, 1) => ShiftDate(value, shift.Sent),
+            (AnonymizeAction.BirthDate, 1) => ShiftDate(value, shift.Birth),
 
             (AnonymizeAction.Address, 1) => $"{1 + Number("street", value, 99)} {Pick(Surnames, "street", value)} STREET",
             (AnonymizeAction.Address, 3) => Pick(Towns, "town", value),
@@ -443,12 +498,45 @@ public sealed partial class Hl7Anonymizer
     private static partial Regex CodeRegex();
 
     /// <summary>
-    /// Short and without spaces, in every sub-component. A run of 9 or 10 digits could be a national patient number, but it
-    /// is also a normal SNOMED CT code, so length alone cannot decide; fields that hold patient numbers have their own rules.
+    /// Short, without spaces and without a long number, in every sub-component.
     /// </summary>
-    private static bool IsCode(string raw, int maxLength, Hl7Encoding e) =>
+    private static bool IsCode(string raw, int maxLength, string system, Hl7Encoding e) =>
         raw.Length <= maxLength * 3 && raw.Split(e.SubComponentSeparator)
-            .Select(sub => e.Unescape(sub)).All(sub => sub.Length <= maxLength && (sub.Length == 0 || CodeRegex().IsMatch(sub)));
+            .Select(sub => e.Unescape(sub)).All(sub => sub.Length <= maxLength
+                && (sub.Length == 0 || (CodeRegex().IsMatch(sub) && (!HasLongNumber(sub) || IsKnownLongCode(sub, system)))));
+
+    [GeneratedRegex(@"^[0-2](\.[0-9]+){3,}\z")]
+    private static partial Regex OidRegex();
+
+    /// <summary>
+    /// Eight or more digits, ignoring punctuation between them: more likely a date, patient number or phone number than a
+    /// code. OIDs and UUIDs, which name coding systems and organisations, do not count.
+    /// </summary>
+    private static bool HasLongNumber(string value)
+    {
+        int digits = 0;
+        foreach (char ch in value)
+        {
+            if (char.IsAsciiDigit(ch)) digits++;
+            else if (ch is not ('-' or '.' or '/' or ':' or '+' or '(' or ')')) digits = 0;
+            if (digits == 8) return !OidRegex().IsMatch(value) && !Guid.TryParseExact(value, "D", out _);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Coding systems whose codes really are long numbers. SNOMED CT codes (which dm+d uses too) carry a check digit, so
+    /// other numbers sent under that name are still caught.
+    /// </summary>
+    private static bool IsKnownLongCode(string value, string system)
+    {
+        string name = string.Concat(system.Where(char.IsAsciiLetterOrDigit)).ToUpperInvariant();
+        if (name == "NDC") return value.Count(char.IsAsciiDigit) is 10 or 11;
+        bool snomed = name.StartsWith("SCT", StringComparison.Ordinal) || name.StartsWith("SNM", StringComparison.Ordinal)
+            || name.StartsWith("DMD", StringComparison.Ordinal) || name.Contains("SNOMED", StringComparison.Ordinal)
+            || name == "2168401113883696";
+        return snomed && SnomedId.IsValid(value);
+    }
 
     [GeneratedRegex(@"^(<|>|<=|>=|=|<>|-|/|:|\+|[+-]?[0-9]{0,7}(\.[0-9]{1,8})?|[0-9]{4,6}\.[0-9]{1,4})\z")]
     private static partial Regex NumberRegex();
