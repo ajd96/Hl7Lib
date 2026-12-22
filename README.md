@@ -15,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 288 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 322 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -212,7 +212,8 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 - From memory: `FromString`, `FromStrings`, `FromMessages` (already-parsed messages, modified in place), `FromAsyncStrings`, `FromStream`.
 - From disk: `FromFile`, `FromFolder`. Folder sources skip hidden files and symbolic links (pass `followSymbolicLinks: true` to follow links).
 - Inputs larger than 100 MB (`Hl7Source.DefaultMaxInputBytes`, adjustable per source) and unreadable files are reported as failed items rather than read, and the run carries on.
-- Each input can hold up to 250,000 messages, and each message up to 99,999 segments and 5 million delimiters.
+- Each input can hold up to 250,000 messages, and each message up to 99,999 segments and 1 million delimiters.
+- A message that can't be read (an invalid byte for its character set, or stray lines outside any message) fails on its own; the other messages in the same file are still processed. `Hl7FileReader` is stricter: it throws if any part of the file can't be read.
 - Several sources in sequence: `Combine`.
 - A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
 
@@ -415,6 +416,8 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
   the day the message was sent. That reveals the patient's other clinical dates, but the date of birth only to within a year.
 - **Exact ages:** if your tests need them, add `new AnonymizeRule("PID", 7, AnonymizeAction.Date)`. The date of birth
   then moves with the clinical dates, and can be worked out from any one of them.
+- **Limit:** a message with more than 20,000 different identifiers and phone numbers is refused with an `Hl7Exception`, because
+  replacing them takes time and only a hostile message has so many. To be able to cancel, use `Anonymize(message, cancellationToken)`.
 - **Keep more** by adding rules, including for your Z segments: `new AnonymizeRule("ZPI", 2, AnonymizeAction.Code)`.
   Only the fields you list are kept. `RedactTextObservations = false` keeps text results; check they are safe first.
 - **Change the rules** with `options.Rules.Add(new AnonymizeRule("PID", 7, AnonymizeAction.Keep))`; the last rule
@@ -452,12 +455,13 @@ Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 f
 
 ## Security
 
-A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `SecurityTests.cs`, `HardeningTests.cs` and `CharsetTests.cs` in `tests/Hl7Lib.Tests` check them.
+A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `SecurityTests.cs`, `HardeningTests.cs`, `FuzzRegressionTests.cs` and `CharsetTests.cs` in `tests/Hl7Lib.Tests` check them.
 
 | Risk | Protection |
 |---|---|
 | Path traversal through message values used as file names (e.g. MSH-10 = `../../x`) | File names are cleaned of `/ \ : * ? " < > \|`, control characters and invisible Unicode characters (such as right-to-left override), and of Windows device names |
 | HL7 segment injection (a value containing a line break and a fake segment) | Values are escaped on set; raw values and new segments containing line breaks or higher-level delimiters are rejected |
+| A value ending a message early on a network link (MLLP framing characters `0x0B` and `0x1C`) | Escaped on set, rejected in raw values and new segments, and never written at the end of a segment |
 | SQL injection | Queries and updates take parameters only |
 | Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux/macOS |
 | Half-written or swapped files | Exclusive creation, temp file then no-overwrite rename |
@@ -468,7 +472,7 @@ A security review covered dependencies, the .NET runtime patch level, Microsoft'
 | Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default, and checked again on the opened file; named pipes and devices are refused |
 | Patient data in error text | Library messages never include field values; exception text from your code is kept out of `Error` and `@error` |
 | Repeated message IDs overwriting each other | Within a run, a repeated file name gets a random suffix, whatever the overwrite policy |
-| Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF and tab are decoded |
+| Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF, tab and the two MLLP framing characters are decoded |
 | Typos or hostile paths such as `PID-5000000` | Path numbers are limited to 99,999 |
 
 ### Supply chain

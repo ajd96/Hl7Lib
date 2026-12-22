@@ -29,8 +29,8 @@ public interface IHl7Source
 
 /// <summary>
 /// Factory methods for the built-in sources. Files and streams are decoded with the encoding you pass or, by default, the
-/// character set each message declares in MSH-18 (UTF-8 if it has none). Input that does not fit is reported as a failed
-/// item rather than read with replacement characters.
+/// character set each message declares in MSH-18 (UTF-8 if it has none). A message that does not fit is reported as a failed
+/// item rather than read with replacement characters; the other messages in the same file are still read.
 /// </summary>
 public static class Hl7Source
 {
@@ -113,53 +113,53 @@ public static class Hl7Source
     private static async IAsyncEnumerable<Hl7SourceItem> ReadStream(Stream stream, string id, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        string? text = null, error = null;
         byte[]? bytes = await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
-        if (bytes is null) error = $"The stream is larger than the {maxBytes:N0}-byte limit.";
-        else (text, error) = TryDecode(bytes, encoding);
-        if (text is null)
+        if (bytes is null)
         {
-            yield return new Hl7SourceItem(id, null) { ReadError = error };
+            yield return new Hl7SourceItem(id, null) { ReadError = $"The stream is larger than the {maxBytes:N0}-byte limit." };
             yield break;
         }
+        var parts = DecodeAndSplit(bytes, encoding);
         int n = 0;
-        foreach (var item in SplitText(text, () => $"{id}#{++n}", sourcePath: null))
-            yield return item;
+        foreach (var (text, error) in parts)
+        {
+            string itemId = error is not null && parts.Count == 1 ? id : $"{id}#{++n}";
+            yield return new Hl7SourceItem(itemId, text) { ReadError = error };
+        }
     }
 
     private static async IAsyncEnumerable<Hl7SourceItem> ReadFile(string path, string? root, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
         string name = Path.GetFileName(path);
-        string? text = null;
-        string? error = null;
+        List<(string? Text, string? Error)> parts = [];
+        string? readError = null;
         try
         {
             var stream = SafeRead.Open(path, root);
             await using (stream.ConfigureAwait(false))
             {
                 byte[]? bytes = stream.Length > maxBytes ? null : await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
-                if (bytes is null) error = $"The file is larger than the {maxBytes:N0}-byte limit.";
-                else (text, error) = TryDecode(bytes, encoding);
+                if (bytes is null) readError = $"The file is larger than the {maxBytes:N0}-byte limit.";
+                else parts = DecodeAndSplit(bytes, encoding);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            error = $"The file could not be read: {ex.GetType().Name}.";
+            readError = $"The file could not be read: {ex.GetType().Name}.";
         }
-        if (error is not null)
+        if (readError is not null)
         {
-            yield return new Hl7SourceItem(name, null, SourcePath: path) { ReadError = error };
+            yield return new Hl7SourceItem(name, null, SourcePath: path) { ReadError = readError };
             yield break;
         }
 
-        var parts = SplitOrRaw(text!);
         int n = 0;
-        foreach (string part in parts)
+        foreach (var (text, error) in parts)
         {
             // A one-message file keeps the file name as its ID; multi-message files get name#1, name#2...
             string itemId = parts.Count == 1 ? name : $"{name}#{++n}";
-            yield return new Hl7SourceItem(itemId, part, SourcePath: path);
+            yield return new Hl7SourceItem(itemId, text, SourcePath: path) { ReadError = error };
         }
     }
 
@@ -189,31 +189,44 @@ public static class Hl7Source
         }
     }
 
-    /// <summary>Decodes a file's bytes; the error text never quotes the content.</summary>
-    private static (string? Text, string? Error) TryDecode(byte[] bytes, Encoding? encoding)
+    /// <summary>
+    /// The messages in a file's bytes, in order, with an error in place of each message whose bytes do not fit its character
+    /// set; the others are still read. The error text never quotes the content.
+    /// </summary>
+    private static List<(string? Text, string? Error)> DecodeAndSplit(byte[] bytes, Encoding? encoding)
     {
-        try
+        var pieces = Hl7Charset.DecodePieces(bytes, encoding);
+        var parts = new List<(string? Text, string? Error)>();
+        foreach (var (text, error) in pieces)
         {
-            return (Hl7Charset.Decode(bytes, encoding), null);
+            // Around a bad message there can be text with only batch segments in it, which is not a message.
+            if (text is null) parts.Add((null, error));
+            else if (pieces.Count == 1 || !HoldsNoMessages(text)) parts.AddRange(SplitOrRaw(text).Select(part => ((string?)part, (string?)null)));
         }
-        catch (Hl7ParseException ex)
+        return parts;
+    }
+
+    private static bool HoldsNoMessages(string text)
+    {
+        foreach (var line in new Hl7Parser.LineEnumerator(text))
         {
-            return (null, ex.Message);
+            if (!Hl7Segment.IsBatchName(line[..Math.Min(3, line.Length)].ToString())) return false;
         }
+        return true;
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>
         SplitOrRaw(text).Select(part => new Hl7SourceItem(nextId(), part, SourcePath: sourcePath));
 
     /// <summary>
-    /// Splits text into messages. If the text cannot be split (it is malformed), it is returned whole so
-    /// the pipeline reports it as a failed message rather than stopping the run.
+    /// Splits text into messages. Segments that belong to no message become an item of their own, and text with too many
+    /// messages is returned whole, so the pipeline reports a failed message rather than stopping the run.
     /// </summary>
     internal static List<string> SplitOrRaw(string text)
     {
         try
         {
-            var parts = Hl7BatchSplitter.Split(text).ToList();
+            var parts = Hl7BatchSplitter.Split(text, keepStrayText: true);
             return parts.Count == 0 ? [text] : parts;
         }
         catch (Hl7ParseException)

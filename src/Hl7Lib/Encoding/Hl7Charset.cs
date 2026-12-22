@@ -46,16 +46,12 @@ public static class Hl7Charset
     /// <exception cref="Hl7ParseException">The bytes are not valid in that character set, or it is not supported.</exception>
     public static string Decode(ReadOnlySpan<byte> bytes, Encoding? encoding = null)
     {
-        foreach (var candidate in new Encoding[] { new UTF8Encoding(true), new UTF32Encoding(false, true), new UnicodeEncoding(false, true), new UnicodeEncoding(true, true) })
-        {
-            if (bytes.StartsWith(candidate.Preamble)) return GetString(Strict(candidate), bytes[candidate.Preamble.Length..], candidate.WebName);
-        }
+        if (FromByteOrderMark(bytes) is { } marked) return GetString(Strict(marked), bytes[marked.Preamble.Length..], marked.WebName);
         if (encoding is not null) return GetString(Strict(encoding), bytes, encoding.WebName);
 
         // ISO 2022 (e.g. ISO IR87 Japanese) writes other alphabets with 7-bit bytes between escape sequences, so it looks
         // like ASCII: refuse it here, or names would come out as gibberish without any error.
-        if (HasIso2022Escape(bytes))
-            throw new Hl7ParseException("The text uses ISO 2022 escape sequences (e.g. ISO IR87), which are not supported by default. Pass the encoding explicitly (e.g. iso-2022-jp) to read this file.");
+        if (HasIso2022Escape(bytes)) throw Iso2022NotSupported();
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
 
         // Decode one message at a time: a batch can mix character sets. CR and LF never appear inside a multi-byte
@@ -67,16 +63,94 @@ public static class Hl7Charset
         {
             int length = bytes[lineStart..].IndexOfAny((byte)'\r', (byte)'\n');
             var line = length < 0 ? bytes[lineStart..] : bytes.Slice(lineStart, length);
-            var header = line.TrimStart((byte)0x0B);
+            var header = line.TrimStart((byte)Hl7Parser.MllpStart);
             if (header.StartsWith("MSH"u8))
             {
                 text.Append(DecodeChunk(bytes[chunkStart..lineStart], charset));
                 chunkStart = lineStart;
-                charset = DeclaredIn(Encoding.Latin1.GetString(header));
+                charset = DeclaredIn(header);
             }
             lineStart += line.Length + 1;
         }
         return text.Append(DecodeChunk(bytes[chunkStart..], charset)).ToString();
+    }
+
+    /// <summary>
+    /// Decodes like <see cref="Decode"/>, but when some of the bytes do not fit, only the messages they are in are lost.
+    /// Returns pieces of text, each holding whole messages, with an error in place of each piece that could not be decoded.
+    /// </summary>
+    internal static List<(string? Text, string? Error)> DecodePieces(ReadOnlySpan<byte> bytes, Encoding? encoding)
+    {
+        string wholeError;
+        try
+        {
+            return [(Decode(bytes, encoding), null)];
+        }
+        catch (Hl7ParseException ex)
+        {
+            wholeError = ex.Message;
+        }
+
+        var marked = FromByteOrderMark(bytes);
+        if (marked is not null)
+        {
+            bytes = bytes[marked.Preamble.Length..];
+            encoding = marked;
+        }
+        // Lines can only be found before decoding when the encoding writes them as ASCII does (not UTF-16 or UTF-32).
+        if (encoding is not null && !encoding.GetBytes("\r\nMSH").AsSpan().SequenceEqual("\r\nMSH"u8)) return [(null, wholeError)];
+
+        var pieces = new List<(string? Text, string? Error)>();
+        var good = new StringBuilder();
+        string charset = string.Empty;
+        int chunkStart = 0, lineStart = 0, count = 0;
+        while (lineStart < bytes.Length)
+        {
+            int length = bytes[lineStart..].IndexOfAny((byte)'\r', (byte)'\n');
+            var line = length < 0 ? bytes[lineStart..] : bytes.Slice(lineStart, length);
+            var header = line.TrimStart((byte)Hl7Parser.MllpStart);
+            bool message = header.StartsWith("MSH"u8);
+            // Batch segments are pieces of their own, so a bad one does not take the message before it with it.
+            if (message || header.StartsWith("FHS"u8) || header.StartsWith("BHS"u8) || header.StartsWith("BTS"u8) || header.StartsWith("FTS"u8))
+            {
+                if (!AddChunk(bytes[chunkStart..lineStart])) return [(null, wholeError)];
+                chunkStart = lineStart;
+                if (message)
+                {
+                    charset = DeclaredIn(header);
+                    count++;
+                }
+            }
+            lineStart += line.Length + 1;
+        }
+        if (!AddChunk(bytes[chunkStart..])) return [(null, wholeError)];
+        if (good.Length > 0) pieces.Add((good.ToString(), null));
+        return pieces;
+
+        // False when there are too many messages and errors to report one by one.
+        bool AddChunk(ReadOnlySpan<byte> chunk)
+        {
+            try
+            {
+                good.Append(encoding is null ? DecodeChunk(chunk, charset) : GetString(Strict(encoding), chunk, encoding.WebName));
+            }
+            catch (Hl7ParseException ex)
+            {
+                if (good.Length > 0) pieces.Add((good.ToString(), null));
+                good.Clear();
+                pieces.Add((null, ex.Message));
+            }
+            return count + pieces.Count <= Hl7BatchSplitter.MaxMessages;
+        }
+    }
+
+    private static Encoding? FromByteOrderMark(ReadOnlySpan<byte> bytes)
+    {
+        foreach (var candidate in new Encoding[] { new UTF8Encoding(true), new UTF32Encoding(false, true), new UnicodeEncoding(false, true), new UnicodeEncoding(true, true) })
+        {
+            if (bytes.StartsWith(candidate.Preamble)) return candidate;
+        }
+        return null;
     }
 
     /// <summary>
@@ -106,6 +180,35 @@ public static class Hl7Charset
         }
     }
 
+    /// <summary>The character sets in which a delimiter byte can be part of a longer character, or a delimiter can take several bytes.</summary>
+    private static readonly string[] MultiByteCharsets = ["UTF8", "GB18030", "BIG5", "KSX1001"];
+
+    /// <summary>
+    /// The character set named in MSH-18 of a header line that is still bytes. In GB 18030 and Big5 the second byte of a
+    /// character can equal <c>|</c>, so counting separators in the bytes could land on the wrong field. The header is
+    /// therefore read in each multi-byte character set, and the one that finds its own name in MSH-18 is right.
+    /// </summary>
+    private static string DeclaredIn(ReadOnlySpan<byte> mshLine)
+    {
+        if (!Ascii.IsValid(mshLine))
+        {
+            foreach (string candidate in MultiByteCharsets)
+            {
+                var encoding = FromName(candidate)!;
+                try
+                {
+                    string name = DeclaredIn(encoding.GetString(mshLine));
+                    if (name.Length > 0 && FromName(name)?.CodePage == encoding.CodePage) return name;
+                }
+                catch (DecoderFallbackException)
+                {
+                    // Not this character set.
+                }
+            }
+        }
+        return DeclaredIn(Encoding.Latin1.GetString(mshLine));
+    }
+
     /// <summary>ESC followed by a character that selects a character set.</summary>
     private static bool HasIso2022Escape(ReadOnlySpan<byte> bytes)
     {
@@ -126,8 +229,12 @@ public static class Hl7Charset
         return RawText.Part(RawText.Part(field, mshLine[5], 1), mshLine[4], 1).ToString();
     }
 
+    private static Hl7ParseException Iso2022NotSupported() =>
+        new("The text uses ISO 2022 escape sequences (e.g. ISO IR87), which are not supported by default. Pass the encoding explicitly (e.g. iso-2022-jp) to read this file.");
+
     private static string DecodeChunk(ReadOnlySpan<byte> bytes, string charset)
     {
+        if (HasIso2022Escape(bytes)) throw Iso2022NotSupported();
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
         var encoding = FromName(charset)
             ?? throw new Hl7ParseException("MSH-18 declares a character set that is not supported. Pass the encoding explicitly to read this file.");

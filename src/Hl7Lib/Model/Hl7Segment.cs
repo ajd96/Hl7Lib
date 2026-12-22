@@ -66,6 +66,7 @@ public sealed class Hl7Segment
     /// <summary>Gets the encoded text of a field or one of its parts. Missing items return an empty string.</summary>
     public string GetRawValue(int field, int? component = null, int? subComponent = null, int? repetition = null)
     {
+        ThrowIfSubComponentWithoutComponent(component, subComponent);
         if (field < 1) return string.Empty;
         if (_fields is null)
         {
@@ -79,6 +80,12 @@ public sealed class Hl7Segment
         var f = FieldOrNull(field);
         if (f is null) return string.Empty;
         return component is null && repetition is null ? f.Raw : f.GetRawPart(repetition ?? 1, component, subComponent);
+    }
+
+    private static void ThrowIfSubComponentWithoutComponent(int? component, int? subComponent)
+    {
+        if (subComponent is not null && component is null)
+            throw new ArgumentException("A sub-component number needs a component number too.", nameof(subComponent));
     }
 
     /// <summary>
@@ -113,8 +120,9 @@ public sealed class Hl7Segment
     {
         raw ??= string.Empty;
         ArgumentOutOfRangeException.ThrowIfLessThan(field, 1);
-        if (raw.IndexOfAny([Encoding.FieldSeparator, '\r', '\n']) >= 0)
-            throw new Hl7PathException("A value cannot contain the field separator or line breaks. Use SetValue to have them escaped.");
+        ThrowIfSubComponentWithoutComponent(component, subComponent);
+        if (raw.Contains(Encoding.FieldSeparator) || raw.AsSpan().IndexOfAny(RawText.LineBreaksAndFraming) >= 0)
+            throw new Hl7PathException("A value cannot contain the field separator, line breaks or MLLP framing characters (0x0B, 0x1C). Use SetValue to have them escaped.");
 
         bool wholeField = component is null && repetition is null;
         char[] forbidden = subComponent is not null && component is not null
@@ -159,6 +167,21 @@ public sealed class Hl7Segment
     }
 
     internal void WriteTo(StringBuilder sb)
+    {
+        int textStart = sb.Length;
+        WriteFields(sb);
+
+        // A framing character received inside a segment is kept, but at the end it would be followed by the segment
+        // terminator, which is how MLLP marks the end of a message. That can happen once the fields after it are removed.
+        int end = sb.Length;
+        while (end > textStart && sb[end - 1] is Hl7Parser.MllpStart or Hl7Parser.MllpEnd) end--;
+        if (end == sb.Length) return;
+        string framing = sb.ToString(end, sb.Length - end);
+        sb.Length = end;
+        sb.Append(Encoding.Escape(framing));
+    }
+
+    private void WriteFields(StringBuilder sb)
     {
         if (_fields is null)
         {

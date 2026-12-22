@@ -312,10 +312,24 @@ public sealed partial class Hl7Anonymizer
         return list;
     }
 
+    /// <summary>
+    /// The most different identifiers and phone numbers replaced in one message: 20,000, which takes about a second. Real
+    /// messages have far fewer; the limit stops a small hostile message from keeping a worker busy for minutes.
+    /// </summary>
+    public const int MaxPseudonyms = 20_000;
+
     /// <summary>Anonymises a message in place.</summary>
-    public void Anonymize(Hl7Message message)
+    /// <exception cref="Hl7Exception">
+    /// The message has more than <see cref="MaxPseudonyms"/> identifiers. It is then only partly anonymised: do not use it.
+    /// </exception>
+    public void Anonymize(Hl7Message message) => Anonymize(message, CancellationToken.None);
+
+    /// <summary>Anonymises a message in place. If cancelled, the message is only partly anonymised: do not use it.</summary>
+    /// <inheritdoc cref="Anonymize(Hl7Message)" path="/exception"/>
+    public void Anonymize(Hl7Message message, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(message);
+        var pseudonyms = new Pseudonyms(_key, cancellationToken);
 
         // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
         string fallback = message.ToString();
@@ -328,7 +342,7 @@ public sealed partial class Hl7Anonymizer
         foreach (var segment in message.Segments)
         {
             if (segment.Name.Equals("PID", StringComparison.OrdinalIgnoreCase) && patient < shifts.Count) shift = shifts[patient++];
-            AnonymizeSegment(segment, _rules.GetValueOrDefault(segment.Name) ?? [], shift);
+            AnonymizeSegment(segment, _rules.GetValueOrDefault(segment.Name) ?? [], shift, pseudonyms);
         }
     }
 
@@ -384,7 +398,7 @@ public sealed partial class Hl7Anonymizer
         return ShiftsFor("message\u001f" + wholeMessage); // nobody to stay consistent with: offsets for this message alone
     }
 
-    private void AnonymizeSegment(Hl7Segment segment, Dictionary<int, AnonymizeAction> rules, Shifts shift)
+    private void AnonymizeSegment(Hl7Segment segment, Dictionary<int, AnonymizeAction> rules, Shifts shift, Pseudonyms pseudonyms)
     {
         // OBX-5 depends on OBX-2, so look at it before the loop changes anything.
         string valueType = segment.GetValue(2, 1).Trim().ToUpperInvariant();
@@ -393,7 +407,7 @@ public sealed partial class Hl7Anonymizer
             if (segment.Fields[f - 1] is { IsDelimiterField: true } or { Raw.Length: 0 }) continue;
             var action = rules.GetValueOrDefault(f, AnonymizeAction.Remove);
             if (action == AnonymizeAction.ObservationValue) action = ActionForValueType(valueType);
-            Apply(segment, f, action, shift);
+            Apply(segment, f, action, shift, pseudonyms);
         }
         segment.TrimTrailingEmptyFields();
     }
@@ -412,7 +426,7 @@ public sealed partial class Hl7Anonymizer
         _ => AnonymizeAction.Redact,
     };
 
-    private void Apply(Hl7Segment s, int f, AnonymizeAction action, Shifts shift)
+    private void Apply(Hl7Segment s, int f, AnonymizeAction action, Shifts shift, Pseudonyms pseudonyms)
     {
         switch (action)
         {
@@ -431,14 +445,15 @@ public sealed partial class Hl7Anonymizer
         bool number = action == AnonymizeAction.ObservationValue && s.GetValue(2, 1).Trim().ToUpperInvariant() is "NM" or "SN" or "TM";
         var repetitions = s.GetRawValue(f).Split(e.RepetitionSeparator).Select(raw =>
         {
+            pseudonyms.CancellationToken.ThrowIfCancellationRequested();
             string[] input = raw.Split(e.ComponentSeparator);
             var output = new string[input.Length];
             for (int c = 1; c <= input.Length; c++)
             {
                 string value = e.Unescape(input[c - 1]);
                 string? result = value.Trim().Length == 0 ? null
-                    : number ? KeepNumber(value)
-                    : MapComponent(action, c, value, input, shift, e);
+                    : number ? e.Escape(KeepNumber(value))
+                    : MapComponent(action, c, value, input, shift, pseudonyms, e);
                 output[c - 1] = result ?? string.Empty;
             }
             return string.Join(e.ComponentSeparator, output).TrimEnd(e.ComponentSeparator);
@@ -447,7 +462,7 @@ public sealed partial class Hl7Anonymizer
     }
 
     /// <summary>The encoded replacement for one component, or null to remove it.</summary>
-    private string? MapComponent(AnonymizeAction action, int c, string value, string[] components, Shifts shift, Hl7Encoding e)
+    private string? MapComponent(AnonymizeAction action, int c, string value, string[] components, Shifts shift, Pseudonyms pseudonyms, Hl7Encoding e)
     {
         string raw = components[c - 1];
 
@@ -461,7 +476,7 @@ public sealed partial class Hl7Anonymizer
         {
             (AnonymizeAction.Code or AnonymizeAction.ObservationValue, 1 or 3 or 4 or 6 or 7 or 8) => KeepCode(),
 
-            (AnonymizeAction.Identifier, 1) => e.Escape(ShapePermutation.Map(_key, "id", value)),
+            (AnonymizeAction.Identifier, 1) => e.Escape(pseudonyms.For("id", value)),
             (AnonymizeAction.Identifier, 4 or 5) => KeepCode(),
 
             (AnonymizeAction.Name, 1) => Pick(Surnames, "surname", value),
@@ -469,16 +484,16 @@ public sealed partial class Hl7Anonymizer
             (AnonymizeAction.Name, 5) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
             (AnonymizeAction.Name, 7) => KeepCode(3),
 
-            (AnonymizeAction.Staff, 1) => e.Escape(ShapePermutation.Map(_key, "id", value)),
+            (AnonymizeAction.Staff, 1) => e.Escape(pseudonyms.For("id", value)),
             (AnonymizeAction.Staff, 2) => Pick(Surnames, "surname", value),
             (AnonymizeAction.Staff, 3) => Pick(GivenNames, "given", value),
             (AnonymizeAction.Staff, 6) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
             (AnonymizeAction.Staff, 9 or 13) => KeepCode(),
             (AnonymizeAction.Staff, 10) => KeepCode(3),
 
-            (AnonymizeAction.Date, 1) => ShiftDate(value, shift.Clinical),
-            (AnonymizeAction.SentDate, 1) => ShiftDate(value, shift.Sent),
-            (AnonymizeAction.BirthDate, 1) => ShiftDate(value, shift.Birth),
+            (AnonymizeAction.Date, 1) => e.Escape(ShiftDate(value, shift.Clinical)),
+            (AnonymizeAction.SentDate, 1) => e.Escape(ShiftDate(value, shift.Sent)),
+            (AnonymizeAction.BirthDate, 1) => e.Escape(ShiftDate(value, shift.Birth)),
 
             (AnonymizeAction.Address, 1) => $"{1 + Number("street", value, 99)} {Pick(Surnames, "street", value)} STREET",
             (AnonymizeAction.Address, 3) => Pick(Towns, "town", value),
@@ -486,12 +501,28 @@ public sealed partial class Hl7Anonymizer
             (AnonymizeAction.Address, 5) => PostcodeArea(value),
 
             (AnonymizeAction.Phone, 1 or 4 or 12) => value.Contains('@', StringComparison.Ordinal)
-                ? $"user{Hex("email", value, 12)}@example.invalid"
-                : c == 4 ? null : Phone(value, e),
+                ? e.Escape($"user{Hex("email", value, 12)}@example.invalid")
+                : c == 4 ? null : Phone(value, pseudonyms, e),
             (AnonymizeAction.Phone, 2 or 3) => KeepCode(10),
-            (AnonymizeAction.Phone, 5 or 6 or 7 or 8) => Phone(value, e),
+            (AnonymizeAction.Phone, 5 or 6 or 7 or 8) => Phone(value, pseudonyms, e),
             _ => null,
         };
+    }
+
+    /// <summary>The pseudonyms of one message. A repeated value is worked out once.</summary>
+    private sealed class Pseudonyms(byte[] key, CancellationToken cancellationToken)
+    {
+        private readonly Dictionary<(string Purpose, string Value), string> _known = [];
+
+        public CancellationToken CancellationToken => cancellationToken;
+
+        public string For(string purpose, string value)
+        {
+            if (_known.TryGetValue((purpose, value), out string? pseudonym)) return pseudonym;
+            if (_known.Count == MaxPseudonyms)
+                throw new Hl7Exception($"The message has more than {MaxPseudonyms:N0} different identifiers and phone numbers, so it was not fully anonymised.");
+            return _known[(purpose, value)] = ShapePermutation.Map(key, purpose, value);
+        }
     }
 
     [GeneratedRegex(@"^[A-Za-z0-9._:+/*%\[\]{}<>=#()-]+\z")]
@@ -545,10 +576,10 @@ public sealed partial class Hl7Anonymizer
     private static string? KeepNumber(string value) => NumberRegex().IsMatch(value.Trim()) ? value.Trim() : null;
 
     /// <summary>Only the characters of a phone number are kept, with new digits; words are removed.</summary>
-    private string? Phone(string value, Hl7Encoding e)
+    private static string? Phone(string value, Pseudonyms pseudonyms, Hl7Encoding e)
     {
         string phone = string.Concat(value.Where(ch => char.IsAsciiDigit(ch) || ch is '+' or '(' or ')' or '-' or ' ' or '.')).Trim();
-        return phone.Any(char.IsAsciiDigit) ? e.Escape(ShapePermutation.Map(_key, "phone", phone)) : null;
+        return phone.Any(char.IsAsciiDigit) ? e.Escape(pseudonyms.For("phone", phone)) : null;
     }
 
     private string Pick(string[] list, string purpose, string value) =>
