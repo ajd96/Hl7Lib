@@ -19,8 +19,12 @@ public enum OutputMode
 /// <summary>Settings for writing <c>.hl7</c> files.</summary>
 public sealed class Hl7FileWriteOptions
 {
-    /// <summary>Text encoding. Default: UTF-8 without a byte-order mark.</summary>
-    public Encoding TextEncoding { get; set; } = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    /// <summary>
+    /// Text encoding. Default null: the character set each message declares in MSH-18, or UTF-8 (no byte-order mark) if it
+    /// has none. If you set one, make MSH-18 match it. A message with characters the encoding cannot represent fails; they
+    /// are never replaced with <c>?</c>.
+    /// </summary>
+    public Encoding? TextEncoding { get; set; }
 
     /// <summary>Default: <see cref="OverwritePolicy.Rename"/>, so existing files are never replaced.</summary>
     public OverwritePolicy OverwritePolicy { get; set; } = OverwritePolicy.Rename;
@@ -138,6 +142,19 @@ public sealed class FileNamingStrategy
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
 
+    /// <summary>Linux limits names to 255 bytes, and one character can take 4; leave room for suffixes and extensions.</summary>
+    private static string Truncate(string name, int maxChars, int maxBytes)
+    {
+        int chars = 0, bytes = 0;
+        foreach (var rune in name.EnumerateRunes())
+        {
+            if (chars + rune.Utf16SequenceLength > maxChars || bytes + rune.Utf8SequenceLength > maxBytes) return name[..chars];
+            chars += rune.Utf16SequenceLength;
+            bytes += rune.Utf8SequenceLength;
+        }
+        return name;
+    }
+
     /// <summary>Makes a file name valid on every OS: replaces <c>&lt;&gt;:"/\|?*</c> and control characters, and avoids Windows device names.</summary>
     public static string Sanitize(string? name)
     {
@@ -154,7 +171,7 @@ public sealed class FileNamingStrategy
 
         string result = sb.ToString().Trim().TrimEnd('.');
         if (result.Length == 0) return "message";
-        if (result.Length > 150) result = result[..150];
+        result = Truncate(result, maxChars: 150, maxBytes: 180).TrimEnd(' ', '.');
         string stem = result.Split('.')[0];
         return ReservedNames.Contains(stem) ? "_" + result : result;
     }

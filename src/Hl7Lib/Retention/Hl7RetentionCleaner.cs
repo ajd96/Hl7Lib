@@ -10,7 +10,10 @@ public sealed class RetentionOptions
     /// <summary>The folder to clean, e.g. an output, archive or quarantine folder. Required.</summary>
     public string? Directory { get; set; }
 
-    /// <summary>Files older than this (by last-modified time) are deleted. Required; at least one hour.</summary>
+    /// <summary>
+    /// Files older than this (by last-modified time) are deleted. Required; at least one hour. Files copied with
+    /// <c>TransferOptions.PreserveTimestamps</c> keep their original date, so they count as that old when they arrive.
+    /// </summary>
     public TimeSpan MaxAge { get; set; }
 
     /// <summary>File name patterns to delete. Default: <c>*.hl7</c> and quarantine reports <c>*.errors.txt</c>.</summary>
@@ -50,8 +53,8 @@ public sealed class RetentionOptions
         foreach (string p in Patterns)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(p);
-            if (p.Trim() is "*" or "*.*")
-                throw new ArgumentException("Use specific patterns such as *.hl7, not '*': the clean-up must only delete files it is meant to.", nameof(Patterns));
+            if (p.Count(char.IsLetterOrDigit) < 2)
+                throw new ArgumentException($"The pattern '{p}' would match almost any file. Use specific patterns such as *.hl7: the clean-up must only delete files it is meant to.", nameof(Patterns));
             if (p.Contains('/', StringComparison.Ordinal) || p.Contains('\\', StringComparison.Ordinal))
                 throw new ArgumentException("Patterns are file names, not paths.", nameof(Patterns));
         }

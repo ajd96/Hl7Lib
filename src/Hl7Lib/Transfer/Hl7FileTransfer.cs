@@ -61,17 +61,23 @@ public sealed class Hl7FileTransfer
         .Order(StringComparer.OrdinalIgnoreCase)
         .Select(f => (f, Path.GetDirectoryName(Path.GetRelativePath(root, f)) ?? string.Empty));
 
-        return TransferCoreAsync(files, CreateDestinations(destinations), cancellationToken);
+        return TransferCoreAsync(files, CreateDestinations(destinations, _options.FollowSymbolicLinks ? null : root), cancellationToken);
     }
 
     /// <summary>Sends files to custom destinations (e.g. your own SFTP implementation).</summary>
     public Task<TransferReport> TransferFilesAsync(IEnumerable<string> sourceFiles, IReadOnlyList<ITransferDestination> destinations,
-        CancellationToken cancellationToken = default) =>
-        TransferCoreAsync(sourceFiles.Select(f => (Path.GetFullPath(f), string.Empty)), destinations, cancellationToken, disposeDestinations: false);
-
-    internal List<ITransferDestination> CreateDestinations(IEnumerable<TransferDestination> destinations)
+        CancellationToken cancellationToken = default)
     {
-        var list = destinations.Select(d => (ITransferDestination)new FileSystemDestination(d, _options)).ToList();
+        ArgumentNullException.ThrowIfNull(destinations);
+        if (destinations.Count == 0) throw new ArgumentException("At least one destination is required.", nameof(destinations));
+        return TransferCoreAsync(sourceFiles.Select(f => (Path.GetFullPath(f), string.Empty)), destinations, cancellationToken, disposeDestinations: false);
+    }
+
+    /// <param name="destinations">The folders.</param>
+    /// <param name="sourceRoot">The folder the files are listed from, when links inside it must not be followed.</param>
+    internal List<ITransferDestination> CreateDestinations(IEnumerable<TransferDestination> destinations, string? sourceRoot = null)
+    {
+        var list = destinations.Select(d => (ITransferDestination)new FileSystemDestination(d, _options) { SourceRoot = sourceRoot }).ToList();
         if (list.Count == 0) throw new ArgumentException("At least one destination is required.", nameof(destinations));
         return list;
     }
@@ -84,12 +90,17 @@ public sealed class Hl7FileTransfer
         var results = new ConcurrentBag<(long Order, TransferResult Result)>();
         try
         {
-            var indexed = files.Select((f, i) => (f.File, f.RelativeFolder, Index: (long)i));
+            // With Overwrite, two source files with the same name would replace each other at the destination, and Move
+            // would then delete both. The first keeps the name; the others are reported as failed and left alone.
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var indexed = files.Select((f, i) => (f.File, f.RelativeFolder, Index: (long)i,
+                Repeated: !names.Add(Path.Combine(f.RelativeFolder, Path.GetFileName(f.File))) && _options.OverwritePolicy == OverwritePolicy.Overwrite));
             await Parallel.ForEachAsync(indexed,
                 new ParallelOptions { MaxDegreeOfParallelism = _options.MaxConcurrentTransfers, CancellationToken = ct },
                 async (item, token) =>
                 {
-                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit).ConfigureAwait(false);
+                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit,
+                        item.Repeated ? "Another file in this transfer has the same name and would be overwritten." : null).ConfigureAwait(false);
                     for (int d = 0; d < fileResults.Count; d++)
                         results.Add((item.Index * destinations.Count + d, fileResults[d]));
                 }).ConfigureAwait(false);
@@ -104,14 +115,30 @@ public sealed class Hl7FileTransfer
         return new TransferReport(results.OrderBy(r => r.Order).Select(r => r.Result).ToList(), sw.Elapsed, audit.RunId, audit.Failures);
     }
 
-    /// <summary>Sends one file to every destination; in Move mode deletes the source only if all succeeded.</summary>
+    /// <summary>
+    /// Sends one file to every destination; in Move mode deletes the source only if every destination received it. A file
+    /// that was skipped has not been delivered, so its source is kept.
+    /// </summary>
     internal async Task<IReadOnlyList<TransferResult>> SendToAllAsync(string file, string relativeFolder,
-        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, AuditWriter? audit = null)
+        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, AuditWriter? audit = null, string? refusal = null)
     {
+        bool move = _options.Mode == TransferMode.Move;
+        var before = move ? Fingerprint(file) : default;
         var list = new List<TransferResult>(destinations.Count);
         foreach (var d in destinations)
         {
-            var r = await d.SendAsync(file, relativeFolder, ct).ConfigureAwait(false);
+            TransferResult r;
+            try
+            {
+                r = refusal is null
+                    ? await d.SendAsync(file, relativeFolder, ct).ConfigureAwait(false)
+                    : new(file, d.Name, TransferStatus.Failed, Error: refusal);
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                // A custom destination threw: that file failed, the others carry on.
+                r = new(file, d.Name, TransferStatus.Failed, Error: $"The destination failed with {ex.GetType().Name}.");
+            }
             list.Add(r);
             audit?.Write(new Hl7AuditEvent
             {
@@ -125,10 +152,12 @@ public sealed class Hl7FileTransfer
             });
         }
 
-        if (_options.Mode == TransferMode.Move && list.All(r => r.Status != TransferStatus.Failed))
+        if (move && list.Count > 0 && list.TrueForAll(r => r.Succeeded))
         {
             try
             {
+                if (Fingerprint(file) != before)
+                    throw new IOException("it changed while it was being copied.");
                 File.Delete(file);
                 audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Deleted", File = file });
             }
@@ -139,6 +168,12 @@ public sealed class Hl7FileTransfer
             }
         }
         return list;
+    }
+
+    private static (long, DateTime) Fingerprint(string file)
+    {
+        var info = new FileInfo(file);
+        return info.Exists ? (info.Length, info.LastWriteTimeUtc) : default;
     }
 }
 
@@ -166,6 +201,9 @@ public sealed class FileSystemDestination : ITransferDestination
 
     public string Name => _destination.Path;
 
+    /// <summary>Set for folder transfers: links found in this folder must not be followed.</summary>
+    internal string? SourceRoot { get; init; }
+
     public async Task<TransferResult> SendAsync(string sourceFile, string relativeFolder, CancellationToken cancellationToken)
     {
         int attempts = 0;
@@ -192,7 +230,12 @@ public sealed class FileSystemDestination : ITransferDestination
                 }
 
                 temp = SafeFile.TempPathFor(target);
-                string hash = await CopyWithHashAsync(sourceFile, temp, _options.Permissions, cancellationToken).ConfigureAwait(false);
+                string hash = await CopyWithHashAsync(sourceFile, SourceRoot, temp, _options.Permissions, cancellationToken).ConfigureAwait(false);
+
+                // The temp file has a random name, so if it can also be seen in the source file's folder, they are the same
+                // folder (however the two paths are written). Moving a file onto itself would end by deleting it.
+                if (_options.Mode == TransferMode.Move && File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(sourceFile))!, Path.GetFileName(temp))))
+                    return new(sourceFile, Name, TransferStatus.Failed, null, attempts, "The destination is the folder the file is already in.");
 
                 if (_options.VerifyChecksum)
                 {
@@ -265,10 +308,10 @@ public sealed class FileSystemDestination : ITransferDestination
         }
     }
 
-    private static async Task<string> CopyWithHashAsync(string source, string temp, FilePermissions permissions, CancellationToken ct)
+    private static async Task<string> CopyWithHashAsync(string source, string? sourceRoot, string temp, FilePermissions permissions, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var input = Sources.SafeRead.Open(source, sourceRoot);
         await using (input.ConfigureAwait(false))
         {
             var output = new FileStream(temp, SafeFile.NewFileOptions(permissions, BufferSize));

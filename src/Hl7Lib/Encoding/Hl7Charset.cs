@@ -1,0 +1,139 @@
+using System.Text;
+
+namespace Hl7Lib;
+
+/// <summary>
+/// Converts between bytes and HL7 text using the character set each message declares in MSH-18. Conversions are strict:
+/// bytes or characters that do not fit are reported as errors, never silently replaced (which would corrupt names).
+/// </summary>
+public static class Hl7Charset
+{
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+
+    /// <summary>
+    /// The encoding for an MSH-18 value from HL7 table 0211 (<c>8859/1</c>, <c>UNICODE UTF-8</c>...) or a common variant
+    /// (<c>ISO-8859-1</c>, <c>WINDOWS-1252</c>). Empty and <c>ASCII</c> give UTF-8, which contains ASCII.
+    /// Returns null for a character set that is not supported.
+    /// </summary>
+    public static Encoding? FromName(string? name)
+    {
+        string key = string.Concat((name ?? string.Empty).Where(char.IsAsciiLetterOrDigit)).ToUpperInvariant();
+        if (key.StartsWith("ISO8859", StringComparison.Ordinal)) key = key[3..];
+        int codePage = key switch
+        {
+            "" or "ASCII" or "USASCII" or "ISOIR6" or "UNICODE" or "UNICODEUTF8" or "UTF8" => 65001,
+            "88591" or "88592" or "88593" or "88594" or "88595" or "88596" or "88597" or "88598" or "88599" => 28590 + (key[4] - '0'),
+            "885915" => 28605,
+            "WINDOWS1252" or "CP1252" => 1252,
+            "GB180302000" or "GB18030" => 54936,
+            "KSX1001" => 949,
+            "BIG5" => 950,
+            _ => 0,
+        };
+        return codePage switch
+        {
+            0 => null,
+            65001 => StrictUtf8,
+            28591 => Strict(Encoding.Latin1),
+            _ => CodePagesEncodingProvider.Instance.GetEncoding(codePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback),
+        };
+    }
+
+    /// <summary>
+    /// Decodes the bytes of a file holding one or more messages. A byte-order mark wins; then <paramref name="encoding"/>
+    /// if given; otherwise each message is decoded with the character set in its own MSH-18 (UTF-8 if it has none).
+    /// </summary>
+    /// <exception cref="Hl7ParseException">The bytes are not valid in that character set, or it is not supported.</exception>
+    public static string Decode(ReadOnlySpan<byte> bytes, Encoding? encoding = null)
+    {
+        foreach (var candidate in new Encoding[] { new UTF8Encoding(true), new UTF32Encoding(false, true), new UnicodeEncoding(false, true), new UnicodeEncoding(true, true) })
+        {
+            if (bytes.StartsWith(candidate.Preamble)) return GetString(Strict(candidate), bytes[candidate.Preamble.Length..], candidate.WebName);
+        }
+        if (encoding is not null) return GetString(Strict(encoding), bytes, encoding.WebName);
+        if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
+
+        // Decode one message at a time: a batch can mix character sets. CR and LF never appear inside a multi-byte
+        // character in any supported character set, so finding lines before decoding is safe.
+        var text = new StringBuilder(bytes.Length);
+        string charset = string.Empty;
+        int chunkStart = 0, lineStart = 0;
+        while (lineStart < bytes.Length)
+        {
+            int length = bytes[lineStart..].IndexOfAny((byte)'\r', (byte)'\n');
+            var line = length < 0 ? bytes[lineStart..] : bytes.Slice(lineStart, length);
+            var header = line.TrimStart((byte)0x0B);
+            if (header.StartsWith("MSH"u8))
+            {
+                text.Append(DecodeChunk(bytes[chunkStart..lineStart], charset));
+                chunkStart = lineStart;
+                charset = DeclaredIn(Encoding.Latin1.GetString(header));
+            }
+            lineStart += line.Length + 1;
+        }
+        return text.Append(DecodeChunk(bytes[chunkStart..], charset)).ToString();
+    }
+
+    /// <summary>
+    /// Encodes one message's text with <paramref name="encoding"/>, or by default with the character set the message
+    /// declares in MSH-18 (UTF-8 if it has none), so what is written matches what the message says it is.
+    /// </summary>
+    /// <exception cref="Hl7Exception">The text has characters the character set cannot represent, or it is not supported.</exception>
+    public static byte[] Encode(string messageText, Encoding? encoding = null)
+    {
+        ArgumentNullException.ThrowIfNull(messageText);
+        string name = encoding?.WebName ?? string.Empty;
+        if (encoding is null)
+        {
+            if (Ascii.IsValid(messageText)) return Encoding.ASCII.GetBytes(messageText);
+            int end = messageText.AsSpan().IndexOfAny('\r', '\n');
+            name = messageText.StartsWith("MSH", StringComparison.Ordinal) ? DeclaredIn(end < 0 ? messageText : messageText[..end]) : string.Empty;
+            encoding = FromName(name)
+                ?? throw new Hl7Exception("MSH-18 declares a character set that is not supported. Set TextEncoding to choose one.");
+        }
+        try
+        {
+            return Strict(encoding).GetBytes(messageText);
+        }
+        catch (EncoderFallbackException)
+        {
+            throw new Hl7Exception("The message has characters that its character set cannot represent. Change MSH-18 (e.g. to UNICODE UTF-8) or set TextEncoding.");
+        }
+    }
+
+    /// <summary>The first character set named in MSH-18 of a header line.</summary>
+    private static string DeclaredIn(string mshLine)
+    {
+        if (mshLine.Length < 8) return string.Empty;
+        var field = RawText.Part(mshLine, mshLine[3], 18); // MSH-1 is the separator itself, so MSH-18 is the 18th part
+        return RawText.Part(RawText.Part(field, mshLine[5], 1), mshLine[4], 1).ToString();
+    }
+
+    private static string DecodeChunk(ReadOnlySpan<byte> bytes, string charset)
+    {
+        if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
+        var encoding = FromName(charset)
+            ?? throw new Hl7ParseException("MSH-18 declares a character set that is not supported. Pass the encoding explicitly to read this file.");
+        return GetString(encoding, bytes, encoding.WebName);
+    }
+
+    private static string GetString(Encoding strict, ReadOnlySpan<byte> bytes, string name)
+    {
+        try
+        {
+            return strict.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new Hl7ParseException($"The text is not valid {name}. Correct MSH-18, or pass the encoding the sender really uses (e.g. Encoding.Latin1).");
+        }
+    }
+
+    private static Encoding Strict(Encoding encoding)
+    {
+        var strict = (Encoding)encoding.Clone();
+        strict.DecoderFallback = DecoderFallback.ExceptionFallback;
+        strict.EncoderFallback = EncoderFallback.ExceptionFallback;
+        return strict;
+    }
+}

@@ -1,20 +1,31 @@
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text;
+using System.Text.RegularExpressions;
+using Hl7Lib.Validation;
 
 namespace Hl7Lib.Anonymization;
 
-/// <summary>What the anonymiser does to one field.</summary>
+/// <summary>What the anonymiser does to one field. Parts of a field an action does not mention are removed.</summary>
 public enum AnonymizeAction
 {
-    /// <summary>Leave the field unchanged (use it to override a default rule).</summary>
+    /// <summary>
+    /// Leave the whole field exactly as it is, including any free text in it. Only for fields you know cannot identify
+    /// anyone; for coded fields prefer <see cref="Code"/>.
+    /// </summary>
     Keep,
 
-    /// <summary>Empty the field.</summary>
+    /// <summary>Empty the field. This is what happens to every field without a rule.</summary>
     Remove,
 
     /// <summary>Replace the whole field with <c>[REDACTED]</c> when it has a value (free text).</summary>
     Redact,
+
+    /// <summary>
+    /// A coded or structural value (CWE, CE, IS, ID, PL, SI...): components 1, 3, 4, 6, 7 and 8 are kept when they look
+    /// like codes (short, no spaces). Descriptions and original text (components 2, 5, 9...) are removed, because senders
+    /// type free text there.
+    /// </summary>
+    Code,
 
     /// <summary>
     /// An identifier (CX, EI, ST): the first component is replaced with a pseudonym of the same shape
@@ -22,20 +33,32 @@ public enum AnonymizeAction
     /// </summary>
     Identifier,
 
-    /// <summary>A person's name (XPN): surname and given name become fictional names; middle names, suffixes and degrees are removed.</summary>
+    /// <summary>A person's name (XPN): surname and given name become fictional names; title (MR, MRS, DR...) and name type are kept.</summary>
     Name,
 
-    /// <summary>A staff member (XCN): ID, surname and given name are pseudonymised; the rest is kept.</summary>
+    /// <summary>A staff member (XCN): ID, surname and given name are pseudonymised; title, assigning authority and ID type are kept.</summary>
     Staff,
 
-    /// <summary>A date or date/time (DT, DTM, TS): moved by a fixed number of days, keeping its precision and time of day.</summary>
+    /// <summary>
+    /// A date or date/time (DT, DTM, TS): moved by the patient's number of days, keeping its precision and time of day.
+    /// Anything that is not a valid HL7 date is removed.
+    /// </summary>
     Date,
 
-    /// <summary>An address (XAD): street becomes fictional, postcode is cut to its district; city, state and country are kept.</summary>
+    /// <summary>
+    /// An address (XAD): street and town become fictional, UK and US postcodes are cut to their area (others are removed);
+    /// state and country codes and address type are kept.
+    /// </summary>
     Address,
 
-    /// <summary>A phone number or email (XTN): digits are pseudonymised, emails become <c>user…@example.invalid</c>.</summary>
+    /// <summary>A phone number or email (XTN): digits are pseudonymised, emails become <c>user…@example.invalid</c>, comments are removed.</summary>
     Phone,
+
+    /// <summary>
+    /// OBX-5: treated according to the value type in OBX-2. Numbers and codes are kept; names, identifiers, dates, addresses
+    /// and phone numbers are handled as above; text and unknown types are redacted; embedded documents are removed.
+    /// </summary>
+    ObservationValue,
 }
 
 /// <summary>One rule: what to do to a field in every segment with that name.</summary>
@@ -50,51 +73,49 @@ public sealed class Hl7AnonymizerOptions
     /// <summary>
     /// The secret for pseudonyms, at least 32 bytes. With the same key, the same value always gets the same
     /// pseudonym, across messages and runs, so records stay linked (e.g. the same MRN in PID-3 and MRG-1).
-    /// Keep it secret: anyone holding it can test whether a guessed identifier produced a given pseudonym.
+    /// Keep it secret: anyone holding it can turn pseudonyms back into the real identifiers.
     /// Default null: a random key for each <see cref="Hl7Anonymizer"/>, so pseudonyms are consistent within one
     /// instance and cannot be reproduced afterwards.
     /// </summary>
     public byte[]? Key { get; set; }
 
     /// <summary>
-    /// Days every date is moved by. Default null: a fixed offset between −365 and +365 days (never 0), derived
-    /// from the key. All dates move by the same amount, so ages and intervals between events are preserved.
+    /// Days every date is moved by. Default null (recommended): a different offset for each patient, between −365 and +365
+    /// days and never 0, derived from the key and the patient's first identifier. One patient's dates all move together, so
+    /// ages and intervals are preserved, but knowing one patient's real date reveals nothing about the others. A fixed
+    /// number moves everyone by the same amount: one known date then unlocks the whole data set.
     /// </summary>
     public int? DateShiftDays { get; set; }
 
     /// <summary>
-    /// The rules, starting with <see cref="Hl7Anonymizer.DefaultRules"/>. Add your own to cover more fields; when
-    /// several rules name the same segment and field, the last one wins, so adding
-    /// <c>new AnonymizeRule("PID", 7, AnonymizeAction.Keep)</c> keeps dates of birth.
+    /// The rules, starting with <see cref="Hl7Anonymizer.DefaultRules"/>. They list what is kept: a field without a rule is
+    /// emptied, and a segment without any rule is removed (including all Z segments). Add rules to keep more; when several
+    /// name the same segment and field, the last one wins.
     /// </summary>
     public List<AnonymizeRule> Rules { get; } = [.. Hl7Anonymizer.DefaultRules];
 
-    /// <summary>Remove custom Z segments (their content is unknown, so it may be identifying). Default true.</summary>
-    public bool RemoveZSegments { get; set; } = true;
-
     /// <summary>
-    /// Redact OBX-5 when OBX-2 is a text type (TX, FT, ST, CF), and empty it for embedded data (ED, RP).
-    /// Reports and notes often name the patient. Numeric and coded results are kept. Default true.
+    /// Redact OBX-5 when OBX-2 is a text type (TX, FT, ST, CF). Default true: reports and notes often name the patient. Set
+    /// false only when you know these values are safe, e.g. ST used for results such as <c>Negative</c>.
     /// </summary>
     public bool RedactTextObservations { get; set; } = true;
 }
 
 /// <summary>
-/// Makes test data from real messages: replaces names, identifiers, addresses, phone numbers and free text
-/// with fictional values and moves dates, while keeping the message structure, codes and results, so the
-/// output still exercises interfaces realistically.
+/// Makes test data from real messages: replaces names, identifiers, addresses and phone numbers with fictional values,
+/// moves dates, and keeps only the fields known to be safe, so the output still exercises interfaces realistically.
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is a best-effort tool for building test data, not a certified de-identification method. It covers the
-/// standard HL7 v2.5.1 locations of personal data in common segments (see <see cref="DefaultRules"/>). Data
-/// that senders put in unexpected places (a name typed into a comment code, a local Z segment you choose to
-/// keep, identifiers inside free text of fields not listed) is not found. Review samples of the output before
-/// it leaves a controlled environment, and follow your organisation's information governance rules.
+/// It works from an allow list: anything without a rule is removed, so data in unexpected places is dropped rather than
+/// passed through. It is still a best-effort tool for building test data, not a certified de-identification method: a name
+/// typed into a field that should hold a code looks like a code, and unusual combinations of results, ward and dates can
+/// point to a person. Review samples of the output before it leaves a controlled environment, and follow your
+/// organisation's information governance rules.
 /// </para>
 /// <para>Thread-safe: one instance can be used by parallel pipeline workers.</para>
 /// </remarks>
-public sealed class Hl7Anonymizer
+public sealed partial class Hl7Anonymizer
 {
     /// <summary>The text placed in redacted fields.</summary>
     public const string RedactedText = "[REDACTED]";
@@ -114,13 +135,14 @@ public sealed class Hl7Anonymizer
         "ARDEN", "BLAKE", "CASEY", "DALE", "EDEN", "FRANKIE", "JESSIE", "SAM",
     ];
 
-    private static readonly HashSet<string> TextTypes = ["TX", "FT", "ST", "CF"];
-    private static readonly HashSet<string> EmbeddedTypes = ["ED", "RP"];
+    private static readonly string[] Towns = ["TESTFORD", "SAMPLETON", "MOCKBRIDGE", "EXAMPLEBY", "DEMOWICK", "TRIALHAM", "PLACEHOLM", "FIXTUREFIELD"];
+
+    private static readonly HashSet<string> Titles = new(StringComparer.OrdinalIgnoreCase)
+        { "MR", "MRS", "MS", "MISS", "MX", "DR", "PROF", "SIR", "DAME", "LADY", "LORD", "REV" };
 
     private readonly byte[] _key;
-    private readonly int _dateShift;
-    private readonly Dictionary<string, Dictionary<int, AnonymizeAction>> _rules;
-    private readonly bool _removeZ;
+    private readonly int? _fixedShift;
+    private readonly Dictionary<string, Dictionary<int, AnonymizeAction>> _rules = new(StringComparer.OrdinalIgnoreCase);
     private readonly bool _redactText;
 
     public Hl7Anonymizer(Hl7AnonymizerOptions? options = null)
@@ -137,17 +159,9 @@ public sealed class Hl7Anonymizer
         }
 
         if (options.DateShiftDays is { } days)
-        {
-            ArgumentOutOfRangeException.ThrowIfGreaterThan(Math.Abs(days), 36_500, nameof(options.DateShiftDays));
-            _dateShift = days;
-        }
-        else
-        {
-            int n = (int)(BitConverter.ToUInt32(Mac("date-shift")) % 730); // 0..729
-            _dateShift = n < 365 ? n - 365 : n - 364;                         // -365..-1, 1..365
-        }
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(Math.Abs((long)days), 36_500, nameof(options.DateShiftDays));
+        _fixedShift = options.DateShiftDays;
 
-        _rules = new(StringComparer.Ordinal);
         foreach (var rule in options.Rules)
         {
             ArgumentNullException.ThrowIfNull(rule);
@@ -155,17 +169,15 @@ public sealed class Hl7Anonymizer
             if (!_rules.TryGetValue(rule.Segment, out var fields)) _rules[rule.Segment] = fields = [];
             fields[rule.Field] = rule.Action;
         }
-        _removeZ = options.RemoveZSegments;
         _redactText = options.RedactTextObservations;
     }
 
     /// <summary>Creates a random key suitable for <see cref="Hl7AnonymizerOptions.Key"/>.</summary>
     public static byte[] CreateKey() => RandomNumberGenerator.GetBytes(32);
 
-    /// <summary>The number of days dates are moved by.</summary>
-    public int DateShiftDays => _dateShift;
-
-    /// <summary>Personal-data fields in common HL7 v2.5.1 segments.</summary>
+    /// <summary>
+    /// The fields kept, and how, in common HL7 v2.5.1 segments. Everything else is removed.
+    /// </summary>
     public static IReadOnlyList<AnonymizeRule> DefaultRules { get; } = BuildDefaultRules();
 
     private static List<AnonymizeRule> BuildDefaultRules()
@@ -174,56 +186,108 @@ public sealed class Hl7Anonymizer
         void Add(string segment, AnonymizeAction action, params int[] fields) =>
             list.AddRange(fields.Select(f => new AnonymizeRule(segment, f, action)));
 
+        // Header. The control ID is pseudonymised because it often contains the real date and time.
+        Add("MSH", AnonymizeAction.Keep, 3, 4, 5, 6, 9, 11, 12, 18, 21);
+        Add("MSH", AnonymizeAction.Code, 15, 16, 17, 19);
         Add("MSH", AnonymizeAction.Date, 7);
+        Add("MSH", AnonymizeAction.Identifier, 10);
+        Add("MSA", AnonymizeAction.Code, 1);
+        Add("MSA", AnonymizeAction.Identifier, 2);
+        Add("EVN", AnonymizeAction.Code, 1, 4);
         Add("EVN", AnonymizeAction.Date, 2, 3, 6);
         Add("EVN", AnonymizeAction.Staff, 5);
 
         // Patient
+        Add("PID", AnonymizeAction.Code, 1, 8, 30);
         Add("PID", AnonymizeAction.Identifier, 2, 3, 4, 18, 19, 21);
         Add("PID", AnonymizeAction.Name, 5, 6, 9);
-        Add("PID", AnonymizeAction.Date, 7, 29);
+        Add("PID", AnonymizeAction.Date, 7, 29, 33);
         Add("PID", AnonymizeAction.Address, 11);
         Add("PID", AnonymizeAction.Phone, 13, 14);
-        Add("PID", AnonymizeAction.Remove, 12, 20, 23);
         Add("PD1", AnonymizeAction.Staff, 4);
+        Add("MRG", AnonymizeAction.Identifier, 1, 2, 3, 4, 5, 6);
+        Add("MRG", AnonymizeAction.Name, 7);
 
-        // Next of kin, guarantor, insurance, merge
+        // Next of kin, guarantor, insurance
+        Add("NK1", AnonymizeAction.Code, 1, 3, 7);
         Add("NK1", AnonymizeAction.Name, 2, 30);
         Add("NK1", AnonymizeAction.Address, 4, 32);
         Add("NK1", AnonymizeAction.Phone, 5, 6, 31);
         Add("NK1", AnonymizeAction.Date, 8, 9, 16);
         Add("NK1", AnonymizeAction.Identifier, 33, 37);
+        Add("GT1", AnonymizeAction.Code, 1, 9, 10, 11);
         Add("GT1", AnonymizeAction.Identifier, 2, 12);
         Add("GT1", AnonymizeAction.Name, 3, 4);
         Add("GT1", AnonymizeAction.Address, 5);
         Add("GT1", AnonymizeAction.Phone, 6, 7);
         Add("GT1", AnonymizeAction.Date, 8);
+        Add("IN1", AnonymizeAction.Code, 1, 2, 3, 15, 17);
         Add("IN1", AnonymizeAction.Name, 16);
-        Add("IN1", AnonymizeAction.Date, 18);
+        Add("IN1", AnonymizeAction.Date, 12, 13, 18);
         Add("IN1", AnonymizeAction.Address, 19);
         Add("IN1", AnonymizeAction.Identifier, 36, 49);
-        Add("MRG", AnonymizeAction.Identifier, 1, 2, 3, 4, 5, 6);
-        Add("MRG", AnonymizeAction.Name, 7);
 
         // Visit
+        Add("PV1", AnonymizeAction.Code, 1, 2, 3, 4, 6, 10, 14, 18, 36);
         Add("PV1", AnonymizeAction.Staff, 7, 8, 9, 17, 52);
-        Add("PV1", AnonymizeAction.Identifier, 19, 50);
+        Add("PV1", AnonymizeAction.Identifier, 5, 19, 50);
         Add("PV1", AnonymizeAction.Date, 44, 45);
+        Add("PV2", AnonymizeAction.Code, 3);
+        Add("PV2", AnonymizeAction.Date, 8, 9);
+        Add("ROL", AnonymizeAction.Code, 2, 3);
+        Add("ROL", AnonymizeAction.Identifier, 1);
+        Add("ROL", AnonymizeAction.Staff, 4);
+        Add("ROL", AnonymizeAction.Date, 5, 6);
 
         // Orders and results
-        Add("ORC", AnonymizeAction.Identifier, 2, 3);
-        Add("ORC", AnonymizeAction.Date, 9);
+        Add("ORC", AnonymizeAction.Code, 1, 5);
+        Add("ORC", AnonymizeAction.Identifier, 2, 3, 4);
+        Add("ORC", AnonymizeAction.Date, 9, 15);
         Add("ORC", AnonymizeAction.Staff, 10, 11, 12);
+        Add("OBR", AnonymizeAction.Code, 1, 4, 5, 11, 24, 25);
         Add("OBR", AnonymizeAction.Identifier, 2, 3);
         Add("OBR", AnonymizeAction.Date, 6, 7, 8, 14, 22);
-        Add("OBR", AnonymizeAction.Staff, 16, 28);
-        Add("OBR", AnonymizeAction.Remove, 32, 33, 34, 35);
+        Add("OBR", AnonymizeAction.Staff, 10, 16, 28);
+        Add("OBR", AnonymizeAction.Phone, 17);
+        Add("OBX", AnonymizeAction.Code, 1, 2, 3, 4, 6, 7, 8, 10, 11, 17);
+        Add("OBX", AnonymizeAction.ObservationValue, 5);
         Add("OBX", AnonymizeAction.Date, 14, 19);
         Add("OBX", AnonymizeAction.Staff, 16);
+        Add("SPM", AnonymizeAction.Code, 1, 4, 8);
+        Add("SPM", AnonymizeAction.Identifier, 2);
+        Add("SPM", AnonymizeAction.Date, 17, 18);
+        Add("NTE", AnonymizeAction.Code, 1, 2, 4);
         Add("NTE", AnonymizeAction.Redact, 3);
+
+        // Clinical
+        Add("DG1", AnonymizeAction.Code, 1, 2, 3, 6, 15);
         Add("DG1", AnonymizeAction.Date, 5);
         Add("DG1", AnonymizeAction.Staff, 16);
+        Add("AL1", AnonymizeAction.Code, 1, 2, 3, 4);
         Add("AL1", AnonymizeAction.Date, 6);
+        Add("PR1", AnonymizeAction.Code, 1, 2, 3);
+        Add("PR1", AnonymizeAction.Date, 5);
+        Add("RXA", AnonymizeAction.Code, 1, 2, 5, 6, 7, 20, 21);
+        Add("RXA", AnonymizeAction.Date, 3, 4);
+        Add("RXA", AnonymizeAction.Staff, 10);
+        Add("RXR", AnonymizeAction.Code, 1, 2);
+
+        // Scheduling and documents
+        Add("SCH", AnonymizeAction.Identifier, 1, 2);
+        Add("SCH", AnonymizeAction.Code, 6, 7, 8, 9, 10, 25);
+        Add("SCH", AnonymizeAction.Staff, 12, 16, 20);
+        Add("RGS", AnonymizeAction.Code, 1, 2);
+        Add("AIS", AnonymizeAction.Code, 1, 2, 3, 7, 8, 10);
+        Add("AIS", AnonymizeAction.Date, 4);
+        Add("AIL", AnonymizeAction.Code, 1, 2, 3, 4);
+        Add("AIL", AnonymizeAction.Date, 6);
+        Add("AIP", AnonymizeAction.Code, 1, 2, 4);
+        Add("AIP", AnonymizeAction.Staff, 3);
+        Add("AIP", AnonymizeAction.Date, 6);
+        Add("TXA", AnonymizeAction.Code, 1, 2, 3, 17, 18, 19);
+        Add("TXA", AnonymizeAction.Date, 4, 6, 7, 8);
+        Add("TXA", AnonymizeAction.Staff, 5, 9, 10, 11);
+        Add("TXA", AnonymizeAction.Identifier, 12, 13);
         return list;
     }
 
@@ -232,31 +296,18 @@ public sealed class Hl7Anonymizer
     {
         ArgumentNullException.ThrowIfNull(message);
 
-        if (_removeZ)
-        {
-            foreach (var z in message.Segments.Where(s => s.Name.StartsWith('Z')).ToList())
-                message.RemoveSegment(z);
-        }
+        // Before anything is changed: the dates of the header and of each patient move by that patient's offset.
+        string fallback = message.ToString();
+        var shifts = message.Segments.Where(s => s.Name.Equals("PID", StringComparison.OrdinalIgnoreCase)).Select(s => ShiftFor(s, fallback)).ToList();
+        int shift = shifts.Count > 0 ? shifts[0] : ShiftFor(null, fallback);
 
+        message.RemoveSegmentsWhere(s => !_rules.ContainsKey(s.Name));
+
+        int patient = 0;
         foreach (var segment in message.Segments)
         {
-            if (_rules.TryGetValue(segment.Name, out var fields))
-            {
-                foreach (var (field, action) in fields)
-                {
-                    if (segment.FieldOrNull(field) is { IsEmpty: false, IsDelimiterField: false })
-                        Apply(segment, field, action);
-                }
-            }
-
-            if (_redactText && segment.Name == "OBX")
-            {
-                string type = segment.GetValue(2).Trim().ToUpperInvariant();
-                if (TextTypes.Contains(type) && segment.FieldOrNull(5) is { IsEmpty: false })
-                    segment.SetValue(5, RedactedText);
-                else if (EmbeddedTypes.Contains(type))
-                    segment.SetValue(5, null);
-            }
+            if (segment.Name.Equals("PID", StringComparison.OrdinalIgnoreCase) && patient < shifts.Count) shift = shifts[patient++];
+            AnonymizeSegment(segment, _rules.GetValueOrDefault(segment.Name) ?? [], shift);
         }
     }
 
@@ -268,7 +319,53 @@ public sealed class Hl7Anonymizer
         return message.ToString();
     }
 
-    private void Apply(Hl7Segment s, int f, AnonymizeAction action)
+    /// <summary>The number of days a patient's dates move by, given their first identifier (PID-3-1).</summary>
+    public int GetDateShiftDays(string patientId)
+    {
+        ArgumentNullException.ThrowIfNull(patientId);
+        if (_fixedShift is { } days) return days;
+        int n = Number("date-shift", patientId.Trim().ToUpperInvariant(), 730); // 0..729
+        return n < 365 ? n - 365 : n - 364;                                  // -365..-1, 1..365
+    }
+
+    private int ShiftFor(Hl7Segment? pid, string wholeMessage)
+    {
+        foreach (int field in (int[])[3, 2, 18, 19])
+        {
+            if (pid?.GetValue(field, 1) is { } id && !string.IsNullOrWhiteSpace(id)) return GetDateShiftDays(id);
+        }
+        return GetDateShiftDays("message\u001f" + wholeMessage); // nobody to stay consistent with: an offset for this message alone
+    }
+
+    private void AnonymizeSegment(Hl7Segment segment, Dictionary<int, AnonymizeAction> rules, int shift)
+    {
+        // OBX-5 depends on OBX-2, so look at it before the loop changes anything.
+        string valueType = segment.GetValue(2, 1).Trim().ToUpperInvariant();
+        for (int f = 1; f <= segment.FieldCount; f++)
+        {
+            if (segment.Fields[f - 1] is { IsDelimiterField: true } or { Raw.Length: 0 }) continue;
+            var action = rules.GetValueOrDefault(f, AnonymizeAction.Remove);
+            if (action == AnonymizeAction.ObservationValue) action = ActionForValueType(valueType);
+            Apply(segment, f, action, shift);
+        }
+        segment.TrimTrailingEmptyFields();
+    }
+
+    private AnonymizeAction ActionForValueType(string type) => type switch
+    {
+        "NM" or "SN" or "TM" or "CE" or "CWE" or "CNE" or "ID" or "IS" or "SI" => AnonymizeAction.ObservationValue,
+        "DT" or "DTM" or "TS" => AnonymizeAction.Date,
+        "CX" or "CK" or "EI" => AnonymizeAction.Identifier,
+        "XPN" or "PN" => AnonymizeAction.Name,
+        "XCN" or "CN" => AnonymizeAction.Staff,
+        "XAD" or "AD" => AnonymizeAction.Address,
+        "XTN" or "TN" => AnonymizeAction.Phone,
+        "ED" or "RP" => AnonymizeAction.Remove,
+        "TX" or "FT" or "ST" or "CF" when !_redactText => AnonymizeAction.Keep,
+        _ => AnonymizeAction.Redact,
+    };
+
+    private void Apply(Hl7Segment s, int f, AnonymizeAction action, int shift)
     {
         switch (action)
         {
@@ -282,126 +379,126 @@ public sealed class Hl7Anonymizer
                 return;
         }
 
-        int reps = s.Field(f).Repetitions.Count;
-        for (int r = 1; r <= reps; r++)
+        // Rebuild each repetition from the parts the action knows how to handle; whatever else was there is gone.
+        var e = s.Encoding;
+        bool number = action == AnonymizeAction.ObservationValue && s.GetValue(2, 1).Trim().ToUpperInvariant() is "NM" or "SN" or "TM";
+        var repetitions = s.GetRawValue(f).Split(e.RepetitionSeparator).Select(raw =>
         {
-            switch (action)
+            string[] input = raw.Split(e.ComponentSeparator);
+            var output = new string[input.Length];
+            for (int c = 1; c <= input.Length; c++)
             {
-                case AnonymizeAction.Identifier:
-                    Replace(s, f, r, 1, v => Pseudonym("id", v));
-                    break;
-                case AnonymizeAction.Name:
-                    Replace(s, f, r, 1, v => Pick(Surnames, "surname", v));
-                    Replace(s, f, r, 2, v => Pick(GivenNames, "given", v));
-                    Clear(s, f, r, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14);
-                    break;
-                case AnonymizeAction.Staff:
-                    Replace(s, f, r, 1, v => Pseudonym("id", v));
-                    Replace(s, f, r, 2, v => Pick(Surnames, "surname", v));
-                    Replace(s, f, r, 3, v => Pick(GivenNames, "given", v));
-                    Clear(s, f, r, 4, 5);
-                    break;
-                case AnonymizeAction.Date:
-                    Replace(s, f, r, 1, ShiftDate);
-                    break;
-                case AnonymizeAction.Address:
-                    Replace(s, f, r, 1, v => $"{1 + Number("street", v, 99)} {Pick(Surnames, "street", v)} STREET");
-                    Clear(s, f, r, 2, 8, 9, 10, 11, 12, 13, 14);
-                    Replace(s, f, r, 5, PostcodeDistrict);
-                    break;
-                case AnonymizeAction.Phone:
-                    var rep = s.Field(f).Repetition(r);
-                    for (int c = 1; c <= rep.Components.Count; c++)
-                    {
-                        if (c is 2 or 3) continue; // use code and equipment type, e.g. PRN^PH
-                        Replace(s, f, r, c, c == 4 ? v => $"user{Hex("email", v, 8)}@example.invalid" : v => Pseudonym("phone", v, lettersToo: false));
-                    }
-                    break;
+                string value = e.Unescape(input[c - 1]);
+                string? result = value.Trim().Length == 0 ? null
+                    : number ? KeepNumber(value)
+                    : MapComponent(action, c, value, input[c - 1], shift, e);
+                output[c - 1] = result ?? string.Empty;
             }
-        }
+            return string.Join(e.ComponentSeparator, output).TrimEnd(e.ComponentSeparator);
+        });
+        s.SetRawValue(f, string.Join(e.RepetitionSeparator, repetitions));
     }
 
-    private static void Replace(Hl7Segment s, int f, int r, int c, Func<string, string> map)
+    /// <summary>The encoded replacement for one component, or null to remove it.</summary>
+    private string? MapComponent(AnonymizeAction action, int c, string value, string raw, int shift, Hl7Encoding e)
     {
-        // Raw text keeps sub-components (e.g. a surname with prefix) together as one value to map.
-        string raw = s.GetRawValue(f, c, null, r);
-        if (raw.Length == 0) return;
-        s.SetValue(f, map(s.Encoding.Unescape(raw)), c, null, r);
-    }
+        string? KeepCode(int maxLength = 40) => IsCode(raw, maxLength, e) ? raw : null;
 
-    private static void Clear(Hl7Segment s, int f, int r, params int[] components)
-    {
-        foreach (int c in components)
+        return (action, c) switch
         {
-            if (s.GetRawValue(f, c, null, r).Length > 0) s.SetValue(f, null, c, null, r);
-        }
+            (AnonymizeAction.Code or AnonymizeAction.ObservationValue, 1 or 3 or 4 or 6 or 7 or 8) => KeepCode(),
+
+            (AnonymizeAction.Identifier, 1) => e.Escape(ShapePermutation.Map(_key, "id", value)),
+            (AnonymizeAction.Identifier, 4 or 5) => KeepCode(),
+
+            (AnonymizeAction.Name, 1) => Pick(Surnames, "surname", value),
+            (AnonymizeAction.Name, 2) => Pick(GivenNames, "given", value),
+            (AnonymizeAction.Name, 5) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
+            (AnonymizeAction.Name, 7) => KeepCode(3),
+
+            (AnonymizeAction.Staff, 1) => e.Escape(ShapePermutation.Map(_key, "id", value)),
+            (AnonymizeAction.Staff, 2) => Pick(Surnames, "surname", value),
+            (AnonymizeAction.Staff, 3) => Pick(GivenNames, "given", value),
+            (AnonymizeAction.Staff, 6) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
+            (AnonymizeAction.Staff, 9 or 13) => KeepCode(),
+            (AnonymizeAction.Staff, 10) => KeepCode(3),
+
+            (AnonymizeAction.Date, 1) => ShiftDate(value, shift),
+
+            (AnonymizeAction.Address, 1) => $"{1 + Number("street", value, 99)} {Pick(Surnames, "street", value)} STREET",
+            (AnonymizeAction.Address, 3) => Pick(Towns, "town", value),
+            (AnonymizeAction.Address, 4 or 6 or 7) => KeepCode(3),
+            (AnonymizeAction.Address, 5) => PostcodeArea(value),
+
+            (AnonymizeAction.Phone, 1 or 4 or 12) => value.Contains('@', StringComparison.Ordinal)
+                ? $"user{Hex("email", value, 12)}@example.invalid"
+                : c == 4 ? null : Phone(value, e),
+            (AnonymizeAction.Phone, 2 or 3) => KeepCode(10),
+            (AnonymizeAction.Phone, 5 or 6 or 7 or 8) => Phone(value, e),
+            _ => null,
+        };
     }
 
-    private byte[] Mac(string purpose, string value = "")
+    [GeneratedRegex(@"^[A-Za-z0-9._:+/*%\[\]{}<>=#()-]+\z")]
+    private static partial Regex CodeRegex();
+
+    /// <summary>
+    /// Short and without spaces, in every sub-component. A run of 9 or 10 digits could be a national patient number, but it
+    /// is also a normal SNOMED CT code, so length alone cannot decide; fields that hold patient numbers have their own rules.
+    /// </summary>
+    private static bool IsCode(string raw, int maxLength, Hl7Encoding e) =>
+        raw.Length <= maxLength * 3 && raw.Split(e.SubComponentSeparator)
+            .Select(sub => e.Unescape(sub)).All(sub => sub.Length <= maxLength && (sub.Length == 0 || CodeRegex().IsMatch(sub)));
+
+    [GeneratedRegex(@"^(<|>|<=|>=|=|<>|-|/|:|\+|[+-]?[0-9]{0,7}(\.[0-9]{1,8})?|[0-9]{4,6}\.[0-9]{1,4})\z")]
+    private static partial Regex NumberRegex();
+
+    /// <summary>A measurement. Eight or more digits before the decimal point is more likely an ID, phone number or date.</summary>
+    private static string? KeepNumber(string value) => NumberRegex().IsMatch(value.Trim()) ? value.Trim() : null;
+
+    /// <summary>Only the characters of a phone number are kept, with new digits; words are removed.</summary>
+    private string? Phone(string value, Hl7Encoding e)
     {
-        byte[] input = Encoding.UTF8.GetBytes(purpose + "\u001f" + value);
-        return HMACSHA256.HashData(_key, input);
+        string phone = string.Concat(value.Where(ch => char.IsAsciiDigit(ch) || ch is '+' or '(' or ')' or '-' or ' ' or '.')).Trim();
+        return phone.Any(char.IsAsciiDigit) ? e.Escape(ShapePermutation.Map(_key, "phone", phone)) : null;
     }
 
     private string Pick(string[] list, string purpose, string value) =>
         list[Number(purpose, value.Trim().ToUpperInvariant(), list.Length)];
 
     private int Number(string purpose, string value, int max) =>
-        (int)(BitConverter.ToUInt32(Mac(purpose, value)) % (uint)max);
+        (int)(BitConverter.ToUInt32(ShapePermutation.Mac(_key, purpose, string.Empty, value)) % (uint)max);
 
     private string Hex(string purpose, string value, int length) =>
-        Convert.ToHexStringLower(Mac(purpose, value.Trim().ToLowerInvariant()))[..length];
+        Convert.ToHexStringLower(ShapePermutation.Mac(_key, purpose, string.Empty, value.Trim().ToLowerInvariant()))[..length];
 
-    /// <summary>Same length and shape: each digit becomes a digit, each letter a letter of the same case; other characters stay.</summary>
-    private string Pseudonym(string purpose, string value, bool lettersToo = true)
-    {
-        var sb = new StringBuilder(value.Length);
-        byte[] block = [];
-        for (int i = 0; i < value.Length; i++)
-        {
-            if (i % 32 == 0) block = Mac(purpose, $"{i / 32}\u001f{value}");
-            byte b = block[i % 32];
-            char ch = value[i];
-            sb.Append(ch switch
-            {
-                >= '0' and <= '9' => (char)('0' + b % 10),
-                >= 'A' and <= 'Z' when lettersToo => (char)('A' + b % 26),
-                >= 'a' and <= 'z' when lettersToo => (char)('a' + b % 26),
-                _ => ch,
-            });
-        }
-        return sb.ToString();
-    }
-
-    /// <summary>Moves yyyy[MM[dd[time]]] by the date shift, keeping precision; anything unreadable is removed.</summary>
-    private string ShiftDate(string value)
+    /// <summary>Moves yyyy[MM[dd[time]]], keeping precision; anything that is not a valid HL7 date is removed.</summary>
+    private static string? ShiftDate(string value, int days)
     {
         string v = value.Trim();
-        int digits = 0;
-        while (digits < v.Length && digits < 8 && char.IsAsciiDigit(v[digits])) digits++;
-        if (digits is not (4 or 6 or 8)) return string.Empty;
+        if (!Hl7DateTime.IsValid(v)) return null;
+        int digits = v.AsSpan().IndexOfAnyExceptInRange('0', '9');
+        digits = Math.Min(digits < 0 ? v.Length : digits, 8);
 
         string padded = v[..digits] + "0101"[(digits - 4)..];
-        if (!DateOnly.TryParseExact(padded, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
-            return string.Empty;
-        DateOnly shifted;
-        try
-        {
-            shifted = date.AddDays(_dateShift);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return string.Empty;
-        }
-        return shifted.ToString("yyyyMMdd", CultureInfo.InvariantCulture)[..digits] + v[digits..];
+        var date = DateOnly.ParseExact(padded, "yyyyMMdd", CultureInfo.InvariantCulture);
+        long day = (long)date.DayNumber + days;
+        if (day < DateOnly.MinValue.DayNumber || day > DateOnly.MaxValue.DayNumber) return null;
+        return DateOnly.FromDayNumber((int)day).ToString("yyyyMMdd", CultureInfo.InvariantCulture)[..digits] + v[digits..];
     }
 
-    /// <summary>UK <c>LS1 1AA</c> → <c>LS1</c>; US <c>90210-1234</c> → <c>902</c>; otherwise the first three characters.</summary>
-    private static string PostcodeDistrict(string value)
+    [GeneratedRegex(@"^([A-Z]{1,2}[0-9][A-Z0-9]?) ?[0-9][A-Z]{2}\z")]
+    private static partial Regex UkPostcode();
+
+    [GeneratedRegex(@"^([0-9]{3})[0-9]{2}(-?[0-9]{4})?\z")]
+    private static partial Regex UsZip();
+
+    /// <summary>UK <c>LS1 1AA</c> → <c>LS1</c>; US <c>90210-1234</c> → <c>902</c>; anything else is removed.</summary>
+    private static string? PostcodeArea(string value)
     {
-        string v = value.Trim();
-        int space = v.IndexOf(' ', StringComparison.Ordinal);
-        if (space > 0) return v[..space];
-        return v.Length > 3 ? v[..3] : v;
+        string v = value.Trim().ToUpperInvariant();
+        var m = UkPostcode().Match(v);
+        if (!m.Success) m = UsZip().Match(v);
+        return m.Success ? m.Groups[1].Value : null;
     }
 }

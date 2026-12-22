@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Hl7Lib.Tests" />
+    <InternalsVisibleTo Include="Hl7Lib.SqlServer" />
   </ItemGroup>
 </Project>

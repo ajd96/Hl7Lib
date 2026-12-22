@@ -99,7 +99,7 @@ public sealed class MessageTypeRules : IHl7Validator
             {
                 issues.Add(new(ValidationSeverity.Error, "message", "PATTERN_TIMEOUT", "A pattern rule took too long to check and was stopped."));
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // A bug in a custom rule fails this message instead of stopping a whole batch.
                 issues.Add(new(ValidationSeverity.Error, "message", "RULE_ERROR", $"A validation rule failed with {ex.GetType().Name}."));
@@ -155,9 +155,32 @@ public sealed class MessageTypeRules : IHl7Validator
         return this;
     }
 
-    /// <summary>The value at the path must not be empty, in every occurrence of the segment.</summary>
-    public MessageTypeRules RequireField(string path, ValidationSeverity severity = ValidationSeverity.Error) =>
-        FieldRule(path, "REQUIRED", severity, v => v.Length > 0, p => $"{p} is required.", checkEmpty: true);
+    /// <summary>
+    /// The value at the path must be present in every occurrence of the segment. Delimiters on their own (<c>^^^</c>) and
+    /// the HL7 delete marker (<c>""</c>) do not count as a value. When the path names a component but no repetition, at
+    /// least one repetition must have it.
+    /// </summary>
+    /// <param name="path">For example <c>PID-3</c> or <c>PID-3-1</c>.</param>
+    /// <param name="severity">Default: error.</param>
+    /// <param name="onlyIfSegmentPresent">
+    /// Default false: a message without the segment fails too. Set true for optional segments, e.g. "when there is an
+    /// OBX, it needs OBX-11".
+    /// </param>
+    public MessageTypeRules RequireField(string path, ValidationSeverity severity = ValidationSeverity.Error, bool onlyIfSegmentPresent = false)
+    {
+        var p = Hl7Path.Parse(path);
+        _rules.Add((msg, issues) =>
+        {
+            var segments = SegmentsFor(msg, p);
+            if (segments.Count == 0 && !onlyIfSegmentPresent)
+                issues.Add(new(severity, p.ToString(), "REQUIRED", $"{p} is required, but the message has no such segment."));
+            foreach (var (seg, loc) in segments)
+            {
+                if (!RawValues(seg, p).Any(raw => Hl7Segment.HasContent(raw, seg.Encoding))) issues.Add(new(severity, loc, "REQUIRED", $"{loc} is required."));
+            }
+        });
+        return this;
+    }
 
     /// <summary>Where present, the value must be one of the allowed values.</summary>
     public MessageTypeRules AllowedValues(string path, params string[] allowed)
@@ -171,11 +194,18 @@ public sealed class MessageTypeRules : IHl7Validator
     public MessageTypeRules MaxLength(string path, int maxLength, ValidationSeverity severity = ValidationSeverity.Error) =>
         FieldRule(path, "MAX_LENGTH", severity, v => v.Length <= maxLength, p => $"{p} is longer than {maxLength} characters.");
 
-    /// <summary>Where present, the value must match a regular expression.</summary>
+    /// <summary>
+    /// Where present, the value must match a regular expression. As with the other value rules, a path that names a
+    /// component but no repetition checks every repetition.
+    /// </summary>
     public MessageTypeRules Matches(string path, string pattern, string? description = null)
     {
         var regex = new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
-        return FieldRule(path, "PATTERN", ValidationSeverity.Error, regex.IsMatch,
+
+        // In .NET, $ also matches just before a final line feed, so "123\n" would pass ^\d+$. A line feed can arrive as
+        // \X0A\, so values ending in one must still match when it is not the last character.
+        bool IsMatch(string v) => regex.IsMatch(v) && (!v.EndsWith('\n') || regex.IsMatch(v + '\u0001'));
+        return FieldRule(path, "PATTERN", ValidationSeverity.Error, IsMatch,
             p => description is null ? $"{p} does not have the expected format." : $"{p}: {description}");
     }
 
@@ -195,28 +225,42 @@ public sealed class MessageTypeRules : IHl7Validator
     }
 
     private MessageTypeRules FieldRule(string path, string code, ValidationSeverity severity,
-        Func<string, bool> isValid, Func<string, string> describe, bool checkEmpty = false)
+        Func<string, bool> isValid, Func<string, string> describe)
     {
         var p = Hl7Path.Parse(path); // fail fast on a bad path when the rules are built
         _rules.Add((msg, issues) =>
         {
-            var segments = p.SegmentOccurrence > 1
-                ? [msg.GetSegment(p.SegmentName, p.SegmentOccurrence)]
-                : msg.GetSegments(p.SegmentName).ToArray<Hl7Segment?>();
-            int n = 0;
-            foreach (var seg in segments)
+            foreach (var (seg, loc) in SegmentsFor(msg, p))
             {
-                n++;
-                if (seg is null) continue;
-                string value = seg.GetValue(p.Field, p.Component, p.SubComponent, p.Repetition);
-                if (!checkEmpty && value.Length == 0) continue;
-                if (!isValid(value))
+                foreach (string raw in RawValues(seg, p))
                 {
-                    string loc = segments.Length > 1 ? $"{p.SegmentName}[{n}]{p.ToString()[3..]}" : p.ToString();
+                    string value = seg.Plain(raw);
+                    if (value.Length == 0 || isValid(value)) continue;
                     issues.Add(new(severity, loc, code, describe(loc)));
+                    break; // one issue per field is enough
                 }
             }
         });
         return this;
+    }
+
+    private static List<(Hl7Segment Segment, string Location)> SegmentsFor(Hl7Message msg, Hl7Path p)
+    {
+        if (p.SegmentOccurrence > 1)
+            return msg.GetSegment(p.SegmentName, p.SegmentOccurrence) is { } one ? [(one, p.ToString())] : [];
+        var all = msg.GetSegments(p.SegmentName).ToList();
+        return all.Select((s, i) => (s, all.Count > 1 ? $"{p.SegmentName}[{i + 1}]{p.ToString()[3..]}" : p.ToString())).ToList();
+    }
+
+    /// <summary>
+    /// A path such as PID-3-1 names no repetition, so its value in every repetition is returned. A whole field (PID-3), or
+    /// a path with its own repetition, is one value.
+    /// </summary>
+    private static IEnumerable<string> RawValues(Hl7Segment seg, Hl7Path p)
+    {
+        if (p.Repetition is not null || p.Component is null)
+            return [seg.GetRawValue(p.Field, p.Component, p.SubComponent, p.Repetition)];
+        return seg.GetRawValue(p.Field).Split(seg.Encoding.RepetitionSeparator)
+            .Select(rep => Hl7Field.SlicePart(rep, seg.Encoding, 1, p.Component, p.SubComponent).ToString());
     }
 }

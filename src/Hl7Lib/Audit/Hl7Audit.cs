@@ -145,7 +145,8 @@ public sealed class CallbackAuditSink(Action<Hl7AuditEvent> callback) : IHl7Audi
 
 /// <summary>
 /// Appends events as JSON Lines (one JSON object per line) to <c>audit-yyyyMMdd.jsonl</c> files in a folder,
-/// one file per UTC day. Lines are only ever appended, and each is flushed to the operating system before
+/// one file per UTC day. Only one writer can use a file: when several processes or sinks share the folder, the others
+/// write <c>audit-yyyyMMdd_2.jsonl</c>, <c>_3</c>... so read <c>audit-*.jsonl</c> to get everything. Lines are only ever appended, and each is flushed to the operating system before
 /// <see cref="Write"/> returns. On Linux/macOS new files are 0640 by default. Thread-safe.
 /// </summary>
 /// <remarks>
@@ -154,11 +155,14 @@ public sealed class CallbackAuditSink(Action<Hl7AuditEvent> callback) : IHl7Audi
 /// </remarks>
 public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
 {
+    private const int MaxWriters = 100;
+
     private readonly string _directory;
     private readonly FilePermissions _permissions;
     private readonly Lock _lock = new();
     private FileStream? _stream;
     private DateOnly _day;
+    private bool _lineCutShort;
     private bool _disposed;
 
     public JsonLinesAuditSink(string directory, FilePermissions? permissions = null)
@@ -178,8 +182,18 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var stream = StreamFor(DateOnly.FromDateTime(auditEvent.Timestamp.UtcDateTime));
-            stream.Write(line);
-            stream.Flush();
+            try
+            {
+                if (_lineCutShort) stream.WriteByte((byte)'\n'); // keep a failed write from spoiling the next line too
+                stream.Write(line);
+                stream.Flush();
+                _lineCutShort = false;
+            }
+            catch (IOException)
+            {
+                _lineCutShort = true;
+                throw;
+            }
         }
     }
 
@@ -187,17 +201,33 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     {
         if (_stream is not null && day == _day) return _stream;
         _stream?.Dispose();
+        _stream = null;
+        _lineCutShort = false;
         SafeFile.CreateDirectory(_directory, _permissions);
         var options = new FileStreamOptions
         {
             Mode = FileMode.Append,
             Access = FileAccess.Write,
-            Share = FileShare.Read, // others may read the log while it is written, never write to it
+            // Others may read the log while it is written, but never write to it: two writers would overwrite each other's
+            // lines. On Linux and macOS only FileShare.None takes the lock that stops a second .NET writer; it is advisory,
+            // so tail, log shippers and so on can still read the file.
+            Share = OperatingSystem.IsWindows() ? FileShare.Read : FileShare.None,
         };
         if (_permissions.FileMode is { } mode && !OperatingSystem.IsWindows()) options.UnixCreateMode = mode;
-        _stream = new FileStream(Path.Combine(_directory, $"audit-{day:yyyyMMdd}.jsonl"), options);
-        _day = day;
-        return _stream;
+        for (int n = 1; ; n++)
+        {
+            string path = Path.Combine(_directory, n == 1 ? $"audit-{day:yyyyMMdd}.jsonl" : $"audit-{day:yyyyMMdd}_{n}.jsonl");
+            try
+            {
+                _stream = new FileStream(path, options);
+                _day = day;
+                return _stream;
+            }
+            catch (IOException) when (n < MaxWriters && File.Exists(path))
+            {
+                // Another writer has this file: try the next one.
+            }
+        }
     }
 
     public void Dispose()

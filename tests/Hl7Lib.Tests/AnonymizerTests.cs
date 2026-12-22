@@ -25,6 +25,7 @@ public sealed class AnonymizerTests
     [
         "DOE", "JANE", "Quinn", "12345", "9434765919", "19800101", "MAIN ST", "Flat 2", "1AA", "0113 496 0000",
         "jane.doe", "JOHN", "07700 900123", "SMITH", "ALAN", "C123", "V998877", "feels fine", "SmFuZSBEb2U", "ZPI",
+        "LEEDS", "MSG00001", "Full blood count",
     ];
 
     [Fact]
@@ -42,7 +43,8 @@ public sealed class AnonymizerTests
         var m = Hl7Message.Parse(new Hl7Anonymizer(new() { Key = Key }).Anonymize(Full));
 
         Assert.Equal("ORU^R01", m.MessageType);
-        Assert.Equal("MSG00001", m.ControlId);
+        Assert.Matches("^[A-Z]{3}[0-9]{5}$", m.ControlId);
+        Assert.Equal("CBC", m["OBR-4.1"]);
         Assert.Equal(["MSH", "PID", "NK1", "PV1", "OBR", "OBX", "OBX", "OBX", "NTE"], m.Segments.Select(s => s.Name));
         Assert.Equal("135", m["OBX-5"]);
         Assert.Equal("HGB", m["OBX-3.1"]);
@@ -51,7 +53,7 @@ public sealed class AnonymizerTests
         Assert.Equal("MR", m["PID-3.5"]);
         Assert.Equal("NHS", m["PID-3(2).4"]);
         Assert.Equal("MRS", m["PID-5.5"]);
-        Assert.Equal("LEEDS", m["PID-11.3"]);
+        Assert.NotEmpty(m["PID-11.3"]);
         Assert.Equal("LS1", m["PID-11.5"]);
         Assert.Equal("GBR", m["PID-11.6"]);
         Assert.Equal("PRN", m["PID-13.2"]);
@@ -97,7 +99,7 @@ public sealed class AnonymizerTests
         var anonymizer = new Hl7Anonymizer(new() { Key = Key });
         var m = Hl7Message.Parse(anonymizer.Anonymize(Full));
 
-        int shift = anonymizer.DateShiftDays;
+        int shift = anonymizer.GetDateShiftDays("12345");
         Assert.InRange(Math.Abs(shift), 1, 365);
         Assert.Equal(new DateOnly(1980, 1, 1).AddDays(shift).ToString("yyyyMMdd"), m["PID-7"]);
         Assert.Equal(new DateOnly(2026, 12, 17).AddDays(shift).ToString("yyyyMMdd") + "101500", m["MSH-7"]);
@@ -119,13 +121,14 @@ public sealed class AnonymizerTests
     [Fact]
     public void Rules_can_be_overridden_and_extended()
     {
-        var options = new Hl7AnonymizerOptions { Key = Key, RemoveZSegments = false };
+        var options = new Hl7AnonymizerOptions { Key = Key };
         options.Rules.Add(new AnonymizeRule("PID", 7, AnonymizeAction.Keep));
         options.Rules.Add(new AnonymizeRule("ZPI", 2, AnonymizeAction.Redact));
         var m = Hl7Message.Parse(new Hl7Anonymizer(options).Anonymize(Full));
 
         Assert.Equal("19800101", m["PID-7"]);
         Assert.Equal(Hl7Anonymizer.RedactedText, m["ZPI-2"]);
+        Assert.Equal(string.Empty, m["ZPI-1"]); // only the listed field is kept
     }
 
     [Fact]
@@ -137,6 +140,115 @@ public sealed class AnonymizerTests
         Assert.Matches("^[A-Z]&[A-Z]$", m["PID-3.1"]);
         Assert.DoesNotContain("BRIEN", m.ToString());
         Assert.Equal(2, m.GetSegment("PID")!.Field(5).Repetition(1).Components.Count);
+    }
+
+    /// <summary>Each case puts the word SECRETNAME (or a real-looking number) somewhere a sender might.</summary>
+    [Theory]
+    [InlineData("PID|1||1^SECRETNAME^SECRETNAME^HOSP^MR^SECRET NAME^20200101")]
+    [InlineData("PID|1||1||A^B^SECRETNAME^SECRETNAME^SECRETNAME^SECRETNAME^L^SECRETNAME")]
+    [InlineData("PID|1||1||A^B|||F SECRETNAME")]
+    [InlineData("PID|1||1||||SECRETNAME")]
+    [InlineData("PID|1||1||||19800101 SECRETNAME")]
+    [InlineData("PID|1||1||||||SECRETNAME")]
+    [InlineData("PID|1||1||||||||1 HIGH ST^SECRETNAME^SECRETNAME^SECRETNAME^SECRETNAME^SECRETNAME^SECRETNAME^SECRETNAME")]
+    [InlineData("PID|1||1||||||||||0113 496 0000 ask for SECRETNAME^^^SECRETNAME^^^^^SECRETNAME")]
+    [InlineData("PID|1||1||||||||||||||||||||SECRETNAME")]
+    [InlineData("PID|1||1||||||||||||||||||||||||||||||||||||||SECRETNAME")]
+    [InlineData("NK1|1|A^B|SPO^SECRETNAME^^^SECRETNAME^^^^SECRETNAME")]
+    [InlineData("PV1|1|I|WARD^1^2|||||||||||||||||||||||||||||||||||||||||SECRETNAME")]
+    [InlineData("OBR|1|2|3|CBC^SECRETNAME|||||||||SECRETNAME")]
+    [InlineData("OBR|1|2|3|CBC|||||||||||||||||||||||||||SECRETNAME")]
+    [InlineData("OBX|1|NM|A||SECRETNAME")]
+    [InlineData("OBX|1|CWE|A||X1^SECRETNAME^L^^^^^^SECRETNAME")]
+    [InlineData("OBX|1|XPN|A||SECRETNAME^SECRETNAME")]
+    [InlineData("OBX|1|XAD|A||SECRETNAME^SECRETNAME^SECRETNAME")]
+    [InlineData("OBX|1|ST|A||SECRETNAME")]
+    [InlineData("OBX|1||A||SECRETNAME")]
+    [InlineData("OBX|1|QQ|A||SECRETNAME^SECRETNAME")]
+    [InlineData("DG1|1||I10^SECRETNAME|SECRETNAME")]
+    [InlineData("AL1|1||PEN^SECRETNAME||SECRETNAME")]
+    [InlineData("IN1|1|PLAN|CO|SECRETNAME^X|SECRETNAME")]
+    [InlineData("IN2|SECRETNAME|SECRETNAME")]
+    [InlineData("ACC|20200101|SECRETNAME")]
+    [InlineData("ADD|SECRETNAME")]
+    [InlineData("zpi|SECRETNAME")]
+    [InlineData("ZZZ|SECRETNAME")]
+    [InlineData("pid|1||SECRETNAME||SECRETNAME^SECRETNAME")]
+    public void Personal_data_in_unexpected_places_is_removed(string segment)
+    {
+        string output = new Hl7Anonymizer(new() { Key = Key }).Anonymize(
+            "MSH|^~\\&|A|B|C|D|20261217|SECRETNAME|ORU^R01|1|P|2.5.1\r" + segment + "\r");
+
+        Assert.DoesNotContain("SECRETNAME", output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SECRET NAME", output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("9434765919")]  // an NHS number sent as a numeric result
+    [InlineData("07700900123")]
+    [InlineData("19800101")]
+    public void Long_numbers_in_numeric_results_are_removed(string value)
+    {
+        string output = new Hl7Anonymizer(new() { Key = Key }).Anonymize($"MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\rOBX|1|NM|A||{value}\r");
+        Assert.DoesNotContain(value, output);
+    }
+
+    [Theory]
+    [InlineData("5.4")]
+    [InlineData("-3")]
+    [InlineData("1000000")]
+    [InlineData("120.55")]
+    public void Ordinary_numeric_results_are_kept(string value)
+    {
+        var m = Hl7Message.Parse(new Hl7Anonymizer(new() { Key = Key }).Anonymize($"MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\rOBX|1|NM|A||{value}|mmol/L\r"));
+        Assert.Equal(value, m["OBX-5"]);
+        Assert.Equal("mmol/L", m["OBX-6"]);
+    }
+
+    [Theory]
+    [InlineData("SW1A1AA", "SW1A")]
+    [InlineData("LS1 1AA", "LS1")]
+    [InlineData("90210-1234", "902")]
+    [InlineData("75008 PARIS", "")]
+    public void Postcodes_are_cut_to_their_area(string postcode, string expected)
+    {
+        var m = Hl7Message.Parse(new Hl7Anonymizer(new() { Key = Key }).Anonymize($"MSH|^~\\&|A|B|C|D|2026||ADT^A01|1|P|2.5.1\rPID|1||1||||||||A^^B^^{postcode}^GBR\r"));
+        Assert.Equal(expected, m["PID-11.5"]);
+    }
+
+    [Fact]
+    public void Each_patient_has_their_own_date_shift()
+    {
+        var anonymizer = new Hl7Anonymizer(new() { Key = Key });
+        var shifts = Enumerable.Range(1, 200).Select(i => anonymizer.GetDateShiftDays($"P{i}")).ToList();
+
+        Assert.All(shifts, s => Assert.InRange(Math.Abs(s), 1, 365));
+        Assert.True(shifts.Distinct().Count() > 100);
+
+        // Two patients in one message: each one's dates move by their own offset.
+        var m = Hl7Message.Parse(anonymizer.Anonymize(
+            "MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\rPID|1||P1||||19800101\rOBX|1|DT|A||20260101\rPID|2||P2||||19800101\rOBX|1|DT|A||20260101\r"));
+        string Moved(int year, string id) => new DateOnly(year, 1, 1).AddDays(anonymizer.GetDateShiftDays(id)).ToString("yyyyMMdd");
+        Assert.Equal([Moved(1980, "P1"), Moved(1980, "P2")], [m["PID[1]-7"], m["PID[2]-7"]]);
+        Assert.Equal([Moved(2026, "P1"), Moved(2026, "P2")], [m["OBX[1]-5"], m["OBX[2]-5"]]);
+    }
+
+    [Theory]
+    [InlineData("D4", 10_000)]
+    [InlineData("D3", 1_000)]
+    public void Pseudonyms_never_collide(string format, int count)
+    {
+        // Every value of the shape is used, so a single collision would show.
+        var output = Enumerable.Range(0, count).Select(i => ShapePermutation.Map(Key, "id", i.ToString(format))).ToHashSet();
+        Assert.Equal(count, output.Count);
+        Assert.All(output, o => Assert.Matches("^[0-9]+$", o));
+    }
+
+    [Fact]
+    public void Pseudonyms_replace_non_ascii_and_very_long_identifiers()
+    {
+        Assert.Matches("^X[0-9A-F]{24}$", ShapePermutation.Map(Key, "id", "\u0661\u0662\u0663"));
+        Assert.Matches("^X[0-9A-F]{24}$", ShapePermutation.Map(Key, "id", new string('7', 65)));
     }
 
     [Fact]

@@ -32,8 +32,10 @@ public sealed class Hl7Field
         set
         {
             ThrowIfDelimiterField();
+            value ??= string.Empty;
+            RawText.ThrowIfContains(value, Encoding.FieldSeparator);
             _repetitions = null;
-            _raw = value ?? string.Empty;
+            _raw = value;
         }
     }
 
@@ -92,6 +94,18 @@ public sealed class Hl7Field
         if (reps.Count == 0) reps.Add(Hl7Repetition.Parse(string.Empty, Encoding));
     }
 
+    /// <summary>Encoded text of a repetition, component or sub-component, read without splitting the field.</summary>
+    internal string GetRawPart(int repetition, int? component, int? subComponent) =>
+        _literal is not null ? string.Empty : SlicePart(Raw, Encoding, repetition, component, subComponent).ToString();
+
+    internal static ReadOnlySpan<char> SlicePart(ReadOnlySpan<char> field, Hl7Encoding e, int repetition, int? component, int? subComponent)
+    {
+        var part = RawText.Part(field, e.RepetitionSeparator, repetition);
+        if (component is { } c) part = RawText.Part(part, e.ComponentSeparator, c);
+        if (component is not null && subComponent is { } s) part = RawText.Part(part, e.SubComponentSeparator, s);
+        return part;
+    }
+
     internal static Hl7Field Parse(string raw, Hl7Encoding encoding) => new(encoding) { _raw = raw };
 
     internal static Hl7Field Literal(string value, Hl7Encoding encoding) => new(encoding) { _literal = value, _raw = null };
@@ -135,9 +149,10 @@ public sealed class Hl7Repetition
         get => string.Join(Encoding.ComponentSeparator, _components.Select(c => c.Raw));
         set
         {
+            value ??= string.Empty;
+            RawText.ThrowIfContains(value, Encoding.FieldSeparator, Encoding.RepetitionSeparator);
             _components.Clear();
-            foreach (string part in (value ?? string.Empty).Split(Encoding.ComponentSeparator))
-                _components.Add(Hl7Component.Parse(part, Encoding));
+            SplitInto(value);
         }
     }
 
@@ -161,7 +176,18 @@ public sealed class Hl7Repetition
         return _components[number - 1];
     }
 
-    internal static Hl7Repetition Parse(string raw, Hl7Encoding encoding) => new(encoding) { Raw = raw };
+    private void SplitInto(string raw)
+    {
+        foreach (string part in raw.Split(Encoding.ComponentSeparator))
+            _components.Add(Hl7Component.Parse(part, Encoding));
+    }
+
+    internal static Hl7Repetition Parse(string raw, Hl7Encoding encoding)
+    {
+        var rep = new Hl7Repetition(encoding);
+        rep.SplitInto(raw);
+        return rep;
+    }
 
     internal static Hl7Repetition FromValue(string? value, Hl7Encoding encoding) => new(encoding) { Value = value ?? string.Empty };
 
@@ -171,34 +197,42 @@ public sealed class Hl7Repetition
 /// <summary>One component: a list of sub-components.</summary>
 public sealed class Hl7Component
 {
-    private readonly List<string> _subComponents = []; // encoded text
+    // Kept as encoded text until a sub-component is changed, so a field with very many components stays small.
+    private string _raw = string.Empty;
+    private List<string>? _subComponents; // encoded text
 
     private Hl7Component(Hl7Encoding encoding) => Encoding = encoding;
 
     internal Hl7Encoding Encoding { get; }
 
-    public int SubComponentCount => _subComponents.Count;
+    public int SubComponentCount => _subComponents?.Count ?? _raw.AsSpan().Count(Encoding.SubComponentSeparator) + 1;
 
-    public bool IsEmpty => _subComponents.All(s => s.Length == 0);
+    public bool IsEmpty => _subComponents is null
+        ? _raw.AsSpan().IndexOfAnyExcept(Encoding.SubComponentSeparator) < 0
+        : _subComponents.TrueForAll(s => s.Length == 0);
 
+    /// <summary>The component as encoded text. It may contain sub-component separators but no higher-level delimiters or line breaks.</summary>
+    /// <exception cref="Hl7PathException">The text contains a delimiter or line break that is not valid here.</exception>
     public string Raw
     {
-        get => string.Join(Encoding.SubComponentSeparator, _subComponents);
+        get => _subComponents is null ? _raw : string.Join(Encoding.SubComponentSeparator, _subComponents);
         set
         {
-            _subComponents.Clear();
-            _subComponents.AddRange((value ?? string.Empty).Split(Encoding.SubComponentSeparator));
+            value ??= string.Empty;
+            RawText.ThrowIfContains(value, Encoding.FieldSeparator, Encoding.RepetitionSeparator, Encoding.ComponentSeparator);
+            _raw = value;
+            _subComponents = null;
         }
     }
 
     /// <summary>Plain text when there is a single sub-component; otherwise the encoded text.</summary>
     public string Value
     {
-        get => _subComponents.Count == 1 ? Encoding.Unescape(_subComponents[0]) : Raw;
+        get => SubComponentCount == 1 ? Encoding.Unescape(Raw) : Raw;
         set
         {
-            _subComponents.Clear();
-            _subComponents.Add(Encoding.Escape(value));
+            _raw = Encoding.Escape(value);
+            _subComponents = null;
         }
     }
 
@@ -207,11 +241,12 @@ public sealed class Hl7Component
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
-        return number <= _subComponents.Count ? Encoding.Unescape(_subComponents[number - 1]) : string.Empty;
+        return Encoding.Unescape(GetRawSubComponent(number));
     }
 
     internal string GetRawSubComponent(int number) =>
-        number <= _subComponents.Count ? _subComponents[number - 1] : string.Empty;
+        _subComponents is null ? RawText.Part(_raw, Encoding.SubComponentSeparator, number).ToString()
+        : number <= _subComponents.Count ? _subComponents[number - 1] : string.Empty;
 
     /// <summary>Sets the plain text of a sub-component (1-based), adding empty ones if needed.</summary>
     public void SetSubComponent(int number, string? value) => SetRawSubComponent(number, Encoding.Escape(value));
@@ -220,15 +255,45 @@ public sealed class Hl7Component
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(number, Hl7Path.MaxIndex);
-        if (raw.Contains(Encoding.SubComponentSeparator))
-            throw new Hl7PathException("A sub-component value cannot contain the sub-component separator.");
+        RawText.ThrowIfContains(raw, Encoding.FieldSeparator, Encoding.RepetitionSeparator, Encoding.ComponentSeparator, Encoding.SubComponentSeparator);
+        _subComponents ??= [.. _raw.Split(Encoding.SubComponentSeparator)];
         while (_subComponents.Count < number) _subComponents.Add(string.Empty);
         _subComponents[number - 1] = raw;
     }
 
-    internal static Hl7Component Parse(string raw, Hl7Encoding encoding) => new(encoding) { Raw = raw };
+    internal static Hl7Component Parse(string raw, Hl7Encoding encoding) => new(encoding) { _raw = raw };
 
     internal static Hl7Component FromValue(string? value, Hl7Encoding encoding) => new(encoding) { Value = value ?? string.Empty };
 
     public override string ToString() => Raw;
+}
+
+/// <summary>Helpers for encoded text.</summary>
+internal static class RawText
+{
+    /// <summary>The n-th (1-based) part of delimited text, without splitting the rest; empty when there are fewer parts.</summary>
+    public static ReadOnlySpan<char> Part(ReadOnlySpan<char> text, char separator, int number)
+    {
+        if (number < 1) return default;
+        for (int n = 1; n < number; n++)
+        {
+            int i = text.IndexOf(separator);
+            if (i < 0) return default;
+            text = text[(i + 1)..];
+        }
+        int end = text.IndexOf(separator);
+        return end < 0 ? text : text[..end];
+    }
+
+    /// <summary>
+    /// Refuses line breaks and higher-level delimiters in encoded text: a line break would start a new, forged segment
+    /// when the message is written.
+    /// </summary>
+    public static void ThrowIfContains(string raw, params ReadOnlySpan<char> delimiters)
+    {
+        if (raw.AsSpan().IndexOfAny('\r', '\n') >= 0)
+            throw new Hl7PathException("Encoded text cannot contain line breaks. Set the value as plain text to have them escaped.");
+        if (raw.AsSpan().IndexOfAny(delimiters) >= 0)
+            throw new Hl7PathException("The text contains delimiters that are not valid at this level. Set it as plain text to have them escaped.");
+    }
 }

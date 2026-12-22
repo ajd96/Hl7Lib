@@ -20,6 +20,13 @@ public sealed class SqlSourceOptions
     /// A SELECT returning one row per message, e.g.
     /// <c>SELECT MessageId, MessageText FROM dbo.Hl7Messages WHERE Status = @status ORDER BY MessageId</c>.
     /// Put values in <see cref="Parameters"/>; never build the query by joining user input into the text.
+    /// <para>
+    /// A plain SELECT does not reserve rows: if two workers can run at once, both read the same ones. Claim them instead,
+    /// with <see cref="ReadAllRowsFirst"/> set so the claim is committed before processing starts:
+    /// <c>UPDATE TOP (500) dbo.Hl7Messages WITH (ROWLOCK, READPAST, UPDLOCK) SET Status = 'Processing'
+    /// OUTPUT inserted.MessageId, inserted.MessageText WHERE Status = 'Pending'</c>.
+    /// Rows left as Processing by a crashed worker need resetting by your own process.
+    /// </para>
     /// </summary>
     public required string Query { get; set; }
 
@@ -46,8 +53,11 @@ public sealed class SqlSourceOptions
     /// </summary>
     public long MaxMessageLength { get; set; } = Hl7Source.DefaultMaxInputBytes;
 
-    /// <summary>The text encoding of <c>varbinary</c> message columns. Default: UTF-8.</summary>
-    public Encoding BinaryEncoding { get; set; } = Encoding.UTF8;
+    /// <summary>
+    /// The text encoding of <c>varbinary</c> message columns. Default null: the character set in each message's MSH-18
+    /// (UTF-8 if it has none). A message that is not valid in it is reported as failed.
+    /// </summary>
+    public Encoding? BinaryEncoding { get; set; }
 }
 
 /// <summary>
@@ -92,7 +102,7 @@ public sealed class SqlServerSource : IHl7Source
             {
                 foreach (var (name, value) in _options.Parameters)
                 {
-                    if (value is SqlParameter p) command.Parameters.Add(p);
+                    if (value is SqlParameter p) command.Parameters.Add((SqlParameter)((ICloneable)p).Clone()); // a parameter object can only be used once
                     else command.Parameters.AddWithValue(name.StartsWith('@') ? name : "@" + name, value ?? DBNull.Value);
                 }
 
@@ -108,19 +118,19 @@ public sealed class SqlServerSource : IHl7Source
                     while (await reader.ReadAsync(ct).ConfigureAwait(false))
                     {
                         string id;
-                        string? text;
+                        string? text, error;
                         if (idOrdinal < msgOrdinal)
                         {
                             id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
-                            text = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
+                            (text, error) = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
                         }
                         else
                         {
-                            text = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
+                            (text, error) = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
                             id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
                         }
                         yield return text is null
-                            ? new Hl7SourceItem(id, null) { ReadError = $"The message is longer than the {_options.MaxMessageLength:N0}-character limit." }
+                            ? new Hl7SourceItem(id, null) { ReadError = error }
                             : new Hl7SourceItem(id, text);
                     }
                 }
@@ -143,20 +153,39 @@ public sealed class SqlServerSource : IHl7Source
     private static async Task<string> ReadIdAsync(SqlDataReader reader, int ordinal, CancellationToken ct) =>
         await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)
             ? string.Empty
-            : Convert.ToString(reader.GetValue(ordinal), CultureInfo.InvariantCulture) ?? string.Empty;
+            : FormatId(reader.GetValue(ordinal));
 
-    /// <summary>Reads the message column; returns null when it is longer than the limit.</summary>
-    private async Task<string?> ReadMessageAsync(SqlDataReader reader, int ordinal, bool binary, CancellationToken ct)
+    /// <summary>Text that identifies the row exactly: dates keep full precision, and binary keys become <c>0x0A1B...</c>.</summary>
+    internal static string FormatId(object value) => value switch
     {
-        if (await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)) return string.Empty;
+        byte[] bytes => "0x" + Convert.ToHexString(bytes),
+        DateTime or DateTimeOffset => ((IFormattable)value).ToString("O", CultureInfo.InvariantCulture),
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
+    };
+
+    /// <summary>Reads the message column; the text is null when it could not be read.</summary>
+    private async Task<(string? Text, string? Error)> ReadMessageAsync(SqlDataReader reader, int ordinal, bool binary, CancellationToken ct)
+    {
+        if (await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)) return (string.Empty, null);
         if (binary)
         {
             using var stream = reader.GetStream(ordinal);
-            using var sr = new StreamReader(stream, _options.BinaryEncoding);
-            return await ReadBoundedAsync(sr, _options.MaxMessageLength, ct).ConfigureAwait(false);
+            byte[]? bytes = await SafeRead.ReadBoundedAsync(stream, _options.MaxMessageLength, ct).ConfigureAwait(false);
+            if (bytes is null) return (null, TooLong());
+            try
+            {
+                return (Hl7Charset.Decode(bytes, _options.BinaryEncoding), null);
+            }
+            catch (Hl7ParseException ex)
+            {
+                return (null, ex.Message);
+            }
         }
         using var textReader = reader.GetTextReader(ordinal);
-        return await ReadBoundedAsync(textReader, _options.MaxMessageLength, ct).ConfigureAwait(false);
+        string? text = await ReadBoundedAsync(textReader, _options.MaxMessageLength, ct).ConfigureAwait(false);
+        return text is null ? (null, TooLong()) : (text, null);
+
+        string TooLong() => $"The message is longer than the {_options.MaxMessageLength:N0}-character limit.";
     }
 
     private static async Task<string?> ReadBoundedAsync(TextReader reader, long maxChars, CancellationToken ct)

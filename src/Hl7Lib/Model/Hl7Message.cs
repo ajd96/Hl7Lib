@@ -197,6 +197,13 @@ public sealed class Hl7Message
         return _segments.RemoveAll(s => s.Name == name);
     }
 
+    /// <summary>Removes every segment that matches, apart from MSH, in one pass.</summary>
+    internal void RemoveSegmentsWhere(Predicate<Hl7Segment> match)
+    {
+        var header = Header;
+        _segments.RemoveAll(s => !ReferenceEquals(s, header) && match(s));
+    }
+
     // ----- Output ------------------------------------------------------------------------
 
     /// <summary>The message as HL7 text. Each segment ends with a carriage return, as the standard requires.</summary>
@@ -230,8 +237,8 @@ public sealed class Hl7Message
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(segmentText);
         string name = segmentText.Length >= 3 ? segmentText[..3] : segmentText;
-        if (Hl7Segment.IsHeaderName(name))
-            throw new InvalidOperationException("A message can only have one MSH segment, and FHS/BHS belong to batch files.");
+        if (Hl7Segment.IsHeaderName(name) || Hl7Segment.IsBatchName(name))
+            throw new InvalidOperationException("A message can only have one MSH segment, and FHS/BHS/BTS/FTS belong to batch files.");
         return segmentText.Length == 3 ? Hl7Segment.Create(segmentText, Encoding) : Hl7Segment.Parse(segmentText, Encoding);
     }
 }

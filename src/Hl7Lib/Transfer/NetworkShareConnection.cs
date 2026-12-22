@@ -8,18 +8,23 @@ namespace Hl7Lib.Transfer;
 /// A user name and password for a Windows network share. Load the password from a secure store
 /// (Windows Credential Manager, Azure Key Vault, DPAPI-protected configuration...), never from source code.
 /// </summary>
-/// <param name="UserName">The account, e.g. <c>DOMAIN\svc-hl7</c> or <c>svc-hl7@domain.local</c>.</param>
-/// <param name="Password">The account password. It is never included in ToString output.</param>
-public sealed record NetworkShareCredential(string UserName, string Password)
+public sealed class NetworkShareCredential
 {
-    // Keep the password out of logs and debugger displays.
-    public override string ToString() => $"NetworkShareCredential {{ UserName = {UserName} }}";
-
-    private bool PrintMembers(System.Text.StringBuilder builder)
+    /// <param name="userName">The account, e.g. <c>DOMAIN\svc-hl7</c> or <c>svc-hl7@domain.local</c>.</param>
+    /// <param name="password">The account password. It cannot be read back, so loggers and serialisers cannot write it out.</param>
+    public NetworkShareCredential(string userName, string password)
     {
-        builder.Append("UserName = ").Append(UserName);
-        return true;
+        ArgumentException.ThrowIfNullOrWhiteSpace(userName);
+        ArgumentNullException.ThrowIfNull(password);
+        (UserName, Password) = (userName, password);
     }
+
+    public string UserName { get; }
+
+    [System.Diagnostics.DebuggerBrowsable(System.Diagnostics.DebuggerBrowsableState.Never)]
+    internal string Password { get; }
+
+    public override string ToString() => $"NetworkShareCredential {{ UserName = {UserName} }}";
 }
 
 /// <summary>
@@ -62,7 +67,8 @@ public sealed class NetworkShareConnection : IDisposable
         if (result == ErrorSessionCredentialConflict)
             throw new Hl7Exception(
                 $"Windows already has a connection to '{root}' using a different account (error 1219). " +
-                "Windows allows only one account per server: disconnect the other connection, or use the server's other name (e.g. its IP address or FQDN).");
+                "Windows allows only one account per server name: disconnect the other connection, or use the server's other DNS name " +
+                "(not its IP address, which normally makes Windows fall back from Kerberos to the weaker NTLM sign-in).");
         if (result != 0 && result != ErrorAlreadyAssigned)
             throw new Win32Exception(result, $"Could not connect to '{root}': {new Win32Exception(result).Message}");
 

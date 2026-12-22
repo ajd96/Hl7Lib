@@ -7,7 +7,10 @@ public enum TransferMode
     /// <summary>Leave the source file in place.</summary>
     Copy,
 
-    /// <summary>Delete the source file once it has reached every destination.</summary>
+    /// <summary>
+    /// Delete the source file once every destination has received it. The source is kept if any destination failed or
+    /// skipped it, or if the file changed during the copy.
+    /// </summary>
     Move,
 }
 
@@ -44,8 +47,12 @@ public sealed class TransferOptions
     /// <summary>The most files copied at the same time, so a network share is not flooded. Default: 4.</summary>
     public int MaxConcurrentTransfers { get; set; } = 4;
 
-    /// <summary>Keep the source file's last-modified time on the copy. Default: true.</summary>
-    public bool PreserveTimestamps { get; set; } = true;
+    /// <summary>
+    /// Keep the source file's last-modified time on the copy. Default false: copies are dated when they arrive. Leave it
+    /// off for folders cleaned by <see cref="Hl7Lib.Retention.Hl7RetentionCleaner"/>, which goes by that date: a copy that
+    /// kept an old date could be deleted as soon as it arrived.
+    /// </summary>
+    public bool PreserveTimestamps { get; set; }
 
     /// <summary>
     /// Linux/macOS permissions for copied files and new destination folders. Default: 0640 files, 0750 folders.

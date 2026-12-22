@@ -15,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 141 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 246 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -72,7 +72,7 @@ of materials) per package to `artifacts/sbom/`. It runs locally; nothing runs on
 | Folder | Main types |
 |---|---|
 | `Model/` | `Hl7Message`, `Hl7Segment`, `Hl7Field`, `Hl7Repetition`, `Hl7Component` |
-| `Encoding/` | `Hl7Encoding`: the delimiters declared in MSH-1/MSH-2, plus escaping (`\F\ \S\ \T\ \R\ \E\ \Xhh\`) |
+| `Encoding/` | `Hl7Encoding`: the delimiters declared in MSH-1/MSH-2, plus escaping (`\F\ \S\ \T\ \R\ \E\ \Xhh\`); `Hl7Charset`: the MSH-18 character set |
 | `Parsing/` | `Hl7Parser`, `Hl7BatchSplitter`, `Hl7Path` |
 | `Validation/` | `StructuralValidator`, `Hl7RuleSet`, `ValidationResult` |
 | `Sources/` | `Hl7Source` factory methods, `IHl7Source` |
@@ -141,6 +141,11 @@ var rules = new Hl7RuleSet()
 ValidationResult result = rules.Validate(msg);
 ```
 
+**How the rules work:**
+- Setting `Validation.RuleSet` in the pipeline is enough to run the rules. Combining it with `Level = Structural` is refused, because the rules would silently not run.
+- `RequireField` needs real content: `^^^`, spaces and the HL7 delete marker `""` count as missing, and so does a message without the segment. For optional segments, use `RequireField("OBX-11", onlyIfSegmentPresent: true)`.
+- A path that names a component but no repetition (`PID-3-1`) checks every repetition. `RequireField` is satisfied if one of them has a value.
+
 Each issue has a severity, a location (e.g. `OBX[2]-11`) and a rule code. Issue text never includes field values, so reports and logs don't expose patient data.
 
 ## Writing `.hl7` files
@@ -153,11 +158,20 @@ var back = await Hl7FileReader.ReadAsync(@"D:\HL7\Out\batch.hl7");
 ```
 
 **How files are written:**
-- UTF-8 without a byte-order mark. The text encoding and segment terminator are configurable.
+- In the character set the message declares in MSH-18 (UTF-8 without a byte-order mark if it declares none), so the file matches what the message says it is. `TextEncoding` overrides this. The segment terminator is configurable.
 - On Linux and macOS, new files are `0640` (owner read/write, group read) and new folders `0750`, so other local accounts can't read patient data. Set `Permissions = FilePermissions.OperatingSystemDefault` to use the OS defaults instead. Windows applies the folder's access control list.
 - Each file is written to `name.hl7.xxxxxxxx.tmp`, flushed to disk, then renamed. A system watching the folder never sees half a file.
 - If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`. `Overwrite`, `Skip` and `Fail` are also available.
 - File names are cleaned so they're valid on Windows, macOS and Linux.
+
+### Character sets
+
+Files, streams and `varbinary` columns are decoded with the character set in each message's MSH-18: ASCII, UTF-8,
+ISO 8859-1 to 8859-9 and 8859-15, GB 18030, Big5, KS X 1001 and Windows-1252. Without one, UTF-8 is assumed.
+
+- Conversions are strict. Text that doesn't fit is reported as a failed message; characters are never replaced with `?` or `�`, which would corrupt names.
+- If a sender uses Latin-1 but leaves MSH-18 empty, pass the encoding: `Hl7Source.FromFolder(path, encoding: Encoding.Latin1)`.
+- To convert messages, set MSH-18 in your change, e.g. `msg["MSH-18"] = "UNICODE UTF-8"`. Output follows it.
 
 ## Processing many messages (the pipeline)
 
@@ -195,17 +209,19 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 - From memory: `FromString`, `FromStrings`, `FromMessages` (already-parsed messages, modified in place), `FromAsyncStrings`, `FromStream`.
 - From disk: `FromFile`, `FromFolder`. Folder sources skip hidden files and symbolic links (pass `followSymbolicLinks: true` to follow links).
 - Inputs larger than 100 MB (`Hl7Source.DefaultMaxInputBytes`, adjustable per source) and unreadable files are reported as failed items rather than read, and the run carries on.
+- Each input can hold up to 250,000 messages, and each message up to 99,999 segments and 5 million delimiters.
 - Several sources in sequence: `Combine`.
 - A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
 
 **Output modes:**
 - `FilePerMessage`: one `.hl7` file for each message.
-- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind.
+- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind. Messages are reported (results, handlers such as SQL write-back, audit) only once the file is complete and transferred; if that fails, they are all reported as failed.
 - `None`: no files are written. Processed messages come back in `result.SucceededMessages`.
 
 **Results:**
 - Each message gets its own outcome, in input order: status, failing stage, validation issues, output file and transfer results.
-- A message that fails to parse, fails validation, or throws in your code doesn't stop the run, unless you choose `FailureAction.Stop` or `ContinueOnError = false`.
+- A message that fails to parse, fails validation, or throws in your code doesn't stop the run, unless you choose `FailureAction.Stop` or `ContinueOnError = false`. A timeout in your code counts as that message failing.
+- When a run stops early, messages already being processed are finished and reported. Only your `CancellationToken` cancels them.
 
 **Async changes:** if your change calls a database or API, pass `async (msg, ct) => { ... }`.
 
@@ -226,10 +242,13 @@ await transfer.TransferFilesAsync(files, [@"\\SERVER-B\Inbound\HL7", @"\\SERVER-
 await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\Inbound\HL7"], "*.hl7", recursive: true);
 ```
 
+**When Move deletes the source:** only after every destination has received the file. The source is kept if any destination failed or skipped it, if it changed during the copy, or if the destination is the folder it is already in. With `Overwrite`, two source files with the same name don't replace each other: the second is reported as failed.
+
 **What it supports:**
 - Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on macOS (`/Volumes/...`) or Linux (`/mnt/...`).
 - Each copy is written as a `.tmp` file and renamed when complete. In-progress `.tmp` files are ignored as sources.
 - Sub-folders are recreated at the destination.
+- Copies are dated when they arrive. `PreserveTimestamps = true` keeps the original date, but don't use it for folders cleaned by the retention clean-up, which goes by that date.
 
 **Which account connects to a share:**
 - **Recommended:** run the app as a domain service account that has read access on the source share and write access on the destination share. No password is stored anywhere.
@@ -242,7 +261,7 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
   using var source = NetworkShareConnection.Connect(@"\\SERVER-A\HL7", credA);   // for reading
   ```
 
-  Windows allows one account per server per session. If you see error 1219, another connection to that server is using a different account.
+  Windows allows one account per server per session. If you see error 1219, another connection to that server is using a different account. The password can't be read back from `NetworkShareCredential`, so loggers and serialisers can't write it out.
 - **macOS and Linux:** .NET can't log in to SMB shares itself. Mount the share with the OS (`mount -t cifs`, `/etc/fstab`, Finder's "Connect to Server") and use the mounted path.
 - **Network:** SMB (TCP 445) must be open between the servers.
 
@@ -257,7 +276,7 @@ var source = Hl7Source.FromSqlServer(new SqlSourceOptions
     Query = "SELECT MessageId, MessageText FROM dbo.Hl7Messages WHERE Status = @status ORDER BY MessageId",
     Parameters = { ["@status"] = "Pending" },
     IdColumn = "MessageId",
-    MessageColumn = "MessageText",          // nvarchar/varchar/text, or UTF-8 varbinary
+    MessageColumn = "MessageText",          // nvarchar/varchar/text, or varbinary
 });
 
 options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
@@ -275,10 +294,24 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 - Queries take parameters only; never build the SQL text from user input.
 - Line endings stored in the database (often `\n` or `\r\n`) are converted to `\r`.
 
+- Two workers running the same `SELECT` will process the same rows. If that can happen, claim rows as you read them:
+
+  ```csharp
+  ReadAllRowsFirst = true,   // finishes the claim before processing starts
+  Query = """
+      UPDATE TOP (500) dbo.Hl7Messages WITH (ROWLOCK, READPAST, UPDLOCK) SET Status = 'Processing'
+      OUTPUT inserted.MessageId, inserted.MessageText WHERE Status = 'Pending'
+      """,
+  ```
+
+  If a worker crashes, its rows stay as `Processing`; reset old ones with a scheduled query.
+
 **Writing back:**
 - Write-back runs after each message. It can use `@id`, `@status` (Processed / Invalid / Quarantined / Failed / Skipped), `@message`, `@error`, `@outputFile` and `@processedAt`.
 - `@error` never includes the text of exceptions thrown by your modification code or by SQL Server, only their type, because such text can quote patient data. The full exceptions are on `Exception` and `HandlerException` in the results, for your own logging.
 - Messages longer than `MaxMessageLength` (default 100 million characters) are reported as failed without being read into memory.
+- An update that changes no rows is reported in `HandlerError`, because the message would be processed again next time. Set `RequireRowChange = false` if that is normal. It can't be detected under `SET NOCOUNT ON`.
+- `@id` is text. Binary keys arrive as `0x0A1B…`: compare with `CONVERT(varbinary(8), @id, 1)`. Dates are in ISO 8601 with full precision.
 - Use `OnlyFor` to limit which outcomes update the database.
 - If write-back blocks against the query that is still reading the same table, set `ReadAllRowsFirst = true`, or enable `READ_COMMITTED_SNAPSHOT` on the database.
 
@@ -333,6 +366,9 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 | `SourceFileDeleted` | A Move transfer deleting its source |
 | `RetentionDelete` | The retention clean-up deleting (or failing to delete) a file |
 
+- Each file has one writer. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, so collect `audit-*.jsonl`.
+- To read a log while it is being written from .NET, open it with `FileShare.ReadWrite`.
+- Every run ends with `RunCompleted`, with the outcome `Completed`, `Stopped`, `Cancelled` or `Failed`.
 - A failing sink never stops processing. Check `AuditFailures` and alert on it.
 - To send events to your logging system instead, use `new CallbackAuditSink(e => logger.LogInformation("{Audit}", e.ToJson()))`.
 - `SourceId` is the input file name. If your feeds name files after patients, those names will appear.
@@ -341,8 +377,8 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 
 ## Test-data anonymiser
 
-`Hl7Anonymizer` turns real messages into realistic test data. Names, identifiers, addresses, phone numbers and
-free text are replaced; dates are moved; message structure, codes and results are kept.
+`Hl7Anonymizer` turns real messages into realistic test data. It works from an allow list: only fields with a rule
+are kept, and each is replaced, moved or checked as below. Every other field and segment is removed.
 
 ```csharp
 var anonymizer = new Hl7Anonymizer(new Hl7AnonymizerOptions { Key = key });   // key: 32+ secret bytes
@@ -351,22 +387,29 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
 
 | Data | What happens |
 |---|---|
-| Identifiers (PID-2/3/4/18/19/21, MRG, visit and order numbers) | Same-shape pseudonym, e.g. `12345` → `80417`, `C123` → `K905`. Assigning authority and type code kept |
-| Names (patient, mother, alias, next of kin, guarantor, insured) | Fictional surname and given name; middle names removed; title (MRS) and name type kept |
+| Identifiers (PID-2/3/4/18/19/21, MRG, visit, order and message control numbers) | Same-shape pseudonym, e.g. `12345` → `80417`, `C123` → `K905`. Two identifiers never share a pseudonym. Assigning authority and type code kept |
+| Names (patient, mother, alias, next of kin, guarantor, insured) | Fictional surname and given name; title (MRS) and name type kept; the rest removed |
 | Staff (attending, ordering, entered by...) | ID and name pseudonymised; title kept |
-| Dates (birth, death, admit, observation, message time...) | All moved by the same number of days, so ages and intervals stay true; precision and time of day kept |
-| Addresses | Fictional street; postcode cut to its district (`LS1 1AA` → `LS1`); city and country kept |
+| Dates (birth, death, admit, observation, message time...) | Moved by up to a year, by a different amount for each patient, so ages and intervals stay true; precision and time of day kept. Invalid dates removed |
+| Addresses | Fictional street and town; UK and US postcodes cut to their area (`LS1 1AA` → `LS1`), others removed; country kept |
 | Phone numbers, emails | Digits pseudonymised, format kept; emails become `user…@example.invalid` |
-| `NTE-3`, text `OBX-5` (TX, FT, ST, CF) | `[REDACTED]`; embedded documents (ED, RP) emptied; numeric and coded results kept |
-| Z segments | Removed (set `RemoveZSegments = false` and add rules to keep them) |
+| Codes (OBX-3, DG1-3, PV1-2...) | Code and coding system kept if they look like codes; descriptions and original text removed |
+| Results (`OBX-5`) | By the type in OBX-2: numbers and codes kept (numbers with 8 or more whole digits are removed, as they are more likely IDs); names, identifiers, dates, addresses and phone numbers as above; text and unknown types `[REDACTED]`; embedded documents removed |
+| Comments (`NTE-3`) | `[REDACTED]` |
+| Everything else, including all Z segments | Removed |
 
 - **Same key, same pseudonym.** With a fixed `Key`, `MRN 12345` becomes the same value in every message and run,
-  so merges and follow-up messages still link up. Store the key like a password: with it, someone can check whether
-  a guessed identifier matches. Without a key, each `Hl7Anonymizer` uses a random one.
+  so merges and follow-up messages still link up. Store the key like a password: with it, someone can turn
+  pseudonyms back into real identifiers. Without a key, each `Hl7Anonymizer` uses a random one.
+- **Leave `DateShiftDays` unset.** A fixed number moves every patient's dates by the same amount, so one known date
+  reveals all the others. `GetDateShiftDays(patientId)` returns the offset used for a patient (from the first PID-3 ID).
+- **Keep more** by adding rules, including for your Z segments: `new AnonymizeRule("ZPI", 2, AnonymizeAction.Code)`.
+  Only the fields you list are kept. `RedactTextObservations = false` keeps text results; check they are safe first.
 - **Change the rules** with `options.Rules.Add(new AnonymizeRule("PID", 7, AnonymizeAction.Keep))`; the last rule
   for a field wins. `Hl7Anonymizer.DefaultRules` lists the defaults.
-- **It is best-effort.** It covers the standard HL7 v2.5.1 locations of personal data in common segments. Data a
-  sender puts somewhere unusual is not found. Review a sample of the output before it leaves a controlled
+- **It is best-effort, not certified de-identification.** A name typed into a code field with no spaces looks like a
+  code, very short identifiers have few possible pseudonyms, and an unusual mix of results, ward and dates can point
+  to a person. Review a sample of the output before it leaves a controlled
   environment, and follow your information governance rules.
 
 ## Retention clean-up
@@ -386,7 +429,8 @@ var report = new Hl7RetentionCleaner(new RetentionOptions
 Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 failed.
 ```
 
-- Only `*.hl7` and quarantine reports (`*.errors.txt`) are deleted by default; change `Patterns` to suit. `*` is refused.
+- Only `*.hl7` and quarantine reports (`*.errors.txt`) are deleted by default; change `Patterns` to suit. Patterns that match almost anything (`*`, `*.*`, `?*`) are refused.
+- Age is the file's last-modified date. Copies made by this library are dated when they arrive, unless `PreserveTimestamps` is on.
 - Leftover temporary files from this library (`name.hl7.1a2b3c4d.tmp`) older than a day are removed too.
 - Symbolic links, junctions, hidden and system files are skipped and never followed. A drive or filesystem root
   is refused, and `MaxAge` must be at least an hour.
@@ -396,20 +440,22 @@ Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 f
 
 ## Security
 
-A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `tests/Hl7Lib.Tests/SecurityTests.cs` checks each one.
+A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `SecurityTests.cs`, `HardeningTests.cs` and `CharsetTests.cs` in `tests/Hl7Lib.Tests` check them.
 
 | Risk | Protection |
 |---|---|
 | Path traversal through message values used as file names (e.g. MSH-10 = `../../x`) | File names are cleaned of `/ \ : * ? " < > \|`, control characters and invisible Unicode characters (such as right-to-left override), and of Windows device names |
-| HL7 segment injection (a value containing a line break and a fake segment) | Values are escaped on set; raw values and new segments containing line breaks are rejected |
+| HL7 segment injection (a value containing a line break and a fake segment) | Values are escaped on set; raw values and new segments containing line breaks or higher-level delimiters are rejected |
 | SQL injection | Queries and updates take parameters only |
 | Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux/macOS |
 | Half-written or swapped files | Exclusive creation, temp file then no-overwrite rename |
+| Losing the only copy of a file | Move deletes a source only after every destination has received it; success is reported only when the file is in place |
+| Corrupted names from the wrong character set | Strict conversion using MSH-18; text that does not fit fails the message |
 | A bad message, a buggy rule or a slow pattern stopping a whole batch | Each is reported as a failed message; patterns time out after 1 second |
-| Memory exhaustion | 100 MB input limit; single-file runs stay within a small window of the oldest unfinished message |
-| Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default |
+| Memory exhaustion | 100 MB input limit; limits on messages, segments and delimiters; values are read without splitting the whole message; single-file runs stay within a small window of the oldest unfinished message |
+| Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default, and checked again on the opened file; named pipes and devices are refused |
 | Patient data in error text | Library messages never include field values; exception text from your code is kept out of `Error` and `@error` |
-| Repeated message IDs overwriting each other | Within a run, a repeated file name gets a unique suffix, whatever the overwrite policy |
+| Repeated message IDs overwriting each other | Within a run, a repeated file name gets a random suffix, whatever the overwrite policy |
 | Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF and tab are decoded |
 | Typos or hostile paths such as `PID-5000000` | Path numbers are limited to 99,999 |
 
@@ -442,4 +488,5 @@ and commit the changed lock files.
 - **No network transport (MLLP):** this library works with messages and files, not live connections.
 - **No full HL7 conformance checking:** there are no per-version message structures or code tables. Use `IHl7Validator` to plug one in.
 - **Shares on macOS and Linux** must be mounted by the OS before use.
+- **Tested on Linux only:** the tests have not been run on Windows or macOS, where opening files, audit file locking and folder permissions use different system calls. Run them there before production use.
 - **Windows share login not tested here:** `NetworkShareConnection` calls the Windows API and was compiled and analysed, but couldn't be run on the Linux build machine. Test it on your Windows servers before production use.

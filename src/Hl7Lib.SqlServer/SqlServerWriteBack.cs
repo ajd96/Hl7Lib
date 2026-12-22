@@ -14,7 +14,8 @@ public sealed class SqlWriteBackOptions
     /// <summary>
     /// The statement run for each message. It can use these parameters:
     /// <list type="bullet">
-    /// <item><c>@id</c>: the row key read by <see cref="SqlServerSource"/>.</item>
+    /// <item><c>@id</c>: the row key read by <see cref="SqlServerSource"/>, as text. For a binary key it is
+    /// <c>0x0A1B...</c>, so compare with <c>CONVERT(varbinary(8), @id, 1)</c>.</item>
     /// <item><c>@status</c>: see <see cref="StatusText"/>.</item>
     /// <item><c>@message</c>: the processed HL7 text (NULL if it could not be parsed).</item>
     /// <item><c>@error</c>: the error description, or NULL.</item>
@@ -27,6 +28,13 @@ public sealed class SqlWriteBackOptions
     public required string Command { get; set; }
 
     public int CommandTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// Report a handler error when the statement changes no rows, which usually means the WHERE clause did not find the row
+    /// and the message would be processed again next time. Default true. Turn it off if updating nothing is normal. It
+    /// cannot be checked when the statement hides row counts (<c>SET NOCOUNT ON</c>, as in many stored procedures).
+    /// </summary>
+    public bool RequireRowChange { get; set; } = true;
 
     /// <summary>
     /// The <c>@status</c> value for each outcome. Default: Processed, Skipped, Invalid, Quarantined, Failed.
@@ -84,7 +92,9 @@ public sealed partial class SqlServerWriteBack : IHl7ResultHandler
                 if (_usedParameters.Contains("processedAt"))
                     command.Parameters.Add(new SqlParameter("@processedAt", SqlDbType.DateTime2) { Value = DateTime.UtcNow });
 
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                int rows = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                if (rows == 0 && _options.RequireRowChange)
+                    throw new InvalidOperationException($"The write-back for '{result.SourceId}' changed no rows. Check the WHERE clause.");
             }
         }
     }

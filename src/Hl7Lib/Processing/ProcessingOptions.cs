@@ -38,10 +38,20 @@ public enum FailureAction
 
 public sealed class ValidationOptions
 {
-    /// <summary>Default: <see cref="ValidationLevel.Structural"/>.</summary>
-    public ValidationLevel Level { get; set; } = ValidationLevel.Structural;
+    private ValidationLevel? _level;
 
-    /// <summary>The rules used at <see cref="ValidationLevel.Rules"/>.</summary>
+    /// <summary>
+    /// Default: <see cref="ValidationLevel.Rules"/> when <see cref="RuleSet"/> is set, otherwise
+    /// <see cref="ValidationLevel.Structural"/>. Choosing Structural and also setting a rule set is refused, because the
+    /// rules would silently not run; None turns all validation off.
+    /// </summary>
+    public ValidationLevel Level
+    {
+        get => _level ?? (RuleSet is null ? ValidationLevel.Structural : ValidationLevel.Rules);
+        set => _level = value;
+    }
+
+    /// <summary>Your rules. Setting them is enough to use them (see <see cref="Level"/>).</summary>
     public Hl7RuleSet? RuleSet { get; set; }
 
     /// <summary>A custom validator (e.g. an adapter to a full-conformance library). Replaces the level's validator when set.</summary>
@@ -61,6 +71,8 @@ public sealed class ValidationOptions
     internal IHl7Validator? GetValidator() => Validator ?? Level switch
     {
         ValidationLevel.None => null,
+        ValidationLevel.Structural when RuleSet is not null => throw new InvalidOperationException(
+            "Validation.RuleSet is set but Level is Structural, so the rules would not run. Remove the Level setting or use ValidationLevel.Rules."),
         ValidationLevel.Structural => StructuralValidator.Instance,
         _ => RuleSet ?? throw new InvalidOperationException("ValidationLevel.Rules needs a RuleSet (or a custom Validator)."),
     };
@@ -124,12 +136,19 @@ public sealed class Hl7ProcessingOptions
 
 public sealed record Hl7Progress(long Processed, long Succeeded, long NotSucceeded, TimeSpan Elapsed);
 
-/// <summary>Runs after each message completes, whatever its outcome (e.g. SQL write-back).</summary>
+/// <summary>
+/// Runs once for each message when its outcome is final (e.g. SQL write-back). In
+/// <see cref="OutputMode.SingleFile"/> mode that is after the combined file has been written and transferred, so a message
+/// is never reported as succeeded before it is safely on disk.
+/// </summary>
 public interface IHl7ResultHandler
 {
     /// <param name="result">The outcome.</param>
     /// <param name="message">The processed message, or null if it could not be parsed.</param>
-    /// <param name="cancellationToken">Cancelled when the run is cancelled.</param>
+    /// <param name="cancellationToken">
+    /// Not cancelled with the run: the message has already been dealt with, and the record of it should not be lost. Use a
+    /// timeout of your own.
+    /// </param>
     ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken);
 }
 

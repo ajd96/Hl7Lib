@@ -83,6 +83,111 @@ public sealed class SqlServerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Write_back_that_changes_no_rows_is_reported()
+    {
+        RequireDatabase();
+        await InsertAsync(Adt(1));
+        var source = new SqlSourceOptions { ConnectionString = ConnectionString!, Query = $"SELECT MessageId, MessageText FROM {_table}" };
+
+        async Task<int> Run(bool require)
+        {
+            var options = new Hl7ProcessingOptions();
+            options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
+            {
+                ConnectionString = ConnectionString!,
+                Command = $"UPDATE {_table} SET Status = @status WHERE MessageId = @id + 1000",
+                RequireRowChange = require,
+            }));
+            return (await new Hl7Pipeline(options).RunAsync(Hl7Source.FromSqlServer(source), cancellationToken: Ct)).HandlerErrorCount;
+        }
+
+        Assert.Equal(1, await Run(require: true));
+        Assert.Equal(0, await Run(require: false));
+    }
+
+    [Fact]
+    public async Task Binary_and_date_keys_find_their_row_again()
+    {
+        RequireDatabase();
+        await InsertAsync(Adt(1));
+        await ExecuteAsync($"UPDATE {_table} SET ProcessedAt = '2026-12-17T10:15:00.1234567'");
+
+        foreach (var (key, where) in new[]
+        {
+            ("CONVERT(varbinary(8), CONVERT(bigint, MessageId))", "CONVERT(varbinary(8), CONVERT(bigint, MessageId)) = CONVERT(varbinary(8), @id, 1)"),
+            ("ProcessedAt", "ProcessedAt = CONVERT(datetime2, @id)"),
+        })
+        {
+            var options = new Hl7ProcessingOptions();
+            options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
+            {
+                ConnectionString = ConnectionString!,
+                Command = $"UPDATE {_table} SET Status = @status WHERE {where}",
+            }));
+            var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromSqlServer(new SqlSourceOptions
+            {
+                ConnectionString = ConnectionString!,
+                Query = $"SELECT {key} AS MessageId, MessageText FROM {_table}",
+            }), cancellationToken: Ct);
+            Assert.Null(result.Messages.Single().HandlerError);
+        }
+    }
+
+    [Fact]
+    public async Task A_source_with_parameter_objects_can_be_read_twice()
+    {
+        RequireDatabase();
+        await InsertAsync(Adt(1));
+        var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            Query = $"SELECT MessageId, MessageText FROM {_table} WHERE Status = @status",
+            Parameters = { ["@status"] = new SqlParameter("@status", System.Data.SqlDbType.NVarChar, 50) { Value = "Pending" } },
+        });
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(1, (await new Hl7Pipeline(new()).RunAsync(source, cancellationToken: Ct)).SucceededCount);
+    }
+
+    [Fact]
+    public async Task Two_workers_that_claim_rows_never_process_the_same_one()
+    {
+        RequireDatabase();
+        for (int i = 1; i <= 100; i++) await InsertAsync(Adt(i));
+
+        // The claim statement documented on SqlSourceOptions.Query.
+        var results = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => new Hl7Pipeline(new()).RunAsync(Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            ReadAllRowsFirst = true,
+            Query = $"UPDATE TOP (500) {_table} WITH (ROWLOCK, READPAST, UPDLOCK) SET Status = 'Processing' " +
+                    "OUTPUT inserted.MessageId, inserted.MessageText WHERE Status = 'Pending'",
+        }), cancellationToken: Ct)));
+
+        var ids = results.SelectMany(r => r.Messages).Select(m => m.SourceId).ToList();
+        Assert.Equal(100, ids.Count);
+        Assert.Equal(100, ids.Distinct().Count());
+    }
+
+    [Fact]
+    public async Task Varbinary_messages_follow_their_character_set()
+    {
+        RequireDatabase();
+        string latin = "MSH|^~\\&|A|B|C|D|2026||ADT^A01|1|P|2.5.1||||||8859/1\rPID|1||1||MÜLLER\r";
+        await ExecuteAsync($"INSERT INTO {_table} (MessageBin) VALUES (@b)", ("@b", Encoding.Latin1.GetBytes(latin)));
+        await ExecuteAsync($"INSERT INTO {_table} (MessageBin) VALUES (@b)", ("@b", Encoding.Latin1.GetBytes(latin.Replace("8859/1", ""))));
+
+        var result = await new Hl7Pipeline(new()).RunAsync(Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            Query = $"SELECT MessageId, MessageBin FROM {_table} ORDER BY MessageId",
+            MessageColumn = "MessageBin",
+        }), cancellationToken: Ct);
+
+        Assert.Equal("MÜLLER", result.Messages[0].Message!["PID-5"]);
+        Assert.Contains("MSH-18", result.Messages[1].Error);
+    }
+
+    [Fact]
     public async Task Reads_varbinary_columns_and_any_column_order()
     {
         RequireDatabase();

@@ -105,9 +105,16 @@ internal static class SafeFile
     public static void CreateDirectory(string dir, FilePermissions? permissions)
     {
         if (permissions?.DirectoryMode is { } mode && !OperatingSystem.IsWindows())
-            Directory.CreateDirectory(dir, mode);
+        {
+            // .NET applies the mode to the last folder only, so create each missing parent with it too.
+            var missing = new Stack<string>();
+            for (string? d = Path.GetFullPath(dir); d is not null && !Directory.Exists(d); d = Path.GetDirectoryName(d)) missing.Push(d);
+            foreach (string d in missing) Directory.CreateDirectory(d, mode);
+        }
         else
+        {
             Directory.CreateDirectory(dir);
+        }
     }
 
     /// <summary>Options for creating a new file exclusively; on Linux/macOS it gets the configured mode.</summary>

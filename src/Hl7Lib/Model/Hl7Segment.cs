@@ -52,7 +52,12 @@ public sealed class Hl7Segment
     /// </summary>
     public string GetValue(int field, int? component = null, int? subComponent = null, int? repetition = null)
     {
-        string raw = GetRawValue(field, component, subComponent, repetition);
+        return Plain(GetRawValue(field, component, subComponent, repetition));
+    }
+
+    /// <summary>Unescapes a value, unless it still contains delimiters.</summary>
+    internal string Plain(string raw)
+    {
         return raw.AsSpan().IndexOfAny(Encoding.RepetitionSeparator, Encoding.ComponentSeparator, Encoding.SubComponentSeparator) >= 0
             ? raw
             : Encoding.Unescape(raw);
@@ -61,18 +66,35 @@ public sealed class Hl7Segment
     /// <summary>Gets the encoded text of a field or one of its parts. Missing items return an empty string.</summary>
     public string GetRawValue(int field, int? component = null, int? subComponent = null, int? repetition = null)
     {
+        if (field < 1) return string.Empty;
+        if (_fields is null)
+        {
+            // Not split yet: read the one value asked for straight from the text. Splitting a field with a huge number
+            // of delimiters just to look at one part would use many times the memory of the message itself.
+            var raw = RawText.Part(_raw.AsSpan(), Encoding.FieldSeparator, field + 1); // part 1 is the segment ID
+            return component is null && repetition is null
+                ? raw.ToString()
+                : Hl7Field.SlicePart(raw, Encoding, repetition ?? 1, component, subComponent).ToString();
+        }
         var f = FieldOrNull(field);
         if (f is null) return string.Empty;
-        if (component is null && repetition is null) return f.Raw;
-        if (f.IsDelimiterField) return string.Empty;
+        return component is null && repetition is null ? f.Raw : f.GetRawPart(repetition ?? 1, component, subComponent);
+    }
 
-        int r = repetition ?? 1;
-        if (r < 1 || r > f.Repetitions.Count) return string.Empty;
-        var rep = f.Repetitions[r - 1];
-        if (component is not { } c) return rep.Raw;
-        if (c < 1 || c > rep.Components.Count) return string.Empty;
-        var comp = rep.Components[c - 1];
-        return subComponent is { } s ? (s >= 1 ? comp.GetRawSubComponent(s) : string.Empty) : comp.Raw;
+    /// <summary>
+    /// True when the value holds something other than delimiters, spaces and the HL7 "delete this value" marker
+    /// (<c>""</c>). A field such as <c>^^^</c> has no content.
+    /// </summary>
+    internal bool HasContent(int field, int? component = null) => HasContent(GetRawValue(field, component), Encoding);
+
+    internal static bool HasContent(string raw, Hl7Encoding e)
+    {
+        foreach (var range in raw.AsSpan().SplitAny([e.RepetitionSeparator, e.ComponentSeparator, e.SubComponentSeparator]))
+        {
+            var part = raw.AsSpan()[range].Trim();
+            if (part.Length > 0 && !part.SequenceEqual("\"\"")) return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -166,6 +188,9 @@ public sealed class Hl7Segment
         return _fields;
     }
 
+    /// <summary>FHS, BHS, BTS and FTS mark batch files; they never belong inside a message.</summary>
+    internal static bool IsBatchName(string name) => name is "FHS" or "BHS" or "BTS" or "FTS";
+
     internal static bool IsHeaderName(string name) => name is "MSH" or "FHS" or "BHS";
 
     /// <summary>Parses one segment line using the given delimiters.</summary>
@@ -179,8 +204,11 @@ public sealed class Hl7Segment
             throw new Hl7ParseException("A single segment cannot contain line breaks.");
 
         string name = text[..3];
-        if (text.Length > 3 && text[3] != encoding.FieldSeparator)
-            throw new Hl7ParseException($"Segment '{SafeName(name)}' is not followed by the field separator.");
+        // The text is not quoted: when a line break splits free text, "the segment ID" is really message content.
+        if (name.Contains(encoding.FieldSeparator) || (text.Length > 3 && text[3] != encoding.FieldSeparator))
+            throw new Hl7ParseException("The 3-character segment ID is not followed by the field separator.");
+        if (text.AsSpan().Count(encoding.FieldSeparator) > Hl7Path.MaxIndex)
+            throw new Hl7ParseException($"The segment has more than {Hl7Path.MaxIndex:N0} fields.");
 
         var segment = new Hl7Segment(name, encoding);
         if (!IsHeaderName(name))
@@ -210,8 +238,4 @@ public sealed class Hl7Segment
             return Parse(name + encoding.FieldSeparator + encoding.EncodingCharacters, encoding);
         return Parse(name, encoding);
     }
-
-    // Segment IDs are structural, not patient data, but stay defensive with anything odd.
-    internal static string SafeName(string name) =>
-        name.All(c => char.IsAsciiLetterOrDigit(c)) ? name : "(invalid segment ID)";
 }

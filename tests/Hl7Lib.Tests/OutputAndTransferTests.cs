@@ -91,7 +91,7 @@ public sealed class TransferTests : IDisposable
         string src = MakeFile("src", "a.hl7");
         File.SetLastWriteTimeUtc(src, new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc));
 
-        var result = await new Hl7FileTransfer().TransferFileAsync(src, Path.Combine(_dir.Path, "dest"), TestContext.Current.CancellationToken);
+        var result = await new Hl7FileTransfer(new() { PreserveTimestamps = true }).TransferFileAsync(src, Path.Combine(_dir.Path, "dest"), TestContext.Current.CancellationToken);
 
         Assert.True(result.Succeeded, result.Error);
         Assert.Equal(64, result.Sha256!.Length);

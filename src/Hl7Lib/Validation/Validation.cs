@@ -56,7 +56,7 @@ public sealed partial class StructuralValidator : IHl7Validator
     private static readonly HashSet<string> KnownVersions =
         ["2.1", "2.2", "2.3", "2.3.1", "2.4", "2.5", "2.5.1", "2.6", "2.7", "2.7.1", "2.8", "2.8.1", "2.8.2", "2.9", "2.9.1"];
 
-    [GeneratedRegex("^[A-Z][A-Z0-9]{2}$")]
+    [GeneratedRegex(@"^[A-Z][A-Z0-9]{2}\z")]
     private static partial Regex SegmentIdRegex();
 
     public ValidationResult Validate(Hl7Message message)
@@ -79,19 +79,21 @@ public sealed partial class StructuralValidator : IHl7Validator
                 Error($"segment {i + 1}", "SEGMENT_ID", "Segment IDs must be 3 upper-case letters or digits, starting with a letter.");
             else if (i > 0 && name == "MSH")
                 Error($"segment {i + 1}", "MSH_REPEATED", "A message can contain only one MSH segment.");
+            else if (Hl7Segment.IsBatchName(name))
+                Error($"segment {i + 1}", "BATCH_SEGMENT", "Batch file segments (FHS, BHS, BTS, FTS) cannot be inside a message.");
         }
 
         var msh = message.Header;
-        if (msh.GetValue(9, 1).Length == 0) Error("MSH-9-1", "REQUIRED", "Message code (MSH-9-1) is required.");
+        if (!msh.HasContent(9, 1)) Error("MSH-9-1", "REQUIRED", "Message code (MSH-9-1) is required.");
         if (msh.GetValue(9, 2).Length == 0 && msh.GetValue(9, 1) != "ACK")
             Warn("MSH-9-2", "RECOMMENDED", "Trigger event (MSH-9-2) is missing.");
-        if (msh.GetValue(10).Length == 0) Error("MSH-10", "REQUIRED", "Message control ID (MSH-10) is required.");
-        if (msh.GetValue(11, 1).Length == 0) Error("MSH-11", "REQUIRED", "Processing ID (MSH-11) is required.");
+        if (!msh.HasContent(10)) Error("MSH-10", "REQUIRED", "Message control ID (MSH-10) is required.");
+        if (!msh.HasContent(11, 1)) Error("MSH-11", "REQUIRED", "Processing ID (MSH-11) is required.");
         if (msh.GetValue(7, 1).Length == 0) Warn("MSH-7", "RECOMMENDED", "Message date/time (MSH-7) is missing.");
         else if (!Hl7DateTime.IsValid(msh.GetValue(7, 1))) Error("MSH-7", "FORMAT", "Message date/time (MSH-7) is not a valid HL7 date/time.");
 
         string version = msh.GetValue(12, 1);
-        if (version.Length == 0) Error("MSH-12", "REQUIRED", "Version ID (MSH-12) is required.");
+        if (!msh.HasContent(12, 1)) Error("MSH-12", "REQUIRED", "Version ID (MSH-12) is required.");
         else if (!KnownVersions.Contains(version)) Warn("MSH-12", "VERSION", "Version ID (MSH-12) is not a known HL7 v2 version.");
 
         return new ValidationResult(issues);
@@ -101,7 +103,7 @@ public sealed partial class StructuralValidator : IHl7Validator
 /// <summary>Checks HL7 DT/DTM/TS values: YYYY[MM[DD[HH[MM[SS[.S[S[S[S]]]]]]]]][+/-ZZZZ].</summary>
 public static partial class Hl7DateTime
 {
-    [GeneratedRegex(@"^(?<y>\d{4})((?<mo>\d{2})((?<d>\d{2})((?<h>\d{2})((?<mi>\d{2})((?<s>\d{2})(\.\d{1,4})?)?)?)?)?)?([+-]\d{4})?$")]
+    [GeneratedRegex(@"^(?<y>[0-9]{4})((?<mo>[0-9]{2})((?<d>[0-9]{2})((?<h>[0-9]{2})((?<mi>[0-9]{2})((?<s>[0-9]{2})(\.[0-9]{1,4})?)?)?)?)?)?([+-][0-9]{4})?\z")]
     private static partial Regex DateTimeRegex();
 
     public static bool IsValid(string? value)

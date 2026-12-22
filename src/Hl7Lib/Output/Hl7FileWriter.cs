@@ -14,7 +14,7 @@ public static class Hl7FileWriter
     {
         ArgumentNullException.ThrowIfNull(message);
         options ??= new();
-        byte[] bytes = options.TextEncoding.GetBytes(message.ToString(options.SegmentTerminator));
+        byte[] bytes = Hl7Charset.Encode(message.ToString(options.SegmentTerminator), options.TextEncoding);
         return SafeFile.WriteAsync(path, options.OverwritePolicy,
             (s, ct) => s.WriteAsync(bytes, ct).AsTask(), cancellationToken, options.Permissions);
     }
@@ -36,23 +36,34 @@ public static class Hl7FileWriter
     }
 }
 
-/// <summary>Reads <c>.hl7</c> files.</summary>
+/// <summary>
+/// Reads <c>.hl7</c> files. Without an explicit encoding, each message is decoded with the character set in its MSH-18
+/// (UTF-8 if it has none); text that does not fit causes an error rather than being replaced.
+/// </summary>
 public static class Hl7FileReader
 {
     /// <summary>Reads every message in a file (one message, several, or a batch file).</summary>
+    /// <exception cref="Hl7ParseException">The file is not valid HL7 or not valid in its character set.</exception>
+    /// <exception cref="IOException">The file is larger than <paramref name="maxBytes"/>, or cannot be read.</exception>
     public static async Task<IReadOnlyList<Hl7Message>> ReadAsync(string path, System.Text.Encoding? encoding = null,
-        CancellationToken cancellationToken = default)
-    {
-        string text = await File.ReadAllTextAsync(path, encoding ?? System.Text.Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-        return Hl7Parser.ParseMany(text);
-    }
+        long maxBytes = Sources.Hl7Source.DefaultMaxInputBytes, CancellationToken cancellationToken = default) =>
+        Hl7Parser.ParseMany(await ReadTextAsync(path, encoding, maxBytes, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Reads a file holding exactly one message.</summary>
+    /// <inheritdoc cref="ReadAsync" path="/exception"/>
     public static async Task<Hl7Message> ReadSingleAsync(string path, System.Text.Encoding? encoding = null,
-        CancellationToken cancellationToken = default)
+        long maxBytes = Sources.Hl7Source.DefaultMaxInputBytes, CancellationToken cancellationToken = default) =>
+        Hl7Parser.Parse(await ReadTextAsync(path, encoding, maxBytes, cancellationToken).ConfigureAwait(false));
+
+    private static async Task<string> ReadTextAsync(string path, System.Text.Encoding? encoding, long maxBytes, CancellationToken ct)
     {
-        string text = await File.ReadAllTextAsync(path, encoding ?? System.Text.Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-        return Hl7Parser.Parse(text);
+        var stream = Sources.SafeRead.Open(path);
+        await using (stream.ConfigureAwait(false))
+        {
+            byte[] bytes = await Sources.SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false)
+                ?? throw new IOException($"The file is larger than the {maxBytes:N0}-byte limit.");
+            return Hl7Charset.Decode(bytes, encoding);
+        }
     }
 }
 
@@ -98,12 +109,15 @@ internal sealed class BatchFileWriter : IAsyncDisposable
         }
     }
 
-    public async Task AppendAsync(string messageText, CancellationToken ct)
+    public Task AppendAsync(string messageText, CancellationToken ct) =>
+        AppendAsync(Hl7Charset.Encode(messageText, _options.TextEncoding), ct);
+
+    public async Task AppendAsync(byte[] message, CancellationToken ct)
     {
         if (_stream is null) throw new InvalidOperationException("StartAsync must be called first.");
         if (_count > 0 && _envelope is null && _options.MessageSeparator.Length > 0)
             await WriteTextAsync(_options.MessageSeparator, ct).ConfigureAwait(false);
-        await WriteTextAsync(messageText, ct).ConfigureAwait(false);
+        await _stream.WriteAsync(message, ct).ConfigureAwait(false);
         _count++;
     }
 
@@ -142,7 +156,7 @@ internal sealed class BatchFileWriter : IAsyncDisposable
     }
 
     private async Task WriteTextAsync(string text, CancellationToken ct) =>
-        await _stream!.WriteAsync(_options.TextEncoding.GetBytes(text), ct).ConfigureAwait(false);
+        await _stream!.WriteAsync(Hl7Charset.Encode(text, _options.TextEncoding), ct).ConfigureAwait(false);
 
     public async ValueTask DisposeAsync()
     {

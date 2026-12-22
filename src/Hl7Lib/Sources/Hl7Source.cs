@@ -27,7 +27,11 @@ public interface IHl7Source
     IAsyncEnumerable<Hl7SourceItem> ReadAsync(CancellationToken cancellationToken = default);
 }
 
-/// <summary>Factory methods for the built-in sources.</summary>
+/// <summary>
+/// Factory methods for the built-in sources. Files and streams are decoded with the encoding you pass or, by default, the
+/// character set each message declares in MSH-18 (UTF-8 if it has none). Input that does not fit is reported as a failed
+/// item rather than read with replacement characters.
+/// </summary>
 public static class Hl7Source
 {
     /// <summary>
@@ -57,7 +61,7 @@ public static class Hl7Source
 
     /// <summary>A single file holding one or more messages.</summary>
     public static IHl7Source FromFile(string path, Encoding? encoding = null, long maxBytes = DefaultMaxInputBytes) =>
-        new DelegateSource(ct => ReadFile(path, encoding, maxBytes, ct));
+        new DelegateSource(ct => ReadFile(path, null, encoding, maxBytes, ct));
 
     /// <summary>
     /// Every matching file in a folder (and optionally its sub-folders), in name order.
@@ -109,11 +113,13 @@ public static class Hl7Source
     private static async IAsyncEnumerable<Hl7SourceItem> ReadStream(Stream stream, string id, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        using var reader = new StreamReader(stream, encoding ?? Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-        string? text = await ReadBoundedAsync(reader, maxBytes, ct).ConfigureAwait(false);
+        string? text = null, error = null;
+        byte[]? bytes = await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
+        if (bytes is null) error = $"The stream is larger than the {maxBytes:N0}-byte limit.";
+        else (text, error) = TryDecode(bytes, encoding);
         if (text is null)
         {
-            yield return new Hl7SourceItem(id, null) { ReadError = $"The stream is larger than the {maxBytes:N0}-byte limit." };
+            yield return new Hl7SourceItem(id, null) { ReadError = error };
             yield break;
         }
         int n = 0;
@@ -121,7 +127,7 @@ public static class Hl7Source
             yield return item;
     }
 
-    private static async IAsyncEnumerable<Hl7SourceItem> ReadFile(string path, Encoding? encoding, long maxBytes,
+    private static async IAsyncEnumerable<Hl7SourceItem> ReadFile(string path, string? root, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
         string name = Path.GetFileName(path);
@@ -129,11 +135,13 @@ public static class Hl7Source
         string? error = null;
         try
         {
-            long length = new FileInfo(path).Length;
-            if (length > maxBytes)
-                error = $"The file is {length:N0} bytes, larger than the {maxBytes:N0}-byte limit.";
-            else
-                text = await File.ReadAllTextAsync(path, encoding ?? Encoding.UTF8, ct).ConfigureAwait(false);
+            var stream = SafeRead.Open(path, root);
+            await using (stream.ConfigureAwait(false))
+            {
+                byte[]? bytes = stream.Length > maxBytes ? null : await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
+                if (bytes is null) error = $"The file is larger than the {maxBytes:N0}-byte limit.";
+                else (text, error) = TryDecode(bytes, encoding);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -167,7 +175,7 @@ public static class Hl7Source
         foreach (string file in files)
         {
             ct.ThrowIfCancellationRequested();
-            await foreach (var item in ReadFile(file, encoding, maxFileBytes, ct).ConfigureAwait(false))
+            await foreach (var item in ReadFile(file, followSymbolicLinks ? null : directory, encoding, maxFileBytes, ct).ConfigureAwait(false))
                 yield return item;
         }
     }
@@ -181,18 +189,17 @@ public static class Hl7Source
         }
     }
 
-    /// <summary>Reads text up to <paramref name="maxChars"/> characters; returns null if there is more.</summary>
-    internal static async Task<string?> ReadBoundedAsync(TextReader reader, long maxChars, CancellationToken ct)
+    /// <summary>Decodes a file's bytes; the error text never quotes the content.</summary>
+    private static (string? Text, string? Error) TryDecode(byte[] bytes, Encoding? encoding)
     {
-        var sb = new StringBuilder();
-        char[] buffer = new char[64 * 1024];
-        int read;
-        while ((read = await reader.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        try
         {
-            if (sb.Length + (long)read > maxChars) return null;
-            sb.Append(buffer, 0, read);
+            return (Hl7Charset.Decode(bytes, encoding), null);
         }
-        return sb.ToString();
+        catch (Hl7ParseException ex)
+        {
+            return (null, ex.Message);
+        }
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>
