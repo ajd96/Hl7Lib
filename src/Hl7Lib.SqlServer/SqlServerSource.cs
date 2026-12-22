@@ -153,11 +153,15 @@ public sealed class SqlServerSource : IHl7Source
     private static async Task<string> ReadIdAsync(SqlDataReader reader, int ordinal, CancellationToken ct) =>
         await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)
             ? string.Empty
-            : FormatId(reader.GetValue(ordinal));
+            : FormatId(reader.GetValue(ordinal), reader.GetDataTypeName(ordinal));
 
-    /// <summary>Text that identifies the row exactly: dates keep full precision, and binary keys become <c>0x0A1B...</c>.</summary>
-    internal static string FormatId(object value) => value switch
+    /// <summary>
+    /// Text that identifies the row exactly: dates keep full precision, and binary keys become <c>0x0A1B...</c>. The older
+    /// <c>datetime</c> types only accept text with up to three decimals, which is all the precision they have.
+    /// </summary>
+    internal static string FormatId(object value, string sqlType) => value switch
     {
+        DateTime date when sqlType is "datetime" or "smalldatetime" => date.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture),
         byte[] bytes => "0x" + Convert.ToHexString(bytes),
         DateTime or DateTimeOffset => ((IFormattable)value).ToString("O", CultureInfo.InvariantCulture),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,

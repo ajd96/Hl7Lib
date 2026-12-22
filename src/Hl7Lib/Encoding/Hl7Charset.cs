@@ -48,6 +48,10 @@ public static class Hl7Charset
     {
         if (FromByteOrderMark(bytes) is { } marked) return GetString(Strict(marked), bytes[marked.Preamble.Length..], marked.WebName);
         if (encoding is not null) return GetString(Strict(encoding), bytes, encoding.WebName);
+
+        // ISO 2022 (e.g. ISO IR87 Japanese) writes other alphabets with 7-bit bytes between escape sequences, so it looks
+        // like ASCII: refuse it here, or names would come out as gibberish without any error.
+        if (HasIso2022Escape(bytes)) throw Iso2022NotSupported();
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
 
         // Decode one message at a time: a batch can mix character sets. CR and LF never appear inside a multi-byte
@@ -205,6 +209,18 @@ public static class Hl7Charset
         return DeclaredIn(Encoding.Latin1.GetString(mshLine));
     }
 
+    /// <summary>ESC followed by a character that selects a character set.</summary>
+    private static bool HasIso2022Escape(ReadOnlySpan<byte> bytes)
+    {
+        int i;
+        while ((i = bytes.IndexOf((byte)0x1B)) >= 0)
+        {
+            bytes = bytes[(i + 1)..];
+            if (bytes.Length > 0 && bytes[0] is >= (byte)'$' and <= (byte)'/') return true;
+        }
+        return false;
+    }
+
     /// <summary>The first character set named in MSH-18 of a header line.</summary>
     private static string DeclaredIn(string mshLine)
     {
@@ -213,8 +229,12 @@ public static class Hl7Charset
         return RawText.Part(RawText.Part(field, mshLine[5], 1), mshLine[4], 1).ToString();
     }
 
+    private static Hl7ParseException Iso2022NotSupported() =>
+        new("The text uses ISO 2022 escape sequences (e.g. ISO IR87), which are not supported by default. Pass the encoding explicitly (e.g. iso-2022-jp) to read this file.");
+
     private static string DecodeChunk(ReadOnlySpan<byte> bytes, string charset)
     {
+        if (HasIso2022Escape(bytes)) throw Iso2022NotSupported();
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
         var encoding = FromName(charset)
             ?? throw new Hl7ParseException("MSH-18 declares a character set that is not supported. Pass the encoding explicitly to read this file.");

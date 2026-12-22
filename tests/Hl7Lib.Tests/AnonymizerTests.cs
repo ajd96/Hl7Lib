@@ -94,16 +94,88 @@ public sealed class AnonymizerTests
     }
 
     [Fact]
-    public void Dates_move_by_the_same_amount_and_keep_precision()
+    public void Clinical_dates_move_by_the_same_amount_and_keep_precision()
     {
         var anonymizer = new Hl7Anonymizer(new() { Key = Key });
         var m = Hl7Message.Parse(anonymizer.Anonymize(Full));
 
         int shift = anonymizer.GetDateShiftDays("12345");
         Assert.InRange(Math.Abs(shift), 1, 365);
-        Assert.Equal(new DateOnly(1980, 1, 1).AddDays(shift).ToString("yyyyMMdd"), m["PID-7"]);
-        Assert.Equal(new DateOnly(2026, 12, 17).AddDays(shift).ToString("yyyyMMdd") + "101500", m["MSH-7"]);
-        Assert.EndsWith("090000", m["OBX-14"]);
+        Assert.Equal(new DateOnly(2026, 12, 16).AddDays(shift).ToString("yyyyMMdd") + "080000", m["OBR-7"]);
+        Assert.Equal(new DateOnly(2026, 12, 16).AddDays(shift).ToString("yyyyMMdd") + "090000", m["OBX-14"]);
+        Assert.EndsWith("101500", m["MSH-7"]);
+    }
+
+    private static int DaysMoved(string real, string output) =>
+        DateOnly.ParseExact(output[..8], "yyyyMMdd").DayNumber - DateOnly.ParseExact(real, "yyyyMMdd").DayNumber;
+
+    [Fact]
+    public void Knowing_when_a_message_was_sent_does_not_reveal_other_dates()
+    {
+        var anonymizer = new Hl7Anonymizer(new() { Key = Key });
+        int sentGivesClinical = 0, clinicalGivesBirth = 0;
+        for (int i = 0; i < 200; i++)
+        {
+            var m = Hl7Message.Parse(anonymizer.Anonymize(
+                $"MSH|^~\\&|A|B|C|D|20261221||ADT^A01|1|P|2.5.1\rEVN||20261221\rPID|1||P{i}||||19800515\rNK1|1|||||||||||||||19800515\rPV1|1|I" + new string('|', 42) + "20261221\r"));
+            int sent = DaysMoved("20261221", m["MSH-7"]), clinical = DaysMoved("20261221", m["PV1-44"]), birth = DaysMoved("19800515", m["PID-7"]);
+
+            Assert.Equal(sent, DaysMoved("20261221", m["EVN-2"]));
+            Assert.Equal(anonymizer.GetDateShiftDays($"P{i}"), clinical);
+            Assert.InRange(clinical - birth, 1, 365); // never born after their own admission; at most a year older
+            Assert.Equal(m["PID-7"], m["NK1-16"]);
+            if (sent == clinical) sentGivesClinical++;
+            if (sent == birth || clinical == birth) clinicalGivesBirth++;
+        }
+        Assert.InRange(sentGivesClinical, 0, 5);  // only by chance (1 in 730)
+        Assert.InRange(clinicalGivesBirth, 0, 5);
+    }
+
+    [Fact]
+    public void The_order_of_a_patients_identifiers_does_not_change_their_dates()
+    {
+        var anonymizer = new Hl7Anonymizer(new() { Key = Key });
+        string Dates(string ids)
+        {
+            var m = Hl7Message.Parse(anonymizer.Anonymize($"MSH|^~\\&|A|B|C|D|20261221||ADT^A01|1|P|2.5.1\rPID|1||{ids}||||19800515||||||||||||||||||||||20261220\r"));
+            return m["MSH-7"] + m["PID-7"] + m["PID-29"];
+        }
+
+        Assert.Equal(Dates("123^^^H^MR~943^^^N^NH"), Dates("943^^^N^NH~123^^^H^MR"));
+        Assert.Equal(Dates("123^^^H^MR"), Dates("\"\"~ 123 ^^^H^MR"));
+        Assert.NotEqual(Dates("123"), Dates("124"));
+    }
+
+    [Theory]
+    [InlineData("OBX|1|CWE|A||19800515", "19800515")]
+    [InlineData("OBX|1|ID|A||9434765919", "9434765919")]
+    [InlineData("OBX|1|NM|A|19800515|5", "19800515")]
+    [InlineData("OBX|1|NM|A|1980-05-15|5", "1980-05-15")]
+    [InlineData("OBX|1|CWE|A||DOB19800515", "19800515")]
+    [InlineData("OBX|1|CWE|A||9434765919^^SCT", "9434765919")] // called SNOMED CT, but not a valid SNOMED CT code
+    [InlineData("OBX|1|CWE|A||X&19800515", "19800515")]
+    [InlineData("PID|9434765919||1", "9434765919")]
+    [InlineData("PID|1||1||||||||||^5551234567", "5551234567")]
+    [InlineData("NK1|1||SPO|||^555-123-4567", "555-123-4567")]
+    [InlineData("PV1|1|I|W^^^19800515", "19800515")]
+    public void Dates_and_patient_numbers_in_code_fields_are_removed(string segment, string secret)
+    {
+        string output = new Hl7Anonymizer(new() { Key = Key }).Anonymize("MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\r" + segment + "\r");
+        Assert.DoesNotContain(secret, output);
+    }
+
+    [Theory]
+    [InlineData("73211009^^SCT")]                              // diabetes mellitus
+    [InlineData("1234^^L^22298006^^SNOMED-CT")]                // heart attack, as the alternate code
+    [InlineData("39720311000001101^^dm+d")]                    // long format, UK drug extension
+    [InlineData("0777-3105-02^^NDC")]
+    [InlineData("21112-8^^LN")]
+    [InlineData("I10^^2.16.840.1.113883.6.90")]
+    [InlineData("A1^^550e8400-e29b-41d4-a716-446655440000")]
+    public void Real_codes_and_coding_systems_are_kept(string code)
+    {
+        var m = Hl7Message.Parse(new Hl7Anonymizer(new() { Key = Key }).Anonymize($"MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\rOBX|1|CWE|{code}||{code}\r"));
+        Assert.Equal([code, code], [m["OBX-3"], m["OBX-5"]]);
     }
 
     [Fact]
@@ -229,7 +301,7 @@ public sealed class AnonymizerTests
         var m = Hl7Message.Parse(anonymizer.Anonymize(
             "MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\rPID|1||P1||||19800101\rOBX|1|DT|A||20260101\rPID|2||P2||||19800101\rOBX|1|DT|A||20260101\r"));
         string Moved(int year, string id) => new DateOnly(year, 1, 1).AddDays(anonymizer.GetDateShiftDays(id)).ToString("yyyyMMdd");
-        Assert.Equal([Moved(1980, "P1"), Moved(1980, "P2")], [m["PID[1]-7"], m["PID[2]-7"]]);
+        Assert.NotEqual(m["PID[1]-7"], m["PID[2]-7"]);
         Assert.Equal([Moved(2026, "P1"), Moved(2026, "P2")], [m["OBX[1]-5"], m["OBX[2]-5"]]);
     }
 

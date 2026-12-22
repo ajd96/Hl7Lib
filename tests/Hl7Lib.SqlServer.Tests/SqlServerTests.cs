@@ -82,6 +82,28 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.DoesNotContain("\n", stored);
     }
 
+    [Theory]
+    [InlineData("datetime", "2026-12-22T01:02:03.127")]
+    [InlineData("smalldatetime", "2026-12-22T01:02:00")]
+    [InlineData("date", "2026-12-22")]
+    [InlineData("datetime2(7)", "2026-12-22T01:02:03.1234567")]
+    [InlineData("datetimeoffset(7)", "2026-12-22T01:02:03.1234567+01:00")]
+    public async Task Date_keys_find_their_row_again(string type, string value)
+    {
+        RequireDatabase();
+        await ExecuteAsync($"ALTER TABLE {_table} ADD DateKey {type} NULL");
+        await InsertAsync(Adt(1));
+        await ExecuteAsync($"UPDATE {_table} SET DateKey = '{value}'");
+        var options = new Hl7ProcessingOptions();
+        options.ResultHandlers.Add(new SqlServerWriteBack(new() { ConnectionString = ConnectionString!, Command = $"UPDATE {_table} SET Status = @status WHERE DateKey = @id" }));
+
+        var result = await new Hl7Pipeline(options).RunAsync(
+            Hl7Source.FromSqlServer(new() { ConnectionString = ConnectionString!, Query = $"SELECT DateKey, MessageText FROM {_table}", IdColumn = "DateKey", ReadAllRowsFirst = true }), Ct);
+
+        Assert.Null(Assert.Single(result.Messages).HandlerError);
+        Assert.Equal("Processed", await ScalarAsync($"SELECT Status FROM {_table}"));
+    }
+
     [Fact]
     public async Task Write_back_that_changes_no_rows_is_reported()
     {

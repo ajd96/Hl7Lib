@@ -472,4 +472,154 @@ public sealed class HardeningTests : IDisposable
         Assert.DoesNotContain("pa55word", JsonSerializer.Serialize(credential) + credential);
         Assert.DoesNotContain(typeof(NetworkShareCredential).GetProperties(), p => p.Name == "Password");
     }
+
+    // ----- Follow-up review: rules -----
+
+    [Theory]
+    [InlineData("ADT^A01", "ADT^A01")]
+    [InlineData("ADT^A01^ADT_A01", "ADT^A01^ADT_A01")]
+    [InlineData("ADT^A01^ADT_A01", "ADT^A01")]
+    [InlineData("adt^a01", "ADT^A01")]
+    [InlineData("ADT^A01", "adt^a01")]
+    [InlineData("ADT^A01", "ADT ^ A01 ")]
+    [InlineData("ADT^*", "ADT^A01")]
+    [InlineData(" ADT ^ A01 ", "ADT^A01")]
+    [InlineData("*^A01", "ADT^A01")]
+    [InlineData("*", "ADT^A01")]
+    public void Rules_run_however_the_message_type_is_written(string ruleType, string messageType)
+    {
+        Hl7RuleSet rules = new Hl7RuleSet().ForMessageType(ruleType).RequireField("PID-3");
+        Assert.False(rules.Validate(Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|2026||{messageType}|1|P|2.5.1\rPID|1\r")).IsValid);
+        Assert.True(rules.Validate(Hl7Message.Parse("MSH|^~\\&|A|B|C|D|2026||ORU^R02|1|P|2.5.1\rPID|1\r")).IsValid || ruleType == "*");
+    }
+
+    [Theory]
+    [InlineData("ADT_A01")]
+    [InlineData("ADT^")]
+    [InlineData("^A01")]
+    [InlineData("ADT^A01^ADT_A01^X")]
+    [InlineData("ADT|A01")]
+    public void Rules_that_could_never_run_are_refused(string ruleType) =>
+        Assert.Throws<ArgumentException>(() => new Hl7RuleSet().ForMessageType(ruleType));
+
+    private sealed class RejectsEverything : IHl7Validator
+    {
+        public ValidationResult Validate(Hl7Message message) => new([new(ValidationSeverity.Error, "message", "MINE", "No.")]);
+    }
+
+    [Fact]
+    public async Task A_custom_validator_and_a_rule_set_both_run()
+    {
+        var options = new Hl7ProcessingOptions();
+        options.Validation.Validator = new RejectsEverything();
+        options.Validation.RuleSet = new Hl7RuleSet().ForAllMessages().RequireField("PID-30");
+
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromString(TestData.Adt(1)), Ct);
+
+        Assert.Equal(["MINE", "REQUIRED"], Assert.Single(result.Messages).Validation!.Issues.Select(i => i.Code));
+    }
+
+    // ----- Follow-up review: delivery -----
+
+    [Theory]
+    [InlineData(OutputMode.FilePerMessage)]
+    [InlineData(OutputMode.SingleFile)]
+    public async Task A_message_the_destination_skipped_is_not_reported_as_succeeded(OutputMode mode)
+    {
+        string existing = Write("dest", mode == OutputMode.SingleFile ? "all.hl7" : "MSG00001.hl7", "older");
+        var seen = new List<Hl7MessageStatus>();
+        var options = new Hl7ProcessingOptions { Output = new() { Mode = mode, Directory = _dir.Sub("out"), SingleFileName = "all.hl7" } };
+        options.Transfer.Destinations.Add(_dir.Sub("dest"));
+        options.Transfer.Destinations.Add(_dir.Sub("other"));
+        options.Transfer.OverwritePolicy = OverwritePolicy.Skip;
+        options.ResultHandlers.Add(new Handler(r => { lock (seen) seen.Add(r.Status); return Task.CompletedTask; }));
+
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromString(TestData.Adt(1)), Ct);
+
+        var message = Assert.Single(result.Messages);
+        Assert.Equal((Hl7MessageStatus.Skipped, Hl7ProcessingStage.Transfer), (message.Status, message.Stage));
+        Assert.Contains("already exists", message.Error);
+        Assert.Equal([Hl7MessageStatus.Skipped], seen);
+        Assert.Equal("older", await File.ReadAllTextAsync(existing, Ct));
+    }
+
+    // ----- Follow-up review: audit log -----
+
+    private static readonly Hl7AuditEvent AnEvent = new() { Type = Hl7AuditEventType.RunStarted };
+
+    [Fact]
+    public void An_audit_file_that_cannot_be_opened_does_not_lose_events()
+    {
+        // A folder with the file's name gives the same error as a file owned by another account.
+        Directory.CreateDirectory(Path.Combine(_dir.Path, $"audit-{AnEvent.Timestamp.UtcDateTime:yyyyMMdd}.jsonl"));
+
+        using (var sink = new JsonLinesAuditSink(_dir.Path)) sink.Write(AnEvent);
+
+        Assert.Single(File.ReadAllLines(Assert.Single(_dir.Files(pattern: "audit-*_2.jsonl"))));
+    }
+
+    [Fact]
+    public void A_line_cut_short_by_a_crash_does_not_spoil_the_next()
+    {
+        using (var sink = new JsonLinesAuditSink(_dir.Path)) sink.Write(AnEvent);
+        string file = Assert.Single(_dir.Files());
+        File.AppendAllText(file, "{\"timestamp\":\"20");
+
+        for (int i = 0; i < 2; i++)
+        {
+            using var sink = new JsonLinesAuditSink(_dir.Path);
+            sink.Write(AnEvent);
+        }
+
+        string[] lines = File.ReadAllLines(file);
+        Assert.Equal(4, lines.Length);
+        foreach (int i in (int[])[0, 2, 3]) JsonDocument.Parse(lines[i]).Dispose();
+    }
+
+    // ----- Follow-up review: memory -----
+
+    [Fact]
+    public async Task Single_file_runs_do_not_keep_messages_in_memory_for_handlers_or_audit()
+    {
+        const int count = 300;
+        var alive = new List<WeakReference>();
+        int stillAlive = -1;
+        var ids = new List<string>();
+        var audit = new ListSink();
+        var options = new Hl7ProcessingOptions
+        {
+            RetainMessages = false,
+            Audit = audit,
+            MaxDegreeOfParallelism = 4,
+            Output = new() { Mode = OutputMode.SingleFile, Directory = _dir.Sub("out") },
+        };
+        options.ResultHandlers.Add(new MessageHandler(m => { lock (ids) ids.Add($"{m!.ControlId}:{m["PID-5"]}"); }));
+
+        IEnumerable<string> Messages()
+        {
+            for (int i = 1; i <= count; i++) yield return TestData.Adt(i);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            lock (alive) stillAlive = alive.Count(a => a.IsAlive);
+        }
+
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromStrings(Messages()),
+            m => { m["PID-5"] = "ZOË王"; lock (alive) alive.Add(new WeakReference(m)); }, Ct);
+
+        Assert.Equal(count, result.SucceededCount);
+        Assert.InRange(stillAlive, 0, 50);
+        Assert.Equal(Enumerable.Range(1, count).Select(i => $"MSG{i:D5}:ZOË王"), ids.Order());
+        Assert.Equal(count, audit.Events.Count(e => e is { Type: Hl7AuditEventType.MessageProcessed, ControlId.Length: 8, MessageType: "ADT^A01" }));
+        Assert.Equal([result.SingleFile], _dir.Files("out")); // no temporary file left
+    }
+
+    private sealed class MessageHandler(Action<Hl7Message?> action) : IHl7ResultHandler
+    {
+        public ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken)
+        {
+            action(message);
+            return ValueTask.CompletedTask;
+        }
+    }
 }

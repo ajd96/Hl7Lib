@@ -146,7 +146,7 @@ public sealed class CallbackAuditSink(Action<Hl7AuditEvent> callback) : IHl7Audi
 /// <summary>
 /// Appends events as JSON Lines (one JSON object per line) to <c>audit-yyyyMMdd.jsonl</c> files in a folder,
 /// one file per UTC day. Only one writer can use a file: when several processes or sinks share the folder, the others
-/// write <c>audit-yyyyMMdd_2.jsonl</c>, <c>_3</c>... so read <c>audit-*.jsonl</c> to get everything. Lines are only ever appended, and each is flushed to the operating system before
+/// write <c>audit-yyyyMMdd_2.jsonl</c>, <c>_3</c>... (as does an account that may not write to the first account's file), so read <c>audit-*.jsonl</c> to get everything. Lines are only ever appended, and each is flushed to the operating system before
 /// <see cref="Write"/> returns. On Linux/macOS new files are 0640 by default. Thread-safe.
 /// </summary>
 /// <remarks>
@@ -219,14 +219,32 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             string path = Path.Combine(_directory, n == 1 ? $"audit-{day:yyyyMMdd}.jsonl" : $"audit-{day:yyyyMMdd}_{n}.jsonl");
             try
             {
+                bool cutShort = EndsMidLine(path); // a crash or power cut can leave half a line: do not add to it
                 _stream = new FileStream(path, options);
                 _day = day;
+                _lineCutShort = cutShort;
                 return _stream;
             }
-            catch (IOException) when (n < MaxWriters && File.Exists(path))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && n < MaxWriters && Path.Exists(path))
             {
-                // Another writer has this file: try the next one.
+                // Another writer has this file, or it belongs to another account: try the next one.
             }
+        }
+    }
+
+    private static bool EndsMidLine(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (file.Length == 0) return false;
+            file.Seek(-1, SeekOrigin.End);
+            return file.ReadByte() != '\n';
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false; // append-only rights: it cannot be checked
         }
     }
 

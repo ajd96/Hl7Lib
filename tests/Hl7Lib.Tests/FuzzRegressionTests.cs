@@ -193,6 +193,58 @@ public class FuzzRegressionTests
         Assert.Equal("Invalid", Statuses(await Run(bytes)));
     }
 
+    [Fact]
+    public async Task ISO_2022_text_is_still_refused_when_a_file_is_read_message_by_message()
+    {
+        string japanese = TestData.Adt(2).Replace("TEST2", "\u001B$B;3ED\u001B(B", StringComparison.Ordinal);
+
+        Assert.Equal("MSG00001 Invalid MSG00003", Statuses(await Run(Encoding.ASCII.GetBytes(TestData.Adt(1) + japanese + TestData.Adt(3)))));
+    }
+
+    // ----- Anonymiser time ----------------------------------------------------------------------------
+
+    private static Hl7Message WithIds(IEnumerable<string> ids) => Hl7Message.Parse(TestData.Adt(1).Replace("10001^^^HOSP^MR", string.Join('~', ids), StringComparison.Ordinal));
+
+    [Fact]
+    public void The_anonymiser_limits_the_different_identifiers_in_a_message()
+    {
+        var anonymizer = new Anonymization.Hl7Anonymizer();
+
+        Assert.Throws<Hl7Exception>(() => anonymizer.Anonymize(WithIds(Enumerable.Range(0, 30_000).Select(i => $"{i}")), Ct));
+
+        // Repeats cost nothing, and all get the same pseudonym.
+        var repeated = WithIds(Enumerable.Repeat("12345", 30_000));
+        anonymizer.Anonymize(repeated, Ct);
+        string pseudonym = Assert.Single(repeated.GetRawValue("PID-3").Split('~').Distinct());
+        Assert.NotEqual("12345", pseudonym);
+    }
+
+    [Fact]
+    public void Anonymised_values_that_contain_a_delimiter_are_escaped()
+    {
+        // '@' separates fields and '.' components, so emails, decimals and fractions of a second need escaping.
+        string text = "MSH@.~\\&@A@B@C@D@20260101@@ADT.A01@1@P@2\rPID@1@@1@@@@20260101101500\\S\\12@@@@@@joe\\F\\home\rOBX@1@NM@X@@1\\S\\5\r";
+        var m = Hl7Message.Parse(text);
+
+        new Anonymization.Hl7Anonymizer().Anonymize(m, Ct);
+
+        Assert.EndsWith("@example.invalid", m["PID-13-1"]);
+        Assert.Equal("1.5", m["OBX-5"]);
+        Assert.EndsWith("101500.12", m["PID-7"]);
+        Assert.Equal(m.ToString(), m.Clone().ToString());
+    }
+
+    [Fact]
+    public void Anonymising_can_be_cancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+#pragma warning disable xUnit1051 // this test needs its own token
+        Assert.Throws<OperationCanceledException>(() => new Anonymization.Hl7Anonymizer().Anonymize(Hl7Message.Parse(TestData.AdtA01), cts.Token));
+#pragma warning restore xUnit1051
+    }
+
     // ----- Smaller points -----------------------------------------------------------------------------
 
     [Fact]
