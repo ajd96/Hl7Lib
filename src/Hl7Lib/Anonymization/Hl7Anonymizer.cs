@@ -482,13 +482,13 @@ public sealed partial class Hl7Anonymizer
 
             (AnonymizeAction.Name, 1) => Pick(Surnames, "surname", value),
             (AnonymizeAction.Name, 2) => Pick(GivenNames, "given", value),
-            (AnonymizeAction.Name, 5) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
+            (AnonymizeAction.Name, 5) => KeepTitle(value, e),
             (AnonymizeAction.Name, 7) => KeepCode(3),
 
             (AnonymizeAction.Staff, 1) => e.Escape(pseudonyms.For("id", value)),
             (AnonymizeAction.Staff, 2) => Pick(Surnames, "surname", value),
             (AnonymizeAction.Staff, 3) => Pick(GivenNames, "given", value),
-            (AnonymizeAction.Staff, 6) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
+            (AnonymizeAction.Staff, 6) => KeepTitle(value, e),
             (AnonymizeAction.Staff, 9 or 13) => KeepCode(),
             (AnonymizeAction.Staff, 10) => KeepCode(3),
 
@@ -509,6 +509,10 @@ public sealed partial class Hl7Anonymizer
             _ => null,
         };
     }
+
+    /// <summary>A title such as MR or DR. Written again from the trimmed text: trimming can hide a character that may not be written raw.</summary>
+    private static string? KeepTitle(string value, Hl7Encoding e) =>
+        Titles.Contains(value.Trim().TrimEnd('.')) ? e.Escape(value.Trim()) : null;
 
     /// <summary>The pseudonyms of one message. A repeated value is worked out once.</summary>
     private sealed class Pseudonyms(byte[] key, CancellationToken cancellationToken)

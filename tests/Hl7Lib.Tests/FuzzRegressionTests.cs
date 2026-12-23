@@ -274,6 +274,23 @@ public class FuzzRegressionTests
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), $"Took {clock.Elapsed}."); // it took minutes when each one hashed the whole message
     }
 
+    [Theory]
+    [InlineData("MR", "MR")]
+    [InlineData("Dr.", "Dr.")]
+    [InlineData("MR\u000B", "MR")]
+    [InlineData("MR\u001C", "")]
+    [InlineData("SMITH\u000B", "")]
+    public void A_title_next_to_a_framing_character_does_not_stop_the_anonymiser(string title, string expected)
+    {
+        // Followed by another field, as framing characters at the end of a segment are dropped when it is read.
+        var m = Hl7Message.Parse(TestData.Adt(1) + $"PID|1||1||DOE^JANE^^^{title}||19800101\rPV1|1|I|||||1^DOE^JANE^^^{title}|X\r");
+
+        new Anonymization.Hl7Anonymizer().Anonymize(m, Ct);
+
+        Assert.Equal(expected, m.Segments[^2].GetValue(5, 5));
+        Assert.Equal(expected, m.Segments[^1].GetValue(7, 6));
+    }
+
     [Fact]
     public void Anonymising_can_be_cancelled()
     {
