@@ -15,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 375 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 385 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -179,7 +179,7 @@ Files, streams and `varbinary` columns are decoded with the character set in eac
 ISO 8859-1 to 8859-9 and 8859-15, GB 18030, Big5, KS X 1001 and Windows-1252. Without one, UTF-8 is assumed.
 
 - Conversions are strict. Text that doesn't fit is reported as a failed message; characters are never replaced with `?` or `�`, which would corrupt names.
-- Japanese text using ISO 2022 escape sequences (`ISO IR87`) is reported as failed unless you pass the encoding, e.g. `iso-2022-jp`, for reading and as `TextEncoding` for writing.
+- Japanese text using ISO 2022 escape sequences (`ISO IR87`) is reported as failed unless you pass the encoding, e.g. `iso-2022-jp`, for reading and as `TextEncoding` for writing. A message holding such sequences fails to write without `TextEncoding`, because the file could not be read back. An ESC character in a value you set is written as `\X1B\`, and reads back like that.
 - If a sender uses Latin-1 but leaves MSH-18 empty, pass the encoding: `Hl7Source.FromFolder(path, encoding: Encoding.Latin1)`.
 - To convert messages, set MSH-18 in your change, e.g. `msg["MSH-18"] = "UNICODE UTF-8"`. Output follows it.
 

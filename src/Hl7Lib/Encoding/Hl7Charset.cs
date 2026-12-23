@@ -164,6 +164,9 @@ public static class Hl7Charset
         string name = encoding?.WebName ?? string.Empty;
         if (encoding is null)
         {
+            // Reading would refuse it, so do not write it as if all were well.
+            if (HasIso2022Escape(messageText))
+                throw new Hl7Exception("The message has ISO 2022 escape sequences (the ESC character), which cannot be read back by default. Set TextEncoding to write it (e.g. iso-2022-jp).");
             if (Ascii.IsValid(messageText)) return Encoding.ASCII.GetBytes(messageText);
             int end = messageText.AsSpan().IndexOfAny('\r', '\n');
             name = messageText.StartsWith("MSH", StringComparison.Ordinal) ? DeclaredIn(end < 0 ? messageText : messageText[..end]) : string.Empty;
@@ -209,6 +212,9 @@ public static class Hl7Charset
         return DeclaredIn(Encoding.Latin1.GetString(mshLine));
     }
 
+    /// <summary>Starts an ISO 2022 sequence, which switches character set in the middle of a text.</summary>
+    internal const char Esc = '\x1B';
+
     /// <summary>ESC followed by a character that selects a character set.</summary>
     private static bool HasIso2022Escape(ReadOnlySpan<byte> bytes)
     {
@@ -227,6 +233,17 @@ public static class Hl7Charset
         if (mshLine.Length < 8) return string.Empty;
         var field = RawText.Part(mshLine, mshLine[3], 18); // MSH-1 is the separator itself, so MSH-18 is the 18th part
         return RawText.Part(RawText.Part(field, mshLine[5], 1), mshLine[4], 1).ToString();
+    }
+
+    private static bool HasIso2022Escape(ReadOnlySpan<char> text)
+    {
+        int i;
+        while ((i = text.IndexOf(Esc)) >= 0)
+        {
+            text = text[(i + 1)..];
+            if (text.Length > 0 && text[0] is >= '$' and <= '/') return true;
+        }
+        return false;
     }
 
     private static Hl7ParseException Iso2022NotSupported() =>

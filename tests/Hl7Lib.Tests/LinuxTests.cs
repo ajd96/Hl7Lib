@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
+using System.Text.Json;
 using Hl7Lib.Audit;
 using Hl7Lib.Output;
 using Hl7Lib.Processing;
@@ -135,6 +136,50 @@ public sealed class LinuxTests : IDisposable
         string[] files = _dir.Files("audit");
         Assert.Equal(2, files.Length);
         Assert.All(files, f => Assert.Equal(20, File.ReadAllLines(f).Length));
+    }
+
+    [Fact]
+    public void Lines_added_between_opening_and_locking_an_audit_log_are_kept()
+    {
+        // On a mounted share a log can be opened while another writer still has it. That writer's last lines come after.
+        string file = Write("audit", "audit-20261223.jsonl", "one\n");
+        using (var log = JsonLinesAuditSink.OpenToShare(file, new FileStreamOptions()))
+        {
+            using (var other = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) other.Write("two\n"u8);
+
+            Assert.False(JsonLinesAuditSink.LockAndGoToEnd(log));
+            log.Write("three\n"u8);
+        }
+        Assert.Equal(["one", "two", "three"], File.ReadAllLines(file));
+    }
+
+    /// <summary>Several writers keep opening and closing logs in one folder.</summary>
+    [Fact]
+    public async Task Audit_writers_that_come_and_go_lose_nothing()
+    {
+        string folder = _dir.Sub("audit");
+        var time = TimeSpan.FromSeconds(1);
+        var clock = Stopwatch.StartNew();
+        var written = await Task.WhenAll(Enumerable.Range(0, 3).Select(writer => Task.Run(() =>
+        {
+            var ids = new List<string>();
+            while (clock.Elapsed < time)
+            {
+                using (var sink = new JsonLinesAuditSink(folder))
+                {
+                    for (int i = 0; i < 2; i++)
+                    {
+                        ids.Add($"{writer}-{ids.Count}");
+                        sink.Write(Event with { SourceId = ids[^1] });
+                    }
+                }
+                Thread.Sleep(Random.Shared.Next(5));
+            }
+            return ids;
+        }, Ct)));
+        var found = Directory.GetFiles(folder).SelectMany(File.ReadAllLines)
+            .Select(line => JsonElement.Parse(line).GetProperty("sourceId").GetString()!);
+        Assert.Equal(written.SelectMany(w => w).Order(StringComparer.Ordinal), found.Order(StringComparer.Ordinal));
     }
 
     [Fact]

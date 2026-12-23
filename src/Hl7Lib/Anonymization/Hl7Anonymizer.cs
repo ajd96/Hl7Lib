@@ -332,7 +332,8 @@ public sealed partial class Hl7Anonymizer
         var pseudonyms = new Pseudonyms(_key, cancellationToken);
 
         // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
-        string fallback = message.ToString();
+        // The offsets for "nobody" take the whole text, so they are worked out once, however many PID segments need them.
+        var fallback = new Lazy<Shifts>(() => ShiftsFor("message\u001f" + message));
         var shifts = message.Segments.Where(s => s.Name.Equals("PID", StringComparison.OrdinalIgnoreCase)).Select(s => ShiftFor(s, fallback)).ToList();
         var shift = shifts.Count > 0 ? shifts[0] : ShiftFor(null, fallback);
 
@@ -384,7 +385,7 @@ public sealed partial class Hl7Anonymizer
         return new(clinical, Offset("sent-shift", id), birth);
     }
 
-    private Shifts ShiftFor(Hl7Segment? pid, string wholeMessage)
+    private Shifts ShiftFor(Hl7Segment? pid, Lazy<Shifts> fallback)
     {
         foreach (int field in (int[])[3, 2, 18, 19])
         {
@@ -395,7 +396,7 @@ public sealed partial class Hl7Anonymizer
                 .Min(StringComparer.Ordinal);
             if (id is not null) return ShiftsFor(id);
         }
-        return ShiftsFor("message\u001f" + wholeMessage); // nobody to stay consistent with: offsets for this message alone
+        return fallback.Value; // nobody to stay consistent with: offsets for this message alone
     }
 
     private void AnonymizeSegment(Hl7Segment segment, Dictionary<int, AnonymizeAction> rules, Shifts shift, Pseudonyms pseudonyms)
@@ -481,13 +482,13 @@ public sealed partial class Hl7Anonymizer
 
             (AnonymizeAction.Name, 1) => Pick(Surnames, "surname", value),
             (AnonymizeAction.Name, 2) => Pick(GivenNames, "given", value),
-            (AnonymizeAction.Name, 5) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
+            (AnonymizeAction.Name, 5) => KeepTitle(value, e),
             (AnonymizeAction.Name, 7) => KeepCode(3),
 
             (AnonymizeAction.Staff, 1) => e.Escape(pseudonyms.For("id", value)),
             (AnonymizeAction.Staff, 2) => Pick(Surnames, "surname", value),
             (AnonymizeAction.Staff, 3) => Pick(GivenNames, "given", value),
-            (AnonymizeAction.Staff, 6) => Titles.Contains(value.Trim().TrimEnd('.')) ? raw : null,
+            (AnonymizeAction.Staff, 6) => KeepTitle(value, e),
             (AnonymizeAction.Staff, 9 or 13) => KeepCode(),
             (AnonymizeAction.Staff, 10) => KeepCode(3),
 
@@ -508,6 +509,10 @@ public sealed partial class Hl7Anonymizer
             _ => null,
         };
     }
+
+    /// <summary>A title such as MR or DR. Written again from the trimmed text: trimming can hide a character that may not be written raw.</summary>
+    private static string? KeepTitle(string value, Hl7Encoding e) =>
+        Titles.Contains(value.Trim().TrimEnd('.')) ? e.Escape(value.Trim()) : null;
 
     /// <summary>The pseudonyms of one message. A repeated value is worked out once.</summary>
     private sealed class Pseudonyms(byte[] key, CancellationToken cancellationToken)

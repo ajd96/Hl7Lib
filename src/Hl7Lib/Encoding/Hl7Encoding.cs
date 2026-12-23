@@ -65,7 +65,10 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         return new Hl7Encoding(field, enc[0], enc[1], enc[2], enc[3], enc.Length == 5 ? enc[4] : null);
     }
 
-    /// <summary>Escapes delimiter characters, line breaks and MLLP framing characters in plain text so it can be stored in a message.</summary>
+    /// <summary>
+    /// Escapes delimiter characters, line breaks, MLLP framing characters and ESC in plain text so it can be stored in a
+    /// message. ESC becomes <c>\X1B\</c>, which <see cref="Unescape"/> leaves as it is, for safety.
+    /// </summary>
     public string Escape(string? value)
     {
         if (string.IsNullOrEmpty(value)) return string.Empty;
@@ -84,6 +87,7 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
             else if (c == '\n') Append(sb, "X0A");
             else if (c == Hl7Parser.MllpStart) Append(sb, "X0B");
             else if (c == Hl7Parser.MllpEnd) Append(sb, "X1C");
+            else if (c == Hl7Charset.Esc) Append(sb, "X1B");
             else sb.Append(c);
         }
         return sb.ToString();
@@ -145,7 +149,7 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         {
             if (c == EscapeCharacter || c == FieldSeparator || c == ComponentSeparator ||
                 c == SubComponentSeparator || c == RepetitionSeparator || c == TruncationCharacter ||
-                c is '\r' or '\n' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd)
+                c is '\r' or '\n' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd or Hl7Charset.Esc)
                 return true;
         }
         return false;
