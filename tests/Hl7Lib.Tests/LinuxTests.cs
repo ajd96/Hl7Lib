@@ -527,7 +527,9 @@ public sealed class LinuxTests : IDisposable
         }
         finally
         {
-            await RunAsync("rm", "-rf", root);
+            // Alpine's rm cannot delete folders this deep either, so take one level out at a time.
+            string shorten = $"cd \"$1\" && while [ -d {step}/{step} ]; do mv {step}/{step} next && rmdir {step} && mv next {step} || exit 1; done; rm -rf {step}";
+            Assert.Equal(0, (await RunAsync("sh", "-c", shorten, "sh", root)).ExitCode);
         }
     }
 
