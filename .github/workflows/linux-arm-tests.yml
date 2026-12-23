@@ -1,0 +1,86 @@
+# Runs every test on GitHub's free standard Linux ARM machine. Started by hand only:
+# Actions > Linux ARM tests > Run workflow. Free only while the repository is public.
+name: Linux ARM tests
+
+on:
+  workflow_dispatch:
+  push: # TEMPORARY
+    branches: [claude/project-thread-eao7bk]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the .NET 11 SDK from Microsoft's image
+        run: |
+          id=$(docker create mcr.microsoft.com/dotnet/sdk:11.0)
+          sudo docker cp -q "$id:/usr/share/dotnet" /opt/dotnet11
+          docker rm "$id" >/dev/null
+          echo /opt/dotnet11 >> "$GITHUB_PATH"
+          echo DOTNET_ROOT=/opt/dotnet11 >> "$GITHUB_ENV"
+          /opt/dotnet11/dotnet --info | head -20
+
+      # Microsoft has no SQL Server for ARM. Azure SQL Edge, retired but with the same database engine, stands in for it here.
+      - name: Start a test database
+        run: |
+          key="Aa1$(openssl rand -hex 20)"
+          echo "::add-mask::$key"
+          docker run -d --name sql --network host --cap-add SYS_PTRACE -e ACCEPT_EULA=1 -e MSSQL_SA_PASSWORD="$key" mcr.microsoft.com/azure-sql-edge:latest
+          echo "HL7LIB_SQL_CONNECTION=Server=127.0.0.1,1433;User Id=sa;Password=$key;Encrypt=true;TrustServerCertificate=true;Connect Timeout=60" >> "$GITHUB_ENV"
+          for i in $(seq 60); do docker logs sql 2>&1 | grep -q 'SQL Server is now ready for client connections' && exit 0; sleep 2; done
+          docker logs sql; exit 1
+
+      - name: Release check, including all tests, as an ordinary user
+        run: ./build/release-check.sh
+
+      - name: Other distributions, as root and as an ordinary user
+        if: ${{ !cancelled() }}
+        run: ./build/linux-distros.sh
+
+      # A share served and mounted by this machine, with throwaway accounts and a random password.
+      - name: Network share tests, as root and as an ordinary user
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba cifs-utils "linux-modules-extra-$(uname -r)" >/dev/null
+          sudo modprobe cifs
+          key=$(openssl rand -hex 20); echo "::add-mask::$key"
+          folder=$RUNNER_TEMP/share; mkdir -p "$folder"; chmod a+x "$HOME" "$RUNNER_TEMP"
+          for u in hl7share hl7other; do sudo useradd -M "$u"; printf '%s\n%s\n' "$key" "$key" | sudo smbpasswd -s -a "$u" >/dev/null; done
+          sudo tee /etc/samba/smb.conf >/dev/null <<EOF
+          [global]
+          server role = standalone server
+          map to guest = never
+          smb encrypt = required
+          [hl7test]
+          path = $folder
+          valid users = hl7share hl7other
+          read list = hl7other
+          write list = hl7share
+          force user = $(id -un)
+          create mask = 0644
+          EOF
+          sudo systemctl restart smbd
+          sudo mkdir -p /mnt/rw /mnt/ro
+          tests="$PWD/tests/Hl7Lib.Tests/bin/Release/net11.0/Hl7Lib.Tests.dll"
+          export HL7LIB_MOUNT_PATH=/mnt/rw HL7LIB_MOUNT_READONLY_PATH=/mnt/ro HL7LIB_MOUNT_FOLDER=$folder
+          run() { # mount options, then the command to run the tests with
+            sudo mount -t cifs //127.0.0.1/hl7test /mnt/rw -o "seal,vers=3.1.1$1,username=hl7share,password=$key"
+            sudo mount -t cifs //127.0.0.1/hl7test /mnt/ro -o "seal,vers=3.1.1$1,username=hl7other,password=$key"
+            "${@:2}" /opt/dotnet11/dotnet "$tests" -class Hl7Lib.Tests.LinuxShareTests -noColor
+            sudo umount /mnt/rw /mnt/ro; sudo rm -rf /tmp/hl7lib-tests
+          }
+          run "" sudo -E
+          run ",uid=$(id -u),gid=$(id -g),file_mode=0640,dir_mode=0750" env

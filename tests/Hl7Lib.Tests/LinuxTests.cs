@@ -100,9 +100,16 @@ public sealed class LinuxTests : IDisposable
         string? file = await Hl7FileWriter.WriteAsync(Hl7Message.Parse(TestData.AdtA01), Path.Combine(folder, "a.hl7"), cancellationToken: Ct);
         string open = Write("open", "open.txt");
 
-        string[] asNobody = ["--reuid=65534", "--regid=65534", "--clear-groups", "cat"];
-        Assert.Equal(0, (await RunAsync("setpriv", [.. asNobody, open])).ExitCode);
-        Assert.NotEqual(0, (await RunAsync("setpriv", [.. asNobody, file!])).ExitCode);
+        // Alpine's own setpriv cannot switch account, but its su can without asking for a password.
+        const string readAsNobody = """
+            as_nobody='setpriv --reuid=65534 --regid=65534 --clear-groups'
+            if $as_nobody true 2>/dev/null; then exec $as_nobody cat "$1"; fi
+            exec su -s /bin/sh nobody -c 'cat "$1"' sh "$1"
+            """;
+        int exitCode = (await RunAsync("sh", "-c", readAsNobody, "sh", open)).ExitCode;
+        Assert.SkipWhen(exitCode == 127, "Needs setpriv or su."); // 127: command not found
+        Assert.Equal(0, exitCode);
+        Assert.NotEqual(0, (await RunAsync("sh", "-c", readAsNobody, "sh", file!)).ExitCode);
     }
 
     // ----- Audit log locking -----
@@ -350,7 +357,7 @@ public sealed class LinuxTests : IDisposable
     public async Task A_file_name_that_is_not_utf8_fails_alone()
     {
         Write("in", "good.hl7", TestData.Adt(1));
-        var made = await RunAsync("bash", "-c", "printf 'MSH|' > \"$1\"/$'bad\\xff.hl7'", "bash", _dir.Sub("in"));
+        var made = await RunAsync("sh", "-c", "printf 'MSH|' > \"$1/$(printf 'bad\\377.hl7')\"", "sh", _dir.Sub("in"));
         Assert.Equal(0, made.ExitCode);
 
         var result = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in")), Ct);
