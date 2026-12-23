@@ -4,9 +4,6 @@ name: Windows tests
 
 on:
   workflow_dispatch:
-  # TEMPORARY, removed before merging: lets the first runs happen before this file is on main.
-  push:
-    branches: [claude/project-thread-woil3b]
 
 permissions:
   contents: read
@@ -69,27 +66,6 @@ jobs:
           HL7LIB_SHARE_OTHER_USER=$env:COMPUTERNAME\hl7other
           HL7LIB_SHARE_KEY=$key
           "@ >> $env:GITHUB_ENV
-
-      - name: Share details (temporary)
-        run: |
-          Add-Type -Namespace W -Name N -MemberDefinition @'
-          [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct R { public int a, b, c, d; public string l, r, m, p; }
-          [DllImport("mpr.dll", CharSet = CharSet.Unicode)] public static extern int WNetAddConnection2W(ref R n, string p, string u, int f);
-          [DllImport("mpr.dll", CharSet = CharSet.Unicode)] public static extern int WNetCancelConnection2W(string n, int f, bool force);
-          public static int Add(string s, string k, string u) { var r = new R { b = 1, r = s }; return WNetAddConnection2W(ref r, k, u, 0); }
-          '@
-          function Conns { Get-SmbConnection | Select-Object ServerName, ShareName, UserName, Credential, NumOpens | Format-Table -AutoSize | Out-String }
-          $u = $env:HL7LIB_SHARE_USER; $o = $env:HL7LIB_SHARE_OTHER_USER; $k = $env:HL7LIB_SHARE_KEY
-          Get-SmbShareAccess hl7test | Format-Table | Out-String
-          function Fresh($t) { Restart-Service LanmanWorkstation -Force -WarningAction SilentlyContinue; Start-Sleep 1; "--- $t" }
-          $s = '\\localhost\hl7test'
-          Fresh 'connect, look, cancel with force'
-          "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; "cancel $([W.N]::WNetCancelConnection2W($s, 0, $true))"; "after $([IO.Directory]::Exists($s))"
-          Fresh 'connect, look, cancel, then the other account'
-          "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))"
-          0..5 | % { "other after $($_ * 4)s: $([W.N]::Add($s, $k, $o))"; Start-Sleep 4 }
-          Fresh 'done'
-          exit 0
 
       - name: Release check, including all tests
         run: |

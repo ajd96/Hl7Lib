@@ -48,7 +48,7 @@ dotnet test --project tests/Hl7Lib.SqlServer.Tests
 
 Before a release, run the release check. It restores from the lock files only, builds in Release, fails on any
 known-vulnerable package, runs every test, scans for committed secrets and writes a CycloneDX SBOM (software bill
-of materials) per package to `artifacts/sbom/`. It runs locally; nothing runs on GitHub.
+of materials) per package to `artifacts/sbom/`. It runs locally.
 
 ```bash
 ./build/release-check.sh
@@ -57,6 +57,10 @@ of materials) per package to `artifacts/sbom/`. It runs locally; nothing runs on
 ```powershell
 ./build/release-check.ps1
 ```
+
+To test on Windows without a Windows computer, start the **Windows tests** workflow by hand from the repository's
+Actions tab. It runs the release check on Windows Server 2025 and 2022, with SQL Server LocalDB and a test share, on
+GitHub's standard machines (free while the repository is public). Nothing else runs on GitHub.
 
 ## How it fits together
 
@@ -504,5 +508,5 @@ and commit the changed lock files.
 - **No network transport (MLLP):** this library works with messages and files, not live connections.
 - **No full HL7 conformance checking:** there are no per-version message structures or code tables. Use `IHl7Validator` to plug one in.
 - **Shares on macOS and Linux** must be mounted by the OS before use.
-- **Tested on Linux only:** the tests have not been run on Windows or macOS, where opening files, audit file locking and folder permissions use different system calls. Run them there before production use.
-- **Windows share login not tested here:** `NetworkShareConnection` calls the Windows API and was compiled and analysed, but couldn't be run on the Linux build machine. Test it on your Windows servers before production use.
+- **Not tested on macOS**, where opening files, audit file locking and folder permissions use different system calls. Run the tests there before production use.
+- **Windows shares are tested on one computer only:** signing in to a share, copying and moving were tested with a share and local accounts on the same machine. Test copying between two servers, and signing in with a domain account, on your own Windows servers before production use.
