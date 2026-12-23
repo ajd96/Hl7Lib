@@ -4,8 +4,6 @@ name: Linux ARM tests
 
 on:
   workflow_dispatch:
-  push: # TEMPORARY
-    branches: [claude/project-thread-eao7bk]
 
 permissions:
   contents: read
