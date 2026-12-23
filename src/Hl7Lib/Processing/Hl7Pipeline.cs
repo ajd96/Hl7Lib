@@ -544,9 +544,9 @@ public sealed class Hl7Pipeline
                 }
 
                 // The report lists locations and rule codes only, never field values.
-                string report = $"Source: {item.Id}{Environment.NewLine}Stage: {result.Stage}{Environment.NewLine}{validation}{Environment.NewLine}";
+                string report = $"Source: {Hl7SourceItem.OneLine(item.Id)}{Environment.NewLine}Stage: {result.Stage}{Environment.NewLine}{validation}{Environment.NewLine}";
                 byte[] reportBytes = Encoding.UTF8.GetBytes(report);
-                string reportPath = written is null ? Path.Combine(dir, name + ".errors.txt") : Path.ChangeExtension(written, ".errors.txt");
+                string reportPath = written is null ? Path.Combine(dir, name + SafeFile.ReportExtension) : Path.ChangeExtension(written, SafeFile.ReportExtension);
                 string? reportWritten = await SafeFile.WriteAsync(reportPath, OverwritePolicy.Rename,
                     (s, token) => s.WriteAsync(reportBytes, token).AsTask(), ct, permissions).ConfigureAwait(false);
 

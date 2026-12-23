@@ -144,7 +144,7 @@ public sealed class FileNamingStrategy
     };
 
     /// <summary>Linux limits names to 255 bytes, and one character can take 4; leave room for suffixes and extensions.</summary>
-    private static string Truncate(string name, int maxChars, int maxBytes)
+    internal static string Truncate(string name, int maxChars, int maxBytes)
     {
         int chars = 0, bytes = 0;
         foreach (var rune in name.EnumerateRunes())

@@ -19,8 +19,12 @@ public sealed record Hl7SourceItem(string Id, string? RawText, Hl7Message? Messa
     /// </summary>
     public string? ReadError { get; init; }
 
+    /// <summary>A Linux file name can hold line breaks, which must not add false lines to a log or report.</summary>
+    internal static string? OneLine(string? text) => text is null ? null
+        : string.Concat(text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' ? '_' : c));
+
     /// <summary>For logs: leaves out the message, which holds patient data.</summary>
-    public override string ToString() => $"Hl7SourceItem {{ Id = {Id}, SourcePath = {SourcePath}, ReadError = {ReadError} }}";
+    public override string ToString() => $"Hl7SourceItem {{ Id = {OneLine(Id)}, SourcePath = {OneLine(SourcePath)}, ReadError = {ReadError} }}";
 }
 
 /// <summary>Somewhere messages come from: memory, a stream, a folder, a database...</summary>

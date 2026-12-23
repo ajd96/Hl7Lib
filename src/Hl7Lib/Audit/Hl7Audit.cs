@@ -189,7 +189,12 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             var stream = StreamFor(DateOnly.FromDateTime(auditEvent.Timestamp.UtcDateTime));
             try
             {
-                if (_lineCutShort) stream.WriteByte((byte)'\n'); // keep a failed write from spoiling the next line too
+                if (_lineCutShort)
+                {
+                    // Keep a failed write from spoiling the next line too: part of it may be in the file.
+                    stream.Seek(0, SeekOrigin.End);
+                    stream.WriteByte((byte)'\n');
+                }
                 stream.Write(line);
                 stream.Flush();
                 _lineCutShort = false;
@@ -213,6 +218,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
         {
             Mode = FileMode.Append,
             Access = FileAccess.Write,
+            BufferSize = 0, // a line that does not fit on a full disk must not be kept and written later
             // Others may read the log while it is written, but never write to it: two writers would overwrite each other's
             // lines. On Linux the lock is advisory, so tail, log shippers and so on can still read the file.
             Share = FileShare.Read, // Linux: see OpenForThisWriterOnly
@@ -289,7 +295,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
 
     private static FileStreamOptions With(FileStreamOptions options, FileMode mode, FileAccess access, FileShare share)
     {
-        var copy = new FileStreamOptions { Mode = mode, Access = access, Share = share };
+        var copy = new FileStreamOptions { Mode = mode, Access = access, Share = share, BufferSize = options.BufferSize };
         if (!OperatingSystem.IsWindows()) copy.UnixCreateMode = options.UnixCreateMode;
         return copy;
     }

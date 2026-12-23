@@ -160,7 +160,14 @@ internal sealed class BatchFileWriter : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_stream is not null) await _stream.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            if (_stream is not null) await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            // It is still trying to write what did not fit on a full disk. The file is not wanted, so delete it all the same.
+        }
         if (!_completed || File.Exists(_tempPath)) SafeFile.TryDelete(_tempPath);
     }
 }

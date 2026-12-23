@@ -132,8 +132,8 @@ public sealed class Hl7RetentionCleaner
 
         var audit = new AuditWriter(_options.Audit, AuditWriter.NewRunId());
         DateTime now = _options.TimeProvider.GetUtcNow().UtcDateTime;
-        DateTime cutoff = now - _options.MaxAge;
-        DateTime tempCutoff = now - _options.TempFileMaxAge;
+        DateTime cutoff = Before(now, _options.MaxAge);
+        DateTime tempCutoff = Before(now, _options.TempFileMaxAge);
         var items = new List<RetentionItem>();
         var touchedFolders = new HashSet<string>(StringComparer.Ordinal);
 
@@ -148,7 +148,6 @@ public sealed class Hl7RetentionCleaner
                 continue;
             }
             var info = new FileInfo(file);
-            if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 
             DateTime limit;
             if (Matches(info.Name)) limit = cutoff;
@@ -156,21 +155,26 @@ public sealed class Hl7RetentionCleaner
                 limit = tempCutoff;
             else continue;
 
-            DateTime written;
-            long length;
+            DateTime written = default;
+            long length = 0;
+            string? error = null;
             try
             {
-                written = info.LastWriteTimeUtc;
-                length = info.Length;
+                if (Sources.FolderFiles.HasUnreadableName(file)) error = Sources.FolderFiles.UnreadableName;
+                else if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                else (written, length) = (info.LastWriteTimeUtc, info.Length);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (IOException)
             {
                 continue; // deleted or changed while we looked: nothing to do
             }
+            catch (UnauthorizedAccessException)
+            {
+                error = "Access to the file is denied, so its age is not known."; // it may have expired
+            }
             if (written >= limit) continue;
 
-            string? error = null;
-            if (!_options.DryRun)
+            if (error is null && !_options.DryRun)
             {
                 try
                 {
@@ -206,6 +210,9 @@ public sealed class Hl7RetentionCleaner
 
         return new RetentionReport(items, _options.DryRun, audit.RunId, audit.Failures);
     }
+
+    /// <summary>An age longer than the calendar means never.</summary>
+    private static DateTime Before(DateTime now, TimeSpan age) => age < now - DateTime.MinValue ? now - age : DateTime.MinValue;
 
     private bool Matches(string name) =>
         _options.Patterns.Exists(p => FileSystemName.MatchesSimpleExpression(p.Trim(), name, ignoreCase: true));

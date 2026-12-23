@@ -68,7 +68,8 @@ public sealed class Hl7FileTransfer
             .Select(f => (f.Path, Path.GetDirectoryName(Path.GetRelativePath(root, f.Path)) ?? string.Empty, f.Error))
             .ToList(); // listed now, so a folder that cannot be read is reported before anything is sent
 
-        return TransferCoreAsync(files, CreateDestinations(targets, _options.FollowSymbolicLinks ? null : root), cancellationToken);
+        string? linkFreeRoot = _options.FollowSymbolicLinks ? null : root;
+        return TransferCoreAsync(files, CreateDestinations(targets, linkFreeRoot), cancellationToken, sourceRoot: linkFreeRoot);
     }
 
     private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -92,7 +93,7 @@ public sealed class Hl7FileTransfer
     }
 
     private async Task<TransferReport> TransferCoreAsync(IEnumerable<(string File, string RelativeFolder, string? Error)> files,
-        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, bool disposeDestinations = true)
+        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, bool disposeDestinations = true, string? sourceRoot = null)
     {
         var sw = Stopwatch.StartNew();
         var audit = new AuditWriter(_options.Audit, AuditWriter.NewRunId());
@@ -109,7 +110,7 @@ public sealed class Hl7FileTransfer
                 new ParallelOptions { MaxDegreeOfParallelism = _options.MaxConcurrentTransfers, CancellationToken = ct },
                 async (item, token) =>
                 {
-                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit, item.Refusal).ConfigureAwait(false);
+                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit, item.Refusal, sourceRoot).ConfigureAwait(false);
                     for (int d = 0; d < fileResults.Count; d++)
                         results.Add((item.Index * destinations.Count + d, fileResults[d]));
                 }).ConfigureAwait(false);
@@ -129,7 +130,7 @@ public sealed class Hl7FileTransfer
     /// that was skipped has not been delivered, so its source is kept.
     /// </summary>
     internal async Task<IReadOnlyList<TransferResult>> SendToAllAsync(string file, string relativeFolder,
-        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, AuditWriter? audit = null, string? refusal = null)
+        IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, AuditWriter? audit = null, string? refusal = null, string? sourceRoot = null)
     {
         bool move = _options.Mode == TransferMode.Move;
         var before = move ? Fingerprint(file) : default;
@@ -168,8 +169,10 @@ public sealed class Hl7FileTransfer
                 if (Fingerprint(file) != before)
                     throw new IOException("it changed while it was being copied.");
                 // Opening it again fails if a program has opened it for writing since.
-                await Sources.SafeRead.Open(file).DisposeAsync().ConfigureAwait(false);
-                File.Delete(file);
+                await Sources.SafeRead.Open(file, sourceRoot).DisposeAsync().ConfigureAwait(false);
+                // A folder on the way may have been swapped for a link since the copy: never delete through it.
+                if (sourceRoot is null) File.Delete(file);
+                else NativeFiles.DeleteBeneath(sourceRoot, file);
                 audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Deleted", File = file });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -219,7 +222,7 @@ public sealed class FileSystemDestination : ITransferDestination
     {
         int attempts = 0;
         string? lastError = null;
-        int maxAttempts = _options.RetryCount + 1;
+        long maxAttempts = _options.RetryCount + 1L;
 
         while (attempts < maxAttempts)
         {

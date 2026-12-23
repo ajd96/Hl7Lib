@@ -582,4 +582,62 @@ public sealed class HuntRegressionTests : IDisposable
         await Run(Hl7Source.FromString(text), o => o.Audit = new CallbackAuditSink(events.Add));
         Assert.All(events, e => Assert.True(e.ToJson().Length < 1_000));
     }
+
+    // ----- Fourth round -----
+
+    [Fact]
+    public async Task A_second_quarantine_report_keeps_the_ending_the_clean_up_looks_for()
+    {
+        string quarantine = _dir.Sub("quarantine");
+        for (int i = 0; i < 2; i++)
+        {
+            await Run(Hl7Source.FromString("not HL7", "a"), o =>
+            {
+                o.Validation.OnFailure = FailureAction.Quarantine;
+                o.Validation.QuarantineDirectory = quarantine;
+            });
+            foreach (string f in Directory.GetFiles(quarantine, "*.hl7")) File.Delete(f); // corrected and sent again, say
+        }
+        Assert.Equal(2, Directory.GetFiles(quarantine, "*.errors.txt").Length);
+    }
+
+    [Fact]
+    public async Task A_source_name_cannot_add_lines_to_a_report_or_a_log()
+    {
+        const string id = "a\r\nStage: Completed\u2028x";
+        string quarantine = _dir.Sub("quarantine");
+        var result = await Run(Hl7Source.FromString("not HL7", id), o =>
+        {
+            o.Validation.OnFailure = FailureAction.Quarantine;
+            o.Validation.QuarantineDirectory = quarantine;
+        });
+        Assert.Single(File.ReadAllLines(Directory.GetFiles(quarantine, "*.errors.txt")[0]), l => l.StartsWith("Stage:", StringComparison.Ordinal));
+        Assert.Equal(id + "#1", result.Messages[0].SourceId);
+        Assert.DoesNotContain('\n', result.Messages[0].ToString());
+        Assert.DoesNotContain('\n', new Hl7SourceItem(id, null).ToString());
+    }
+
+    [Fact]
+    public async Task The_largest_settings_mean_what_they_say()
+    {
+        Write("in", "a.hl7");
+        var sent = await new Hl7FileTransfer(new() { RetryCount = int.MaxValue }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+        Assert.True(sent.AllSucceeded, sent.ToString());
+
+        var never = new RetentionOptions { Directory = _dir.Sub("in"), MaxAge = TimeSpan.MaxValue, TempFileMaxAge = TimeSpan.MaxValue };
+        Assert.Empty(new Hl7RetentionCleaner(never).Run(Ct).Items);
+    }
+
+    [Theory]
+    [InlineData(250, 'a')]
+    [InlineData(80, '\u4E2D')] // three bytes each on Linux
+    public async Task Files_with_the_longest_names_are_sent(int length, char c)
+    {
+        string name = new string(c, length) + ".hl7";
+        Write("in", name);
+        var sent = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+        Assert.True(sent.AllSucceeded, sent.Results[0].Error);
+        Assert.Equal([Path.Combine(_dir.Sub("out"), name)], _dir.Files("out"));
+        Assert.Matches(@"\.hl7\.[0-9a-f]{8}\.tmp$", SafeFile.TempPathFor(Path.Combine(_dir.Path, name))); // what the clean-up looks for
+    }
 }

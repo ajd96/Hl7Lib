@@ -36,6 +36,10 @@ internal static partial class FolderFiles
                 files = [.. Directory.EnumerateFiles(folder, pattern, options)];
                 if (recursive) subFolders = [.. Directory.EnumerateDirectories(folder, "*", options)];
             }
+            catch (DirectoryNotFoundException) when (folder != root && HasUnreadableName(folder))
+            {
+                error = UnreadableName;
+            }
             catch (DirectoryNotFoundException) when (folder != root)
             {
                 // Removed since its parent was listed.
@@ -49,6 +53,15 @@ internal static partial class FolderFiles
             foreach (string sub in subFolders) folders.Push(sub);
         }
     }
+
+    /// <summary>Why a file or folder with such a name cannot be used.</summary>
+    public const string UnreadableName = "The name is not valid UTF-8, so .NET cannot open it.";
+
+    /// <summary>
+    /// True for a Linux name that .NET could not read: it shows the bytes that do not fit as U+FFFD, and that name does not
+    /// exist. It must not be mistaken for a file that has been removed since it was listed.
+    /// </summary>
+    public static bool HasUnreadableName(string path) => path.Contains('\uFFFD', StringComparison.Ordinal) && !Path.Exists(path);
 
     /// <summary>The path with every link in it followed, or the path itself when that is not possible.</summary>
     private static string RealPath(string folder)
@@ -79,7 +92,14 @@ internal static partial class FolderFiles
     public static bool IsTooNew(string path, TimeSpan minAge)
     {
         if (minAge <= TimeSpan.Zero) return false;
-        var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(path);
-        return age < minAge && age > TimeSpan.FromDays(-1);
+        try
+        {
+            var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(path);
+            return age < minAge && age > TimeSpan.FromDays(-1);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false; // reading it will fail too, and that is reported
+        }
     }
 }

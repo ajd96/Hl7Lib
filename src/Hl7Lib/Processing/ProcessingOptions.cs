@@ -243,7 +243,7 @@ public sealed record Hl7MessageResult
 
     /// <summary>For logs: leaves out the message and the exceptions, which can hold patient data.</summary>
     public override string ToString() =>
-        $"Hl7MessageResult {{ Index = {Index}, SourceId = {SourceId}, Status = {Status}, Stage = {Stage}, OutputFile = {OutputFile}, Error = {Error}, HandlerError = {HandlerError} }}";
+        $"Hl7MessageResult {{ Index = {Index}, SourceId = {Hl7SourceItem.OneLine(SourceId)}, Status = {Status}, Stage = {Stage}, OutputFile = {OutputFile}, Error = {Error}, HandlerError = {HandlerError} }}";
 }
 
 /// <summary>The outcome of a pipeline run.</summary>
