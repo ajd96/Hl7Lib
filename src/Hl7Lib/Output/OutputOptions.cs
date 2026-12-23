@@ -114,7 +114,7 @@ public sealed class FileNamingStrategy
 
     /// <summary>Message type, local timestamp and position, e.g. <c>ADT_A01_20261217_142501123_000042</c>.</summary>
     public static FileNamingStrategy ByMessageTypeAndTimestamp { get; } = new((m, _, i) =>
-        $"{m.MessageType.Replace(m.Encoding.ComponentSeparator, '_')}_{DateTime.Now:yyyyMMdd_HHmmssfff}_{i + 1:D6}");
+        string.Create(CultureInfo.InvariantCulture, $"{m.MessageType.Replace(m.Encoding.ComponentSeparator, '_')}_{DateTime.Now:yyyyMMdd_HHmmssfff}_{i + 1:D6}"));
 
     /// <summary>Your own rule. The third argument is the message's 0-based position in the run.</summary>
     public static FileNamingStrategy Custom(Func<Hl7Message, Hl7SourceItem, long, string> name)
@@ -137,13 +137,14 @@ public sealed class FileNamingStrategy
 
     private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "CON", "PRN", "AUX", "NUL",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM\u00B9", "COM\u00B2", "COM\u00B3", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3", // Windows reads these digits as 1, 2 and 3
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
 
     /// <summary>Linux limits names to 255 bytes, and one character can take 4; leave room for suffixes and extensions.</summary>
-    private static string Truncate(string name, int maxChars, int maxBytes)
+    internal static string Truncate(string name, int maxChars, int maxBytes)
     {
         int chars = 0, bytes = 0;
         foreach (var rune in name.EnumerateRunes())
@@ -174,7 +175,7 @@ public sealed class FileNamingStrategy
         // Linux hides files whose name starts with a dot, and folder reads and transfers skip hidden files.
         if (result[0] == '.') result = "_" + result[1..];
         result = Truncate(result, maxChars: 150, maxBytes: 180).TrimEnd(' ', '.');
-        string stem = result.Split('.')[0];
+        string stem = result.Split('.')[0].TrimEnd(' ');
         return ReservedNames.Contains(stem) ? "_" + result : result;
     }
 }

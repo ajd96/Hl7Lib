@@ -294,6 +294,10 @@ public sealed class WindowsTests : IDisposable
         var result = await new Hl7FileTransfer().TransferFileAsync(written, Path.Combine(folder, "copy"), Ct);
         Assert.True(result.Succeeded, result.Error);
         Assert.Single(await Hl7FileReader.ReadAsync(result.DestinationFile!, cancellationToken: Ct));
+
+        File.SetLastWriteTimeUtc(written, DateTime.UtcNow.AddDays(-9));
+        var report = new Hl7RetentionCleaner(new() { Directory = _dir.Path, MaxAge = TimeSpan.FromDays(1), Recursive = true }).Run(Ct);
+        Assert.Equal((1, 0), (report.DeletedCount, report.FailedCount));
     }
 
     [Theory]
@@ -341,6 +345,15 @@ public sealed class WindowsShareTests : IDisposable
     public void Dispose() => _dir?.Dispose();
 
     private static NetworkShareCredential User(string? key = null) => new(Environment.GetEnvironmentVariable("HL7LIB_SHARE_USER")!, key ?? Key);
+    [Fact]
+    public async Task Closing_one_connection_leaves_another_to_the_same_share_working()
+    {
+        using var first = NetworkShareConnection.Connect(Share!, User());
+        NetworkShareConnection.Connect(Share!.ToUpperInvariant(), User()).Dispose();
+        await Task.Delay(TimeSpan.FromSeconds(20), Ct); // Windows ends the sign-in once the share has been idle for a while
+        Assert.True(Directory.Exists(Share), "The share is out of reach.");
+    }
+
     private static NetworkShareCredential OtherUser() => new(Environment.GetEnvironmentVariable("HL7LIB_SHARE_OTHER_USER")!, Key);
 
     /// <summary>

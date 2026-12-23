@@ -1,6 +1,7 @@
 using System.IO.Enumeration;
 using System.Text.RegularExpressions;
 using Hl7Lib.Audit;
+using Hl7Lib.Output;
 
 namespace Hl7Lib.Retention;
 
@@ -62,7 +63,7 @@ public sealed class RetentionOptions
     }
 }
 
-/// <summary>One file the clean-up deleted, would delete (dry run), or failed to delete.</summary>
+/// <summary>One file the clean-up deleted, would delete (dry run), or failed to delete, or a sub-folder it could not read.</summary>
 public sealed record RetentionItem(string Path, DateTime LastWriteTimeUtc, long Length, string? Error = null)
 {
     public bool Failed => Error is not null;
@@ -107,7 +108,7 @@ public sealed class RetentionReport
 /// Deletion is an ordinary file delete: on disks without encryption the data may be recoverable, so keep
 /// patient data on encrypted volumes.
 /// </remarks>
-public sealed partial class Hl7RetentionCleaner
+public sealed class Hl7RetentionCleaner
 {
     private readonly RetentionOptions _options;
 
@@ -118,8 +119,7 @@ public sealed partial class Hl7RetentionCleaner
         _options = options;
     }
 
-    [GeneratedRegex(@"\.[0-9a-f]{8}\.tmp$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex TempSuffix();
+    private static Regex TempSuffix() => Sources.FolderFiles.TempSuffix();
 
     /// <summary>Deletes the expired files and returns what was done.</summary>
     public RetentionReport Run(CancellationToken cancellationToken = default)
@@ -132,17 +132,22 @@ public sealed partial class Hl7RetentionCleaner
 
         var audit = new AuditWriter(_options.Audit, AuditWriter.NewRunId());
         DateTime now = _options.TimeProvider.GetUtcNow().UtcDateTime;
-        DateTime cutoff = now - _options.MaxAge;
-        DateTime tempCutoff = now - _options.TempFileMaxAge;
+        DateTime cutoff = Before(now, _options.MaxAge);
+        DateTime tempCutoff = Before(now, _options.TempFileMaxAge);
         var items = new List<RetentionItem>();
         var touchedFolders = new HashSet<string>(StringComparer.Ordinal);
 
-        var enumeration = Hl7Lib.Sources.Hl7Source.FolderEnumeration(_options.Recursive, followSymbolicLinks: false);
-        foreach (string file in Directory.EnumerateFiles(root, "*", enumeration))
+        foreach (var (file, listingError) in Sources.FolderFiles.List(root, "*", _options.Recursive, followSymbolicLinks: false))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (listingError is not null)
+            {
+                // Expired files may be in there, so it must not look as if all is well.
+                items.Add(new RetentionItem(file, default, 0, listingError));
+                audit.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.RetentionDelete, Outcome = "Failed", File = file, Detail = listingError });
+                continue;
+            }
             var info = new FileInfo(file);
-            if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 
             DateTime limit;
             if (Matches(info.Name)) limit = cutoff;
@@ -150,26 +155,35 @@ public sealed partial class Hl7RetentionCleaner
                 limit = tempCutoff;
             else continue;
 
-            DateTime written;
-            long length;
+            DateTime written = default;
+            long length = 0;
+            string? error = null;
             try
             {
-                written = info.LastWriteTimeUtc;
-                length = info.Length;
+                if (Sources.FolderFiles.HasUnreadableName(file)) error = Sources.FolderFiles.UnreadableName;
+                else if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                else (written, length) = (info.LastWriteTimeUtc, info.Length);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (IOException)
             {
                 continue; // deleted or changed while we looked: nothing to do
             }
+            catch (UnauthorizedAccessException)
+            {
+                error = "Access to the file is denied, so its age is not known."; // it may have expired
+            }
             if (written >= limit) continue;
 
-            string? error = null;
-            if (!_options.DryRun)
+            if (error is null && !_options.DryRun)
             {
                 try
                 {
-                    info.Delete();
+                    NativeFiles.DeleteBeneath(root, file);
                     touchedFolders.Add(info.DirectoryName!);
+                }
+                catch (FileNotFoundException)
+                {
+                    continue; // another clean-up was first
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -197,6 +211,9 @@ public sealed partial class Hl7RetentionCleaner
         return new RetentionReport(items, _options.DryRun, audit.RunId, audit.Failures);
     }
 
+    /// <summary>An age longer than the calendar means never.</summary>
+    private static DateTime Before(DateTime now, TimeSpan age) => age < now - DateTime.MinValue ? now - age : DateTime.MinValue;
+
     private bool Matches(string name) =>
         _options.Patterns.Exists(p => FileSystemName.MatchesSimpleExpression(p.Trim(), name, ignoreCase: true));
 
@@ -212,7 +229,7 @@ public sealed partial class Hl7RetentionCleaner
                 {
                     var info = new DirectoryInfo(dir);
                     if (info.LinkTarget is not null || info.EnumerateFileSystemInfos().Any()) break;
-                    info.Delete();
+                    NativeFiles.DeleteBeneath(root, dir, folder: true);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {

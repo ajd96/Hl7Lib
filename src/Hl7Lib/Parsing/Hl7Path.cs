@@ -14,10 +14,11 @@ namespace Hl7Lib;
 /// </summary>
 public sealed partial record Hl7Path
 {
-    private Hl7Path(string segmentName, int segmentOccurrence, int field, int? repetition, int? component, int? subComponent)
+    private Hl7Path(string segmentName, int? segmentOccurrence, int field, int? repetition, int? component, int? subComponent)
     {
         SegmentName = segmentName;
-        SegmentOccurrence = segmentOccurrence;
+        SegmentOccurrence = segmentOccurrence ?? 1;
+        NamesOccurrence = segmentOccurrence is not null;
         Field = field;
         Repetition = repetition;
         Component = component;
@@ -26,6 +27,9 @@ public sealed partial record Hl7Path
 
     public string SegmentName { get; }
     public int SegmentOccurrence { get; }
+
+    /// <summary>True for <c>OBX[1]-5</c>, false for <c>OBX-5</c>. Rules check every segment unless the path names one.</summary>
+    internal bool NamesOccurrence { get; }
     public int Field { get; }
 
     /// <summary>The repetition, or null when the path did not name one (repetition 1 is then used).</summary>
@@ -66,7 +70,7 @@ public sealed partial record Hl7Path
             !g.Success ? null
             : int.TryParse(g.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n <= MaxIndex ? n
             : 0; // too large: rejected by the range check below
-        int occ = Num(m.Groups["occ"]) ?? 1;
+        int? occ = Num(m.Groups["occ"]);
         int field = Num(m.Groups["field"])!.Value;
         int? rep = Num(m.Groups["rep"]);
         int? comp = Num(m.Groups["comp"]);
@@ -81,7 +85,7 @@ public sealed partial record Hl7Path
     public override string ToString()
     {
         string s = SegmentName;
-        if (SegmentOccurrence != 1) s += $"[{SegmentOccurrence}]";
+        if (NamesOccurrence) s += $"[{SegmentOccurrence}]";
         s += $"-{Field}";
         if (Repetition is { } r) s += $"({r})";
         if (Component is { } c) s += $"-{c}";

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 
 namespace Hl7Lib.Validation;
@@ -38,15 +39,16 @@ public sealed class Hl7RuleSet : IHl7Validator
     public ValidationResult Validate(Hl7Message message)
     {
         ArgumentNullException.ThrowIfNull(message);
-        var issues = new List<ValidationIssue>();
-        if (IncludeStructuralChecks) issues.AddRange(StructuralValidator.Instance.Validate(message).Issues);
+        var issues = new IssueList();
+        if (IncludeStructuralChecks) StructuralValidator.Check(message, issues);
 
-        string code = message.Header.GetValue(9, 1).Trim();
-        string trigger = message.Header.GetValue(9, 2).Trim();
+        // The first sub-component: a stray & must not stop the rules for the type from running.
+        string code = message.Header.GetValue(9, 1, 1).Trim();
+        string trigger = message.Header.GetValue(9, 2, 1).Trim();
         foreach (var group in _groups.Where(g => g.AppliesTo(code, trigger)))
             group.Check(message, issues);
 
-        return new ValidationResult(issues);
+        return issues.ToResult();
     }
 }
 
@@ -59,7 +61,7 @@ public sealed class MessageTypeRules : IHl7Validator
     private readonly Hl7RuleSet _owner;
     private readonly string _code;
     private readonly string? _trigger;
-    private readonly List<Action<Hl7Message, List<ValidationIssue>>> _rules = [];
+    private readonly List<Action<Hl7Message, IssueList>> _rules = [];
 
     internal MessageTypeRules(Hl7RuleSet owner, string messageType)
     {
@@ -96,7 +98,7 @@ public sealed class MessageTypeRules : IHl7Validator
         (_code == "*" || _code.Equals(code, StringComparison.OrdinalIgnoreCase))
         && (_trigger is null || _trigger.Equals(trigger, StringComparison.OrdinalIgnoreCase));
 
-    internal void Check(Hl7Message message, List<ValidationIssue> issues)
+    internal void Check(Hl7Message message, IssueList issues)
     {
         foreach (var rule in _rules)
         {
@@ -116,9 +118,15 @@ public sealed class MessageTypeRules : IHl7Validator
         }
     }
 
+    /// <summary>In upper case, as in messages. A name no segment can have is refused, because its rule would silently do nothing.</summary>
+    private static string SegmentName(string name) =>
+        name is { Length: 3 } && name.All(char.IsAsciiLetterOrDigit) ? name.ToUpperInvariant()
+            : throw new ArgumentException($"'{name}' is not a segment name, such as PID.", nameof(name));
+
     /// <summary>The message must contain at least <paramref name="minOccurs"/> (and at most <paramref name="maxOccurs"/>) of a segment.</summary>
     public MessageTypeRules RequireSegment(string name, int minOccurs = 1, int? maxOccurs = null)
     {
+        name = SegmentName(name);
         _rules.Add((msg, issues) =>
         {
             int count = msg.GetSegments(name).Count();
@@ -134,6 +142,7 @@ public sealed class MessageTypeRules : IHl7Validator
     /// <summary>The message must not contain a segment.</summary>
     public MessageTypeRules ForbidSegment(string name)
     {
+        name = SegmentName(name);
         _rules.Add((msg, issues) =>
         {
             if (msg.HasSegment(name))
@@ -145,6 +154,7 @@ public sealed class MessageTypeRules : IHl7Validator
     /// <summary>Segments, where present, must appear in this order (other segments may sit between them).</summary>
     public MessageTypeRules SegmentOrder(params string[] names)
     {
+        names = [.. names.Select(SegmentName)];
         _rules.Add((msg, issues) =>
         {
             int last = -1;
@@ -203,19 +213,31 @@ public sealed class MessageTypeRules : IHl7Validator
     public MessageTypeRules MaxLength(string path, int maxLength, ValidationSeverity severity = ValidationSeverity.Error) =>
         FieldRule(path, "MAX_LENGTH", severity, v => v.Length <= maxLength, p => $"{p} is longer than {maxLength} characters.");
 
+    /// <summary>The longest one pattern rule may take on one message, over all its values.</summary>
+    private static readonly TimeSpan MaxPatternTime = TimeSpan.FromSeconds(1);
+
     /// <summary>
     /// Where present, the value must match a regular expression. As with the other value rules, a path that names a
     /// component but no repetition checks every repetition.
     /// </summary>
     public MessageTypeRules Matches(string path, string pattern, string? description = null)
     {
-        var regex = new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+        Regex regex;
+        try
+        {
+            // This engine's time grows in line with the text, whatever the pattern.
+            regex = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, MaxPatternTime);
+        }
+        catch (NotSupportedException)
+        {
+            regex = new Regex(pattern, RegexOptions.CultureInvariant, MaxPatternTime); // look-arounds, back-references...
+        }
 
         // In .NET, $ also matches just before a final line feed, so "123\n" would pass ^\d+$. A line feed can arrive as
         // \X0A\, so values ending in one must still match when it is not the last character.
         bool IsMatch(string v) => regex.IsMatch(v) && (!v.EndsWith('\n') || regex.IsMatch(v + '\u0001'));
         return FieldRule(path, "PATTERN", ValidationSeverity.Error, IsMatch,
-            p => description is null ? $"{p} does not have the expected format." : $"{p}: {description}");
+            p => description is null ? $"{p} does not have the expected format." : $"{p}: {description}", MaxPatternTime);
     }
 
     /// <summary>Where present, the value must be an HL7 date or date/time (YYYYMMDD[HHMM[SS]]...).</summary>
@@ -234,17 +256,23 @@ public sealed class MessageTypeRules : IHl7Validator
     }
 
     private MessageTypeRules FieldRule(string path, string code, ValidationSeverity severity,
-        Func<string, bool> isValid, Func<string, string> describe)
+        Func<string, bool> isValid, Func<string, string> describe, TimeSpan? maxTime = null)
     {
         var p = Hl7Path.Parse(path); // fail fast on a bad path when the rules are built
         _rules.Add((msg, issues) =>
         {
+            long checking = 0;
             foreach (var (seg, loc) in SegmentsFor(msg, p))
             {
                 foreach (string raw in RawValues(seg, p))
                 {
                     string value = seg.Plain(raw);
-                    if (value.Length == 0 || isValid(value)) continue;
+                    if (value.Length == 0) continue;
+                    long start = Stopwatch.GetTimestamp();
+                    bool valid = isValid(value);
+                    checking += Stopwatch.GetTimestamp() - start;
+                    if (maxTime is { } max && Stopwatch.GetElapsedTime(0, checking) > max) throw new RegexMatchTimeoutException();
+                    if (valid) continue;
                     issues.Add(new(severity, loc, code, describe(loc)));
                     break; // one issue per field is enough
                 }
@@ -255,7 +283,7 @@ public sealed class MessageTypeRules : IHl7Validator
 
     private static List<(Hl7Segment Segment, string Location)> SegmentsFor(Hl7Message msg, Hl7Path p)
     {
-        if (p.SegmentOccurrence > 1)
+        if (p.NamesOccurrence)
             return msg.GetSegment(p.SegmentName, p.SegmentOccurrence) is { } one ? [(one, p.ToString())] : [];
         var all = msg.GetSegments(p.SegmentName).ToList();
         return all.Select((s, i) => (s, all.Count > 1 ? $"{p.SegmentName}[{i + 1}]{p.ToString()[3..]}" : p.ToString())).ToList();

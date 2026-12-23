@@ -31,7 +31,7 @@ public enum Hl7AuditEventType
 /// One audit record: who did what, to which file or message, when, and with what outcome.
 /// It never contains field values from messages. Identifiers that are recorded:
 /// <list type="bullet">
-/// <item><see cref="SourceId"/>: the input file name or database key.</item>
+/// <item><see cref="SourceId"/> and <see cref="SourcePath"/>: the input file, or the database key.</item>
 /// <item><see cref="ControlId"/>: MSH-10, the message control ID.</item>
 /// <item><see cref="File"/> and <see cref="Destination"/>: file and folder paths.</item>
 /// </list>
@@ -57,6 +57,9 @@ public sealed record Hl7AuditEvent
     public string? Outcome { get; init; }
 
     public string? SourceId { get; init; }
+
+    /// <summary>The path of the input file, when the message came from one.</summary>
+    public string? SourcePath { get; init; }
     public string? ControlId { get; init; }
     public string? MessageType { get; init; }
 
@@ -94,6 +97,7 @@ public sealed record Hl7AuditEvent
             Write(w, "account", Account);
             Write(w, "outcome", Outcome);
             Write(w, "sourceId", SourceId);
+            Write(w, "sourcePath", SourcePath);
             Write(w, "controlId", ControlId);
             Write(w, "messageType", MessageType);
             Write(w, "stage", Stage);
@@ -185,7 +189,12 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             var stream = StreamFor(DateOnly.FromDateTime(auditEvent.Timestamp.UtcDateTime));
             try
             {
-                if (_lineCutShort) stream.WriteByte((byte)'\n'); // keep a failed write from spoiling the next line too
+                if (_lineCutShort)
+                {
+                    // Keep a failed write from spoiling the next line too: part of it may be in the file.
+                    stream.Seek(0, SeekOrigin.End);
+                    stream.WriteByte((byte)'\n');
+                }
                 stream.Write(line);
                 stream.Flush();
                 _lineCutShort = false;
@@ -209,14 +218,16 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
         {
             Mode = FileMode.Append,
             Access = FileAccess.Write,
+            BufferSize = 0, // a line that does not fit on a full disk must not be kept and written later
             // Others may read the log while it is written, but never write to it: two writers would overwrite each other's
             // lines. On Linux the lock is advisory, so tail, log shippers and so on can still read the file.
             Share = FileShare.Read, // Linux: see OpenForThisWriterOnly
         };
         if (_permissions.FileMode is { } mode && !OperatingSystem.IsWindows()) options.UnixCreateMode = mode;
+        string date = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture); // some cultures count years differently
         for (int n = 1; ; n++)
         {
-            string path = Path.Combine(_directory, n == 1 ? $"audit-{day:yyyyMMdd}.jsonl" : $"audit-{day:yyyyMMdd}_{n}.jsonl");
+            string path = Path.Combine(_directory, n == 1 ? $"audit-{date}.jsonl" : $"audit-{date}_{n}.jsonl");
             try
             {
                 // A crash or power cut can leave half a line: do not add to it.
@@ -261,7 +272,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     /// <summary>Linux only: locks an open log and gets ready to add to it. Returns true if its last line is cut short.</summary>
     internal static bool LockAndGoToEnd(FileStream stream)
     {
-        if (SafeRead.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
+        if (NativeFiles.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
         // Only now is the end of the file certain: until the lock was taken, another writer could still add lines, and
         // writing where the file ended when it was opened would overwrite them.
         long end = stream.Seek(0, SeekOrigin.End);
@@ -284,7 +295,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
 
     private static FileStreamOptions With(FileStreamOptions options, FileMode mode, FileAccess access, FileShare share)
     {
-        var copy = new FileStreamOptions { Mode = mode, Access = access, Share = share };
+        var copy = new FileStreamOptions { Mode = mode, Access = access, Share = share, BufferSize = options.BufferSize };
         if (!OperatingSystem.IsWindows()) copy.UnixCreateMode = options.UnixCreateMode;
         return copy;
     }

@@ -18,6 +18,13 @@ public sealed record Hl7SourceItem(string Id, string? RawText, Hl7Message? Messa
     /// invalid at the Parse stage and carries on with the rest.
     /// </summary>
     public string? ReadError { get; init; }
+
+    /// <summary>A Linux file name can hold line breaks, which must not add false lines to a log or report.</summary>
+    internal static string? OneLine(string? text) => text is null ? null
+        : string.Concat(text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' ? '_' : c));
+
+    /// <summary>For logs: leaves out the message, which holds patient data.</summary>
+    public override string ToString() => $"Hl7SourceItem {{ Id = {OneLine(Id)}, SourcePath = {OneLine(SourcePath)}, ReadError = {ReadError} }}";
 }
 
 /// <summary>Somewhere messages come from: memory, a stream, a folder, a database...</summary>
@@ -68,20 +75,24 @@ public static class Hl7Source
     /// Files are read one at a time, so large folders do not fill memory. Hidden and system files are skipped, and
     /// so are symbolic links and junctions unless <paramref name="followSymbolicLinks"/> is true (a link planted in
     /// the folder could otherwise make the service read files from anywhere it has access to). Files that cannot be
-    /// read, or are larger than <paramref name="maxFileBytes"/>, are reported as failed items; the run carries on.
+    /// read, or are larger than <paramref name="maxFileBytes"/>, are reported as failed items, and so are sub-folders that
+    /// cannot be read; the run carries on. This library's own unfinished <c>.tmp</c> files are skipped.
     /// </summary>
+    /// <param name="directory">The folder. The run fails if it does not exist or cannot be read.</param>
+    /// <param name="searchPattern">For example <c>*.hl7</c>.</param>
+    /// <param name="recursive">Read sub-folders too.</param>
+    /// <param name="encoding">Default null: the character set each message declares.</param>
+    /// <param name="followSymbolicLinks">See above.</param>
+    /// <param name="maxFileBytes">The largest file read.</param>
+    /// <param name="minFileAge">
+    /// Leave files that changed more recently than this for the next run. A file that is still open for writing is always
+    /// refused on Windows and, where Linux can tell, on Linux. It cannot tell on network shares, for files of another account,
+    /// or when the sender closes the file between writes: use this there, unless senders write under another name and rename.
+    /// The date comes from the file server, so allow for clocks that differ.
+    /// </param>
     public static IHl7Source FromFolder(string directory, string searchPattern = "*.hl7", bool recursive = false, Encoding? encoding = null,
-        bool followSymbolicLinks = false, long maxFileBytes = DefaultMaxInputBytes) =>
-        new DelegateSource(ct => ReadFolder(directory, searchPattern, recursive, encoding, followSymbolicLinks, maxFileBytes, ct));
-
-    /// <summary>Folder enumeration settings shared by folder sources and folder transfers.</summary>
-    internal static EnumerationOptions FolderEnumeration(bool recursive, bool followSymbolicLinks) => new()
-    {
-        RecurseSubdirectories = recursive,
-        MatchCasing = MatchCasing.CaseInsensitive, // same behaviour on Windows and Linux
-        IgnoreInaccessible = true,                 // an unreadable sub-folder is skipped rather than ending the run
-        AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (followSymbolicLinks ? 0 : FileAttributes.ReparsePoint),
-    };
+        bool followSymbolicLinks = false, long maxFileBytes = DefaultMaxInputBytes, TimeSpan minFileAge = default) =>
+        new DelegateSource(ct => ReadFolder(directory, searchPattern, recursive, encoding, followSymbolicLinks, maxFileBytes, minFileAge, ct));
 
     /// <summary>Several sources one after another.</summary>
     public static IHl7Source Combine(params IHl7Source[] sources) =>
@@ -164,17 +175,20 @@ public static class Hl7Source
     }
 
     private static async IAsyncEnumerable<Hl7SourceItem> ReadFolder(string directory, string pattern, bool recursive, Encoding? encoding,
-        bool followSymbolicLinks, long maxFileBytes, [EnumeratorCancellation] CancellationToken ct)
+        bool followSymbolicLinks, long maxFileBytes, TimeSpan minFileAge, [EnumeratorCancellation] CancellationToken ct)
     {
         if (!Directory.Exists(directory))
             throw new DirectoryNotFoundException($"Input folder not found: {directory}");
 
-        var files = Directory.EnumerateFiles(directory, pattern, FolderEnumeration(recursive, followSymbolicLinks))
-            .Order(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string file in files)
+        foreach (var (file, error) in FolderFiles.List(directory, pattern, recursive, followSymbolicLinks).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
+            if (error is not null)
+            {
+                yield return new Hl7SourceItem(Path.GetFileName(file), null, SourcePath: file) { ReadError = error };
+                continue;
+            }
+            if (FolderFiles.TempSuffix().IsMatch(file) || FolderFiles.IsTooNew(file, minFileAge)) continue;
             await foreach (var item in ReadFile(file, followSymbolicLinks ? null : directory, encoding, maxFileBytes, ct).ConfigureAwait(false))
                 yield return item;
         }
@@ -203,6 +217,7 @@ public static class Hl7Source
             if (text is null) parts.Add((null, error));
             else if (pieces.Count == 1 || !HoldsNoMessages(text)) parts.AddRange(SplitOrRaw(text).Select(part => ((string?)part, (string?)null)));
         }
+        if (Hl7BatchSplitter.TotalsProblem(pieces.Select(p => p.Text)) is { } problem) parts.Add((null, problem));
         return parts;
     }
 
@@ -216,7 +231,9 @@ public static class Hl7Source
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>
-        SplitOrRaw(text).Select(part => new Hl7SourceItem(nextId(), part, SourcePath: sourcePath));
+        SplitOrRaw(text).Select(part => new Hl7SourceItem(nextId(), part, SourcePath: sourcePath))
+            .Concat(Hl7BatchSplitter.TotalsProblem([text]) is { } problem
+                ? [new Hl7SourceItem(nextId(), null, SourcePath: sourcePath) { ReadError = problem }] : []);
 
     /// <summary>
     /// Splits text into messages. Segments that belong to no message become an item of their own, and text with too many

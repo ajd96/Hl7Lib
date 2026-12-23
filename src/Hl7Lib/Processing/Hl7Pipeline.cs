@@ -420,7 +420,14 @@ public sealed class Hl7Pipeline
 
             long processed = Interlocked.Increment(ref _processed);
             long succeeded = result.Succeeded ? Interlocked.Increment(ref _succeeded) : Interlocked.Read(ref _succeeded);
-            options.Progress?.Report(new Hl7Progress(processed, succeeded, processed - succeeded, _clock.Elapsed));
+            try
+            {
+                options.Progress?.Report(new Hl7Progress(processed, succeeded, processed - succeeded, _clock.Elapsed));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // A display problem must not end the run.
+            }
 
             bool invalid = result.Status is Hl7MessageStatus.Invalid or Hl7MessageStatus.Quarantined;
             if (invalid && options.Validation.OnFailure == FailureAction.Stop)
@@ -433,11 +440,13 @@ public sealed class Hl7Pipeline
         private async Task RecordAsync(Hl7MessageResult result, Hl7Message? message, string? controlId = null, string? messageType = null)
         {
             if (_audit.Enabled && message is not null) (controlId, messageType) = HeaderOf(message);
+            // Until the changes are complete, the message still holds original data (names not yet anonymised, for example).
+            var processed = result.Stage is Hl7ProcessingStage.Parse or Hl7ProcessingStage.ValidateBefore or Hl7ProcessingStage.Modify ? null : message;
             foreach (var handler in options.ResultHandlers)
             {
                 try
                 {
-                    await handler.OnMessageCompletedAsync(result, message, CancellationToken.None).ConfigureAwait(false);
+                    await handler.OnMessageCompletedAsync(result, processed, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -455,11 +464,14 @@ public sealed class Hl7Pipeline
             if (_audit.Enabled) _audit.Write(AuditEventFor(result, controlId, messageType));
         }
 
+        /// <summary>Real values are short. A hostile one of many megabytes must not fill the audit log.</summary>
+        private static string? Short(string? value) => value is { Length: > 200 } ? value[..200] + "..." : value;
+
         private static (string? ControlId, string? MessageType) HeaderOf(Hl7Message? message)
         {
             try
             {
-                return (message?.ControlId, message?.MessageType);
+                return (Short(message?.ControlId), Short(message?.MessageType));
             }
             catch (Hl7Exception)
             {
@@ -488,6 +500,7 @@ public sealed class Hl7Pipeline
                 Outcome = result.Status.ToString(),
                 Stage = result.Stage.ToString(),
                 SourceId = result.SourceId,
+                SourcePath = result.SourcePath,
                 ControlId = controlId,
                 MessageType = messageType,
                 File = result.OutputFile,
@@ -531,9 +544,9 @@ public sealed class Hl7Pipeline
                 }
 
                 // The report lists locations and rule codes only, never field values.
-                string report = $"Source: {item.Id}{Environment.NewLine}Stage: {result.Stage}{Environment.NewLine}{validation}{Environment.NewLine}";
+                string report = $"Source: {Hl7SourceItem.OneLine(item.Id)}{Environment.NewLine}Stage: {result.Stage}{Environment.NewLine}{validation}{Environment.NewLine}";
                 byte[] reportBytes = Encoding.UTF8.GetBytes(report);
-                string reportPath = written is null ? Path.Combine(dir, name + ".errors.txt") : Path.ChangeExtension(written, ".errors.txt");
+                string reportPath = written is null ? Path.Combine(dir, name + SafeFile.ReportExtension) : Path.ChangeExtension(written, SafeFile.ReportExtension);
                 string? reportWritten = await SafeFile.WriteAsync(reportPath, OverwritePolicy.Rename,
                     (s, token) => s.WriteAsync(reportBytes, token).AsTask(), ct, permissions).ConfigureAwait(false);
 
@@ -582,7 +595,8 @@ public sealed class Hl7Pipeline
         {
             try
             {
-                return _validator!.Validate(message);
+                return _validator!.Validate(message)
+                    ?? new ValidationResult([new ValidationIssue(ValidationSeverity.Error, "message", "VALIDATOR_ERROR", "The validator returned no result.")]);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {

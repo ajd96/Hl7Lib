@@ -320,7 +320,7 @@ public sealed partial class Hl7Anonymizer
 
     /// <summary>Anonymises a message in place.</summary>
     /// <exception cref="Hl7Exception">
-    /// The message has more than <see cref="MaxPseudonyms"/> identifiers. It is then only partly anonymised: do not use it.
+    /// The message has more than <see cref="MaxPseudonyms"/> identifiers, or a damaged header. It is then not, or only partly, anonymised: do not use it.
     /// </exception>
     public void Anonymize(Hl7Message message) => Anonymize(message, CancellationToken.None);
 
@@ -329,6 +329,14 @@ public sealed partial class Hl7Anonymizer
     public void Anonymize(Hl7Message message, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(message);
+        // When the line break after the header is lost, the patient's fields become header fields, some of which are kept.
+        if (DamagedHeaderField(message.Header) is { } damaged)
+            throw new Hl7Exception($"MSH-{damaged} does not hold what it should, so the header may be damaged and hold patient data. The message was not anonymised.");
+        for (int i = 1; i < message.Segments.Count; i++)
+        {
+            if (_rules.ContainsKey(message.Segments[i].Name) && HoldsAnotherSegment(message.Segments[i]))
+                throw new Hl7Exception($"The line break after segment {i + 1} ({message.Segments[i].Name}) seems to be missing, so patient data may be in the wrong fields. The message was not anonymised.");
+        }
         var pseudonyms = new Pseudonyms(_key, cancellationToken);
 
         // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
@@ -346,6 +354,68 @@ public sealed partial class Hl7Anonymizer
             AnonymizeSegment(segment, _rules.GetValueOrDefault(segment.Name) ?? [], shift, pseudonyms);
         }
     }
+
+    /// <summary>
+    /// The first header field that cannot be right, or null. Either its value has the wrong form, or it ends in the name of the
+    /// segment that should have started on the next line (<c>8859/1PID</c>).
+    /// </summary>
+    private static int? DamagedHeaderField(Hl7Segment msh)
+    {
+        for (int f = 9; f <= 20; f++)
+        {
+            string value = msh.GetValue(f).Trim();
+            if (value.Length == 0) continue;
+            bool right = f switch
+            {
+                9 => MessageTypeRegex().IsMatch(string.Join('^', value.Split(msh.Encoding.ComponentSeparator))),
+                11 => ProcessingRegex().IsMatch(string.Join('^', value.Split(msh.Encoding.ComponentSeparator))),
+                12 => VersionRegex().IsMatch(msh.GetValue(12, 1).Trim()),
+                15 or 16 => value.Length <= 2,
+                17 => value.Length <= 3,
+                _ => true,
+            };
+            // A control ID may end in any letters. Three letters on their own can be a country, such as ZAF or SPM.
+            if (!right || (f != 10 && SegmentNameAtEndRegex().IsMatch(value) && !(f == 17 && value.ToUpperInvariant() is "ZAF" or "ZMB" or "ZWE" or "SPM"))) return f;
+        }
+        return null;
+    }
+
+    [GeneratedRegex(@"^([A-Za-z][A-Za-z0-9]{2})?(\^[A-Za-z0-9]{0,3})?(\^[A-Za-z0-9_]{0,7})?\z")]
+    private static partial Regex MessageTypeRegex();
+
+    [GeneratedRegex(@"^[A-Za-z]?(\^[A-Za-z]?)?\z")]
+    private static partial Regex ProcessingRegex();
+
+    [GeneratedRegex(@"^([0-9](\.[0-9]{1,2}){0,3})?\z")]
+    private static partial Regex VersionRegex();
+
+    /// <summary>
+    /// True when a field ends in the name of another segment and the field after it looks like that segment's first: a line
+    /// break was lost between the two.
+    /// </summary>
+    private static bool HoldsAnotherSegment(Hl7Segment segment)
+    {
+        for (int f = 1; f < segment.FieldCount; f++)
+        {
+            string raw = segment.Fields[f - 1].Raw;
+            if (!JoinedSegmentRegex().IsMatch(raw) || !SetIdRegex().IsMatch(segment.Fields[f].Raw)) continue;
+            // Also the abbreviation of a diagnosis.
+            if (raw == "PID" && segment.Name.Equals("DG1", StringComparison.OrdinalIgnoreCase) && f == 3) continue;
+            return true;
+        }
+        return false;
+    }
+
+    // Not the words rapid, lipid, cupid, vapid, torpid and insipid.
+    [GeneratedRegex(@"((?<!RA|LI|CU|VA|TOR|INSI)PID|AL1|DG1|GT1|IN[123]|MRG|NK1|OBR|OBX|PD1|PR1|PV[12]|(?<![A-Za-z])(ACC|ORC|ROL|RXA|SCH|SPM|TXA))\z")]
+    private static partial Regex JoinedSegmentRegex();
+
+    /// <summary>A sequence number or an order control code, or nothing.</summary>
+    [GeneratedRegex(@"^([0-9]{0,4}|[A-Z]{2})\z")]
+    private static partial Regex SetIdRegex();
+
+    [GeneratedRegex(@"(ACC|AIG|AIL|AIP|AIS|AL1|ARV|DB1|DG1|ERR|EVN|FT1|GT1|IN[123]|MFI|MRG|MSA|NK1|NTE|OBR|OBX|ORC|PD1|PID|PR1|PV[12]|QAK|QPD|QRD|RCP|RGS|ROL|RX[A-Z]|SCH|SFT|SPM|TXA|UAC|Z[A-Z0-9]{2})\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SegmentNameAtEndRegex();
 
     /// <summary>Anonymises a message given as text and returns the result.</summary>
     public string Anonymize(string messageText)
@@ -373,16 +443,25 @@ public sealed partial class Hl7Anonymizer
         return n < 365 ? n - 365 : n - 364;
     }
 
-    /// <summary>The days one patient's dates move by. Knowing one of the three must not reveal the others.</summary>
-    private readonly record struct Shifts(int Clinical, int Sent, int Birth);
+    /// <summary>The days one patient's dates move by, and whose they are. Knowing one must not reveal the other.</summary>
+    private readonly record struct Shifts(int Clinical, int Sent, string Patient);
 
     private Shifts ShiftsFor(string id)
     {
-        if (_fixedShift is { } days) return new(days, days, days);
-        int clinical = GetDateShiftDays(id);
+        if (_fixedShift is { } days) return new(days, days, string.Empty);
+        return new(GetDateShiftDays(id), Offset("sent-shift", id), id.Trim().ToUpperInvariant());
+    }
+
+    /// <summary>
+    /// The days a date of birth moves by. It depends on the date too: a message can hold the birth dates of relatives, and a
+    /// relative who knows their own must not be able to work out the patient's.
+    /// </summary>
+    private int BirthShift(string value, Shifts shifts)
+    {
+        if (_fixedShift is { } days) return days;
+        string date = value.Trim();
         // Earlier, never later, so nobody is born after their own admission.
-        int birth = clinical - 1 - Number("birth-shift", id.Trim().ToUpperInvariant(), 365);
-        return new(clinical, Offset("sent-shift", id), birth);
+        return shifts.Clinical - 1 - Number("birth-shift", $"{shifts.Patient}\u001f{date[..Math.Min(8, date.Length)]}", 365);
     }
 
     private Shifts ShiftFor(Hl7Segment? pid, Lazy<Shifts> fallback)
@@ -494,7 +573,7 @@ public sealed partial class Hl7Anonymizer
 
             (AnonymizeAction.Date, 1) => e.Escape(ShiftDate(value, shift.Clinical)),
             (AnonymizeAction.SentDate, 1) => e.Escape(ShiftDate(value, shift.Sent)),
-            (AnonymizeAction.BirthDate, 1) => e.Escape(ShiftDate(value, shift.Birth)),
+            (AnonymizeAction.BirthDate, 1) => e.Escape(ShiftDate(value, BirthShift(value, shift))),
 
             (AnonymizeAction.Address, 1) => $"{1 + Number("street", value, 99)} {Pick(Surnames, "street", value)} STREET",
             (AnonymizeAction.Address, 3) => Pick(Towns, "town", value),
@@ -523,10 +602,19 @@ public sealed partial class Hl7Anonymizer
 
         public string For(string purpose, string value)
         {
+            value = value.Trim();
             if (_known.TryGetValue((purpose, value), out string? pseudonym)) return pseudonym;
             if (_known.Count == MaxPseudonyms)
                 throw new Hl7Exception($"The message has more than {MaxPseudonyms:N0} different identifiers and phone numbers, so it was not fully anonymised.");
-            return _known[(purpose, value)] = ShapePermutation.Map(key, purpose, value);
+            // Systems differ in how they pad an identifier and in its case, so neither may change who it belongs to.
+            string upper = value.ToUpperInvariant();
+            string mapped = ShapePermutation.Map(key, purpose, upper);
+            if (mapped.Length == value.Length && upper != value)
+                mapped = string.Create(mapped.Length, (mapped, value), static (span, s) =>
+                {
+                    for (int i = 0; i < span.Length; i++) span[i] = char.IsAsciiLetterLower(s.value[i]) ? char.ToLowerInvariant(s.mapped[i]) : s.mapped[i];
+                });
+            return _known[(purpose, value)] = mapped;
         }
     }
 
@@ -539,9 +627,41 @@ public sealed partial class Hl7Anonymizer
     private static bool IsCode(string raw, int maxLength, string system, Hl7Encoding e) =>
         raw.Length <= maxLength * 3 && raw.Split(e.SubComponentSeparator)
             .Select(sub => e.Unescape(sub)).All(sub => sub.Length <= maxLength
-                && (sub.Length == 0 || (CodeRegex().IsMatch(sub) && (!HasLongNumber(sub) || IsKnownLongCode(sub, system)))));
+                && (sub.Length == 0 || (CodeRegex().IsMatch(sub) && !LooksPersonal(sub) && (!HasLongNumber(sub) || IsKnownLongCode(sub, system)))));
 
-    [GeneratedRegex(@"^[0-2](\.[0-9]+){3,}\z")]
+    /// <summary>
+    /// A date written with a month name (<c>3-MAR-1980</c>), a date with separators (<c>12/3/1980</c>, <c>12-03-80</c>) or a UK
+    /// National Insurance number.
+    /// </summary>
+    private static bool LooksPersonal(string value)
+    {
+        if (OidRegex().IsMatch(value) || Guid.TryParseExact(value, "D", out _)) return false;
+        if (NamedDateRegex().IsMatch(value) || NationalInsuranceRegex().IsMatch(value)) return true;
+        var m = SeparatedDateRegex().Match(value);
+        if (!m.Success) return false;
+        string[] parts = [m.Groups[1].Value, m.Groups[3].Value, m.Groups[4].Value];
+        int year = Array.FindIndex(parts, p => p.Length == 4);
+        // Three short numbers can also be a version or a section, such as 2.5.1. With slashes, or two digits each, they are a date.
+        if (year < 0) return (m.Groups[2].Value == "/" || parts.All(p => p.Length == 2)) && IsDayAndMonth(parts[0], parts[1]) | IsDayAndMonth(parts[1], parts[2]);
+        if (year == 1 || parts.Count(p => p.Length == 4) > 1 || Number(parts[year]) is < 1800 or > 2199) return false;
+        return year == 0 ? IsDayAndMonth(parts[1], parts[2]) : IsDayAndMonth(parts[0], parts[1]);
+
+        static int Number(string s) => int.Parse(s, CultureInfo.InvariantCulture);
+        static bool IsDayAndMonth(string a, string b) => (Number(a), Number(b)) is ( >= 1 and <= 12, >= 1 and <= 31) or ( >= 1 and <= 31, >= 1 and <= 12);
+    }
+
+    [GeneratedRegex(@"([0-9]{1,4}[^A-Z0-9]*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[^A-Z0-9]*[0-9]{1,4}|(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[^A-Z0-9]*[0-9]{1,2}[^A-Z0-9]+([0-9]{4}|[0-9]{2}))(?![0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NamedDateRegex();
+
+    [GeneratedRegex(@"(?<![0-9])([0-9]{4}|[0-9]{1,2})([-./_])([0-9]{1,2})\2([0-9]{4}|[0-9]{1,2})(?![0-9])")]
+    private static partial Regex SeparatedDateRegex();
+
+    [GeneratedRegex(@"^[A-Z]{2}[0-9]{6}[A-D]\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NationalInsuranceRegex();
+
+    // Five parts or more (or a well-known start), none with a leading zero or as long as a patient number, so that dotted phone
+    // numbers and identifiers added to an OID do not count.
+    [GeneratedRegex(@"^(([01]\.[1-3]?[0-9]|2\.[1-9]?[0-9]{1,2})(\.(0|[1-9][0-9]{0,6})){3,}|1\.(2\.(826|840)|3\.6)(\.(0|[1-9][0-9]{0,6}))+)\z")]
     private static partial Regex OidRegex();
 
     /// <summary>
@@ -554,7 +674,7 @@ public sealed partial class Hl7Anonymizer
         foreach (char ch in value)
         {
             if (char.IsAsciiDigit(ch)) digits++;
-            else if (ch is not ('-' or '.' or '/' or ':' or '+' or '(' or ')')) digits = 0;
+            else if (char.IsAsciiLetter(ch)) digits = 0;
             if (digits == 8) return !OidRegex().IsMatch(value) && !Guid.TryParseExact(value, "D", out _);
         }
         return false;

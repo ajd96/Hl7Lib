@@ -3,7 +3,10 @@ namespace Hl7Lib.Output;
 /// <summary>What to do when the target file already exists.</summary>
 public enum OverwritePolicy
 {
-    /// <summary>Keep the existing file and add a suffix to the new one: <c>name_1.hl7</c>, <c>name_2.hl7</c>...</summary>
+    /// <summary>
+    /// Keep the existing file and add a suffix to the new one: <c>name_1.hl7</c>, <c>name_2.hl7</c>... After 99 of them, the
+    /// suffix is random.
+    /// </summary>
     Rename,
 
     /// <summary>Replace the existing file.</summary>
@@ -42,7 +45,11 @@ public sealed class FilePermissions
 /// </summary>
 internal static class SafeFile
 {
-    private const int MaxRenameAttempts = 10_000;
+    /// <summary>The end of the name of a quarantine report.</summary>
+    public const string ReportExtension = ".errors.txt";
+
+    /// <summary>After this many numbered names, a random one: counting further gets slower each time, and has to end somewhere.</summary>
+    private const int MaxNumberedNames = 100;
 
     /// <summary>Writes a file safely. Returns the final path, or null when skipped because the file exists.</summary>
     public static async Task<string?> WriteAsync(string path, OverwritePolicy policy,
@@ -90,11 +97,13 @@ internal static class SafeFile
 
             default:
                 string dir = Path.GetDirectoryName(finalPath)!;
-                string name = Path.GetFileNameWithoutExtension(finalPath);
-                string ext = Path.GetExtension(finalPath);
-                for (int i = 0; i < MaxRenameAttempts; i++)
+                // The clean-up finds quarantine reports by their whole ending, so the suffix goes before it.
+                string ext = finalPath.EndsWith(ReportExtension, StringComparison.OrdinalIgnoreCase) ? ReportExtension : Path.GetExtension(finalPath);
+                string name = Path.GetFileName(finalPath)[..^ext.Length];
+                for (int i = 0; i < MaxNumberedNames + 3; i++)
                 {
-                    string candidate = i == 0 ? finalPath : Path.Combine(dir, $"{name}_{i}{ext}");
+                    string suffix = i == 0 ? string.Empty : i < MaxNumberedNames ? $"_{i}" : $"_{Guid.NewGuid().ToString("N")[..12]}";
+                    string candidate = Path.Combine(dir, name + suffix + ext);
                     if (TryMoveNoReplace(temp, candidate)) return candidate;
                 }
                 throw new IOException($"Could not find a free file name for '{Path.GetFileName(finalPath)}'.");
@@ -133,13 +142,28 @@ internal static class SafeFile
         return options;
     }
 
-    public static string TempPathFor(string finalPath) =>
-        $"{finalPath}.{Guid.NewGuid():N}"[..(finalPath.Length + 9)] + ".tmp";
+    /// <summary>
+    /// The final name and a random ending. A name near the limit of 255 characters (bytes on Linux) is shortened to make room,
+    /// but keeps its extension: the clean-up goes by that.
+    /// </summary>
+    public static string TempPathFor(string finalPath)
+    {
+        const int longest = 240;
+        string name = Path.GetFileName(finalPath), ext = Path.GetExtension(name);
+        if (System.Text.Encoding.UTF8.GetByteCount(name) > longest)
+        {
+            int left = longest - System.Text.Encoding.UTF8.GetByteCount(ext);
+            name = left > 0 ? FileNamingStrategy.Truncate(name[..^ext.Length], left, left) + ext : FileNamingStrategy.Truncate(name, longest, longest);
+        }
+        return Path.Join(Path.GetDirectoryName(finalPath), $"{name}.{Guid.NewGuid().ToString("N")[..8]}.tmp");
+    }
 
     /// <summary>Renames without replacing. Returns false if the target already exists.</summary>
     private static bool TryMoveNoReplace(string source, string target)
     {
         if (File.Exists(target)) return false;
+        // .NET's rename is safe on Windows, but on Linux it could replace a file created since the line above.
+        if (OperatingSystem.IsLinux() && NativeFiles.TryRenameNoReplace(source, target) is { } renamed) return renamed;
         try
         {
             File.Move(source, target, overwrite: false);

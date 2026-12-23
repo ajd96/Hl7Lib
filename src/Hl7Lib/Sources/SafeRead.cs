@@ -1,5 +1,4 @@
-using System.Runtime.InteropServices;
-using System.Text;
+using Hl7Lib.Output;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hl7Lib.Sources;
@@ -7,7 +6,7 @@ namespace Hl7Lib.Sources;
 /// <summary>
 /// Opens files from folders that other systems can write to. Files are listed first and opened later, so a file could be
 /// swapped for a symbolic link (or a named pipe, which would block for ever) in between; the checks here are made on the
-/// file that was actually opened.
+/// file that was actually opened. A file another program still has open for writing is refused: it may be half finished.
 /// </summary>
 internal static class SafeRead
 {
@@ -19,13 +18,13 @@ internal static class SafeRead
     /// </param>
     public static FileStream Open(string path, string? root = null)
     {
-        if (root is not null) ThrowIfLink(path);
+        if (root is not null) NativeFiles.ThrowIfLink(path);
         FileStream stream;
         try
         {
             stream = OperatingSystem.IsWindows() ? OpenManaged(path)
-                : OperatingSystem.IsLinux() ? OpenLinux(path, noFollow: root is not null)
-                : throw new PlatformNotSupportedException("Hl7Lib supports Windows and Linux."); // the numbers below are Linux's
+                : OperatingSystem.IsLinux() ? OpenLinux(path, root)
+                : throw new PlatformNotSupportedException("Hl7Lib supports Windows and Linux."); // the numbers in NativeFiles are Linux's
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
@@ -33,14 +32,13 @@ internal static class SafeRead
         }
         try
         {
-            if (!stream.CanSeek) throw new IOException("Not a regular file.");
+            if (!stream.CanSeek || stream.SafeFileHandle.Type != FileHandleType.RegularFile) throw new IOException("Not a regular file.");
             if (root is not null)
             {
-                // Windows does not allow an open file to be replaced, so checking again after opening is enough there.
-                ThrowIfLink(path);
-                string top = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-                for (string? dir = Path.GetDirectoryName(Path.GetFullPath(path)); dir is not null && dir.Length > top.Length; dir = Path.GetDirectoryName(dir))
-                    ThrowIfLink(dir);
+                // Windows does not allow an open file, or a folder above it, to be replaced, so checking again after opening
+                // is enough there. On Linux the file was reached without following links.
+                NativeFiles.ThrowIfLink(path);
+                NativeFiles.ThrowIfLinkBetween(root, path);
             }
             return stream;
         }
@@ -65,47 +63,34 @@ internal static class SafeRead
         return result.ToArray();
     }
 
-    private static void ThrowIfLink(string path)
-    {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Symbolic links are not followed.");
-    }
-
     private static FileStream OpenManaged(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-    private static FileStream OpenLinux(string path, bool noFollow)
+    /// <summary>
+    /// A new process holds everything its parent has open until its own program starts, so a finished file can look
+    /// unfinished for a moment after any program is started. Look again before refusing it.
+    /// </summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    private static bool IsStillBeingWritten(SafeFileHandle handle)
     {
-        bool arm = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64 or Architecture.Armv6 or Architecture.Ppc64le;
-        // Read-only. O_NONBLOCK makes opening a named pipe return at once; it has no effect on regular files.
-        const int closeOnExec = 0x80000, nonBlock = 0x800;
-        int noFollowFlag = arm ? 0x8000 : 0x20000;
-        int flags = closeOnExec | nonBlock | (noFollow ? noFollowFlag : 0);
-        byte[] name = Encoding.UTF8.GetBytes(path + "\0");
-
-        int fd, error;
-        do
+        for (int look = 0; look < 6; look++)
         {
-            fd = open(name, flags);
-            error = fd < 0 ? Marshal.GetLastPInvokeError() : 0;
+            if (look > 0) Thread.Sleep(10);
+            if (!NativeFiles.IsBeingWritten(handle)) return false;
         }
-        while (error == 4 /* EINTR */);
+        return true;
+    }
 
-        if (fd < 0)
-        {
-            throw error switch
-            {
-                2 => new FileNotFoundException("The file no longer exists.", path),
-                1 or 13 => new UnauthorizedAccessException("Access to the file is denied."),
-                _ => new IOException($"The file could not be opened: {Marshal.GetPInvokeErrorMessage(error)}."),
-            };
-        }
-
-        var handle = new SafeFileHandle(fd, ownsHandle: true);
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    private static FileStream OpenLinux(string path, string? root)
+    {
+        SafeFileHandle handle = root is null ? NativeFiles.OpenRead(path) : NativeFiles.OpenReadBeneath(root, path);
         try
         {
-            // The same check .NET makes when it opens a file for shared reading: fail if a .NET program is still writing it.
-            if (IsLockedByAnother(handle, exclusive: false)) throw new IOException("The file is being used by another process.");
+            // The first is the check .NET makes when it opens a file for shared reading: fail if a .NET program is still
+            // writing it. Other programs take no lock, so ask the kernel about them.
+            if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || IsStillBeingWritten(handle))
+                throw new IOException("The file is being used by another process.");
             return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
         }
         catch
@@ -114,24 +99,4 @@ internal static class SafeRead
             throw;
         }
     }
-
-    /// <summary>
-    /// Linux only: takes a lock on an open file, and returns true if another program holds one that conflicts. .NET's own check
-    /// misses that on a mounted SMB share, where Linux answers "permission denied" instead of "would block".
-    /// </summary>
-    internal static bool IsLockedByAnother(SafeFileHandle handle, bool exclusive)
-    {
-        const int sharedLock = 1, exclusiveLock = 2, doNotWait = 4;
-        // Any other error means the file system has no locks: carry on, as .NET does.
-        return flock(handle, (exclusive ? exclusiveLock : sharedLock) | doNotWait) != 0
-            && Marshal.GetLastPInvokeError() is 11 /* EWOULDBLOCK */ or 13 /* EACCES */;
-    }
-
-#pragma warning disable SYSLIB1054, IDE1006, CA5392 // Simple C calls; the names are the C library's, which is not a file beside the app.
-    [DllImport("libc", SetLastError = true)]
-    private static extern int open(byte[] path, int flags);
-
-    [DllImport("libc", SetLastError = true)]
-    private static extern int flock(SafeFileHandle fd, int operation);
-#pragma warning restore SYSLIB1054, IDE1006, CA5392
 }
