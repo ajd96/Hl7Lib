@@ -1,4 +1,4 @@
-# Local release checks for Windows: run before tagging or publishing a release. Nothing here runs on GitHub.
+# Local release checks for Windows: run before tagging or publishing a release. The Windows tests workflow, started by hand, also runs this.
 #   pwsh ./build/release-check.ps1      (or: powershell -ExecutionPolicy Bypass -File build\release-check.ps1)
 # Optional: $env:HL7LIB_SQL_CONNECTION = '...' to include the SQL Server integration tests.
 $ErrorActionPreference = 'Stop'

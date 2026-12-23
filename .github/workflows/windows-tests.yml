@@ -1,0 +1,95 @@
+# Runs every test on free standard GitHub-hosted Windows machines. Started by hand only:
+# Actions > Windows tests > Run workflow. Everything else is built, tested and scanned locally.
+name: Windows tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, ${{ matrix.shell }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, shell: pwsh }
+          - { os: windows-2022, shell: powershell }
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show versions
+        run: |
+          [Environment]::OSVersion.VersionString
+          dotnet --version
+
+      - name: Start SQL Server Express LocalDB
+        run: |
+          $exe = Get-ChildItem 'C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $exe.FullName create Hl7Test -s
+          if ($LASTEXITCODE -ne 0) { throw 'LocalDB did not start.' }
+          Add-Type -AssemblyName System.Data
+          $c = [System.Data.SqlClient.SqlConnection]::new('Server=(localdb)\Hl7Test;Integrated Security=true;Connect Timeout=60')
+          $c.Open()
+          $q = $c.CreateCommand(); $q.CommandText = 'CREATE DATABASE Hl7Test; SELECT @@VERSION'
+          $q.ExecuteScalar()
+          $c.Close()
+          'HL7LIB_SQL_CONNECTION=Server=(localdb)\Hl7Test;Database=Hl7Test;Integrated Security=true' >> $env:GITHUB_ENV
+
+      # A share on this machine, two throwaway accounts and a random password. All of it goes when the machine is deleted.
+      - name: Create a test share
+        run: |
+          $key = 'Aa1!' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(20))
+          "::add-mask::$key"
+          $secure = ConvertTo-SecureString $key -AsPlainText -Force
+          New-LocalUser hl7share -Password $secure | Out-Null
+          New-LocalUser hl7other -Password $secure | Out-Null
+          $folder = (New-Item -ItemType Directory "$env:RUNNER_TEMP\hl7share").FullName
+          icacls $folder /grant 'hl7share:(OI)(CI)M' | Out-Null
+          New-SmbShare -Name hl7test -Path $folder -ChangeAccess "$env:COMPUTERNAME\hl7share" | Out-Null
+          @"
+          HL7LIB_SHARE_PATH=\\localhost\hl7test
+          HL7LIB_SHARE_FOLDER=$folder
+          HL7LIB_SHARE_USER=$env:COMPUTERNAME\hl7share
+          HL7LIB_SHARE_OTHER_USER=$env:COMPUTERNAME\hl7other
+          HL7LIB_SHARE_KEY=$key
+          "@ >> $env:GITHUB_ENV
+
+      - name: Release check, including all tests
+        run: |
+          & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File build/release-check.ps1
+          exit $LASTEXITCODE
+
+      - name: List every test and its result
+        if: ${{ !cancelled() }}
+        run: |
+          dotnet build Hl7Lib.slnx -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test --solution Hl7Lib.slnx -c Release --no-build --output Detailed
+          exit $LASTEXITCODE
+
+      # Runs the script's own secret check against a planted, made-up secret, so a check that never finds anything is noticed.
+      - name: Check that the release check finds a planted secret
+        if: ${{ !cancelled() }}
+        run: |
+          Set-Content planted.txt ('pass' + 'word = "Fictional12345"')
+          Set-Content planted2.txt ('pass' + 'word=Fictional12345')
+          git add planted.txt planted2.txt
+          $lines = Get-Content build/release-check.ps1
+          $at = ($lines | Select-String -SimpleMatch '$found = git grep').LineNumber
+          Set-Content "$env:RUNNER_TEMP\scan.ps1" ($lines[($at - 1)..$at])
+          & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\scan.ps1"
+          if ($LASTEXITCODE -eq 0) { throw 'The planted secret was not found.' }
+          exit 0
