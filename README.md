@@ -11,6 +11,8 @@ A lightweight HL7 v2 library for .NET 11, on Windows and Linux. It can:
 
 An optional package reads messages from Microsoft SQL Server and writes results back to it.
 
+It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems).
+
 | Project | What it is |
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
@@ -19,6 +21,26 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
+
+## Supported systems
+
+The same packages work everywhere: there is nothing to choose or install per system beyond .NET 11 itself. Microsoft lists
+[the systems that .NET 11 supports](https://github.com/dotnet/core/blob/main/release-notes/11.0/supported-os.md). These have been tested with every test here:
+
+| System | x64 | ARM64 |
+|---|---|---|
+| Windows 11 | Not tested on an Intel or AMD computer; the x64 build of .NET was tested on ARM, where Windows emulates it | Yes |
+| Windows Server 2025, 2022 | Yes | .NET 11 doesn't support it |
+| Ubuntu 24.04, Debian 13 | Yes | Yes |
+| Red Hat Enterprise Linux 10, 9 and 8, AlmaLinux 10, Rocky Linux 10, Oracle Linux 10 | Yes | Yes |
+| Fedora 44, openSUSE Leap 16.0, Amazon Linux 2023, Azure Linux 3.0 | Yes | Yes |
+| Alpine 3.24 | Yes | Yes |
+| Arch Linux, openSUSE Tumbleweed | Yes | No |
+
+- The Linux distributions other than Ubuntu were tested in containers, which use the kernel of the computer they run on.
+- 32-bit systems are not tested.
+- **SQL Server on Alpine:** `Hl7Lib.SqlServer` needs ICU. Microsoft's small Alpine images leave it out, and connecting then fails with "Globalization Invariant Mode is not supported". Add it: `apk add icu-libs icu-data-full` and set `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false`. `Hl7Lib` itself works without it.
+- **SQL Server and ARM:** SQL Server itself has no ARM version, but an ARM computer can connect to one elsewhere. On Linux ARM, `Hl7Lib.SqlServer` was tested against Azure SQL Edge, a retired product with the same engine, and not against SQL Server on another computer. LocalDB runs emulated on Windows 11 on ARM; from an ARM build of .NET, connect to its pipe name (`SqlLocalDB info <instance>` shows it), not to `(localdb)\<instance>`.
 
 ## Build and test
 
@@ -59,8 +81,15 @@ of materials) per package to `artifacts/sbom/`. It runs locally.
 ```
 
 To test on Windows without a Windows computer, start the **Windows tests** workflow by hand from the repository's
-Actions tab. It runs the release check on Windows Server 2025 and 2022, with SQL Server LocalDB and a test share, on
+Actions tab. It runs the release check on Windows Server 2025 and 2022 and on Windows 11 (ARM), with SQL Server LocalDB
+and a test share. The **Linux ARM tests** workflow does the same on Linux ARM, with other distributions too. Both use
 GitHub's standard machines (free while the repository is public). Nothing else runs on GitHub.
+
+To test on other Linux distributions, in containers (needs Docker):
+
+```bash
+./build/linux-distros.sh
+```
 
 On Linux, run the tests as an ordinary user and as root: each skips a few tests that only the other can run. The tests
 that use a network share run when `HL7LIB_MOUNT_PATH` is set; `LinuxTests.cs` describes the share they need.
@@ -513,4 +542,4 @@ and commit the changed lock files.
 - **Shares on Linux** must be mounted by the OS before use.
 - **Windows and Linux only.** macOS is not supported: reading files there throws `PlatformNotSupportedException`.
 - **Windows shares are tested on one computer only:** signing in to a share, copying and moving were tested with a share and local accounts on the same machine. Test copying between two servers, and signing in with a domain account, on your own Windows servers before production use.
-- **Linux shares are tested on one computer only:** copying and moving were tested on x64 Ubuntu 24.04 with an encrypted SMB 3.1.1 share that the same machine served (Samba) and mounted. Test with your own file server before production use.
+- **Linux shares are tested on one computer only:** copying and moving were tested on Ubuntu 24.04, x64 and ARM64, with an encrypted SMB 3.1.1 share that the same machine served (Samba) and mounted. Test with your own file server before production use.

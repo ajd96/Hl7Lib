@@ -10,15 +10,18 @@ permissions:
 
 jobs:
   test:
-    name: ${{ matrix.os }}, ${{ matrix.shell }}
+    name: ${{ matrix.os }}, ${{ matrix.dotnet }}, ${{ matrix.shell }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2025, shell: pwsh }
-          - { os: windows-2022, shell: powershell }
+          - { os: windows-2025, dotnet: x64, shell: pwsh }
+          - { os: windows-2022, dotnet: x64, shell: powershell }
+          # GitHub has Windows 11 on ARM only. The second one runs the x64 build of .NET on it, which Windows emulates.
+          - { os: windows-11-arm, dotnet: arm64, shell: pwsh }
+          - { os: windows-11-arm, dotnet: x64, shell: powershell }
     defaults:
       run:
         shell: pwsh
@@ -30,23 +33,50 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install .NET 11
+        if: matrix.os == 'windows-11-arm'
+        run: |
+          Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile "$env:RUNNER_TEMP\dotnet-install.ps1"
+          $folder = "$env:RUNNER_TEMP\dotnet"
+          & "$env:RUNNER_TEMP\dotnet-install.ps1" -Channel 11.0 -Architecture ${{ matrix.dotnet }} -InstallDir $folder -NoPath
+          $folder >> $env:GITHUB_PATH
+          "DOTNET_ROOT=$folder" >> $env:GITHUB_ENV
+
       - name: Show versions
         run: |
-          [Environment]::OSVersion.VersionString
+          (Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, OSArchitecture | Out-String).Trim()
           dotnet --version
+          $rid = (dotnet --info | Select-String '^\s*RID:\s*(\S+)').Matches[0].Groups[1].Value
+          $rid
+          if ($rid -ne 'win-${{ matrix.dotnet }}') { throw 'Not the .NET build this run is meant to test.' }
+
+      # There is no ARM version: Windows emulates the x64 one.
+      - name: Install SQL Server Express LocalDB
+        if: matrix.os == 'windows-11-arm'
+        run: |
+          $msi = "$env:RUNNER_TEMP\SqlLocalDB.msi"
+          Invoke-WebRequest https://download.microsoft.com/download/3/8/d/38de7036-2433-4207-8eae-06e247e17b25/SqlLocalDB.msi -OutFile $msi
+          $signature = Get-AuthenticodeSignature $msi
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'Not signed by Microsoft.' }
+          $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', 'IACCEPTSQLLOCALDBLICENSETERMS=YES' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The installer failed: $($p.ExitCode)." }
 
       - name: Start SQL Server Express LocalDB
         run: |
           $exe = Get-ChildItem 'C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe' | Sort-Object FullName | Select-Object -Last 1
           & $exe.FullName create Hl7Test -s
           if ($LASTEXITCODE -ne 0) { throw 'LocalDB did not start.' }
+          $server = '(localdb)\Hl7Test'
+          # ARM programs cannot load LocalDB's x64 library, which looks up that name. They can use the pipe it stands for.
+          if ('${{ matrix.os }}' -eq 'windows-11-arm') { $server = (& $exe.FullName info Hl7Test | Select-String 'np:\S+').Matches[0].Value }
           Add-Type -AssemblyName System.Data
-          $c = [System.Data.SqlClient.SqlConnection]::new('Server=(localdb)\Hl7Test;Integrated Security=true;Connect Timeout=60')
+          $c = [System.Data.SqlClient.SqlConnection]::new("Server=$server;Integrated Security=true;Connect Timeout=60")
           $c.Open()
           $q = $c.CreateCommand(); $q.CommandText = 'CREATE DATABASE Hl7Test; SELECT @@VERSION'
           $q.ExecuteScalar()
           $c.Close()
-          'HL7LIB_SQL_CONNECTION=Server=(localdb)\Hl7Test;Database=Hl7Test;Integrated Security=true' >> $env:GITHUB_ENV
+          if ('${{ matrix.dotnet }}' -eq 'x64') { $server = '(localdb)\Hl7Test' }
+          "HL7LIB_SQL_CONNECTION=Server=$server;Database=Hl7Test;Integrated Security=true$(if ($server -like 'np:*') { ';Encrypt=false' })" >> $env:GITHUB_ENV
 
       # A share on this machine, two throwaway accounts and a random password. All of it goes when the machine is deleted.
       - name: Create a test share
