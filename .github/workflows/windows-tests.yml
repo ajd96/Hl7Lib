@@ -70,6 +70,35 @@ jobs:
           HL7LIB_SHARE_KEY=$key
           "@ >> $env:GITHUB_ENV
 
+      - name: Share details (temporary)
+        run: |
+          Add-Type -Namespace W -Name N -MemberDefinition @'
+          [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct R { public int a, b, c, d; public string l, r, m, p; }
+          [DllImport("mpr.dll", CharSet = CharSet.Unicode)] public static extern int WNetAddConnection2W(ref R n, string p, string u, int f);
+          [DllImport("mpr.dll", CharSet = CharSet.Unicode)] public static extern int WNetCancelConnection2W(string n, int f, bool force);
+          public static int Add(string s, string k, string u) { var r = new R { b = 1, r = s }; return WNetAddConnection2W(ref r, k, u, 0); }
+          '@
+          function Conns { Get-SmbConnection | Select-Object ServerName, ShareName, UserName, Credential, NumOpens | Format-Table -AutoSize | Out-String }
+          $u = $env:HL7LIB_SHARE_USER; $o = $env:HL7LIB_SHARE_OTHER_USER; $k = $env:HL7LIB_SHARE_KEY
+          Get-SmbShareAccess hl7test | Format-Table | Out-String
+          '--- runner account, no sign-in'
+          Test-Path '\\127.0.0.2\hl7test'; Conns
+          '--- connect, no use, cancel'
+          $s = '\\127.0.0.3\hl7test'
+          "add $([W.N]::Add($s, $k, $u))"; Conns; "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))"; Conns
+          "after: $(Test-Path $s)"; Conns
+          '--- connect, use, cancel'
+          $s = '\\127.0.0.4\hl7test'
+          "add $([W.N]::Add($s, $k, $u))"; "during: $(Test-Path $s)"; Conns
+          "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))"; Conns
+          1..20 | % { "cancel again $([W.N]::WNetCancelConnection2W($s, 0, $false)) exists $(Test-Path $s)"; Start-Sleep 1 }; Conns
+          '--- other account'
+          $s = '\\127.0.0.5\hl7test'
+          "add $([W.N]::Add($s, $k, $o))"; Conns; "during: $(Test-Path $s)"; "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))"
+          '--- wrong key'
+          "add $([W.N]::Add('\\127.0.0.6\hl7test', 'nope', $u))"
+          exit 0
+
       - name: Release check, including all tests
         run: |
           & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File build/release-check.ps1
