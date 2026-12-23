@@ -182,24 +182,6 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
-    public async Task Move_does_not_delete_through_a_folder_swapped_for_a_link()
-    {
-        var date = DateTime.UtcNow.AddDays(-1);
-        string sent = Write("in/sub", "a.hl7"), other = Write("other", "a.hl7");
-        File.SetLastWriteTimeUtc(sent, date);
-        File.SetLastWriteTimeUtc(other, date);
-        var audit = new CallbackAuditSink(e =>
-        {
-            if (e.Type != Hl7AuditEventType.FileTransferred) return;
-            Directory.Move(_dir.Sub("in/sub"), Path.Combine(_dir.Path, "moved")); // after the copy, before the delete
-            Directory.CreateSymbolicLink(Path.Combine(_dir.Path, "in", "sub"), Path.GetDirectoryName(other)!);
-        });
-        var report = await new Hl7FileTransfer(new() { Mode = TransferMode.Move, Audit = audit }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], recursive: true, cancellationToken: Ct);
-        Assert.True(File.Exists(other));
-        Assert.NotNull(report.Results[0].Error);
-    }
-
-    [Fact]
     public async Task A_program_in_another_language_that_is_still_writing_is_noticed()
     {
         string path = Path.Combine(_dir.Sub("in"), "x.hl7");

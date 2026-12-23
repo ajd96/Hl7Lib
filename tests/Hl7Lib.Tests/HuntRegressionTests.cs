@@ -641,6 +641,79 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Matches(@"\.hl7\.[0-9a-f]{8}\.tmp$", SafeFile.TempPathFor(Path.Combine(_dir.Path, name))); // what the clean-up looks for
     }
 
+    [Fact]
+    public async Task Move_does_not_delete_through_a_folder_swapped_for_a_link()
+    {
+        var date = DateTime.UtcNow.AddDays(-1);
+        string sent = Write("in/sub", "a.hl7"), other = Write("other", "a.hl7");
+        File.SetLastWriteTimeUtc(sent, date);
+        File.SetLastWriteTimeUtc(other, date);
+        bool swapped = false;
+        var audit = new CallbackAuditSink(e =>
+        {
+            if (e.Type != Hl7AuditEventType.FileTransferred) return;
+            Directory.Move(_dir.Sub("in/sub"), Path.Combine(_dir.Path, "moved")); // after the copy, before the delete
+            swapped = TryLinkFolder(Path.Combine(_dir.Path, "in", "sub"), Path.GetDirectoryName(other)!);
+        });
+        var report = await new Hl7FileTransfer(new() { Mode = TransferMode.Move, Audit = audit }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], recursive: true, cancellationToken: Ct);
+        Assert.SkipUnless(swapped, "This account may not create links.");
+        Assert.True(File.Exists(other));
+        Assert.NotNull(report.Results[0].Error);
+    }
+
+    [Fact]
+    public async Task Files_behind_a_link_stay_safe_while_folders_are_being_swapped()
+    {
+        string other = _dir.Sub("other"), root = _dir.Sub("in"), sub = Path.Combine(root, "sub"), aside = Path.Combine(_dir.Path, "aside");
+        for (int i = 0; i < 40; i++)
+        {
+            File.SetLastWriteTimeUtc(Write("other", $"{i}.hl7"), DateTime.UtcNow.AddDays(-9));
+        }
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        stop.CancelAfter(TimeSpan.FromSeconds(3));
+        int swaps = 0;
+        var swapper = Task.Run(() =>
+        {
+            for (int n = 0; !stop.IsCancellationRequested; n++)
+            {
+                try
+                {
+                    // The same names, sizes and dates as the files behind the link.
+                    for (int i = 0; i < 40; i++) File.SetLastWriteTimeUtc(Write("in/sub", $"{i}.hl7"), DateTime.UtcNow.AddDays(-9));
+                    Directory.Move(sub, aside);
+                    if (TryLinkFolder(sub, other)) swaps++;
+                    Thread.Sleep(n % 5);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Windows does not let a folder go while it is in use.
+                }
+                finally
+                {
+                    try
+                    {
+                        if (Directory.Exists(sub) && new DirectoryInfo(sub).LinkTarget is not null) Directory.Delete(sub);
+                        if (Directory.Exists(aside)) Directory.Delete(aside, recursive: true);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Next time round.
+                    }
+                }
+            }
+        }, Ct);
+        var transfer = new Hl7FileTransfer(new() { Mode = TransferMode.Move, RetryCount = 0, OverwritePolicy = OverwritePolicy.Overwrite });
+        var cleaner = new Hl7RetentionCleaner(new() { Directory = root, MaxAge = TimeSpan.FromDays(1), Recursive = true, DeleteEmptyFolders = true });
+        while (!stop.IsCancellationRequested)
+        {
+            await transfer.TransferFolderAsync(root, [_dir.Sub("out")], recursive: true, cancellationToken: Ct);
+            cleaner.Run(Ct);
+        }
+        await swapper;
+        Assert.SkipUnless(swaps > 0, "This account may not create links.");
+        Assert.Equal(40, _dir.Files("other").Length);
+    }
+
     // ----- Fifth round -----
 
     [Fact]
@@ -672,5 +745,27 @@ public sealed class HuntRegressionTests : IDisposable
             Assert.Throws<Hl7Exception>(() => new Hl7Anonymizer().Anonymize(Msh + evn + "PID|1|Q7731|Q7731||SMITHERS^JO\r"));
         Assert.Contains("|GBR|8859/1", new Hl7Anonymizer().Anonymize(string.Join('|', header) + "\rPID|1||Q7731\r"), StringComparison.Ordinal);
         Assert.Contains("|SPM", new Hl7Anonymizer().Anonymize("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1|||||SPM\r"), StringComparison.Ordinal);
+    }
+
+    // ----- Sixth round -----
+
+    [Fact]
+    public void Segments_joined_by_a_lost_line_break_are_not_anonymised()
+    {
+        string[] segments = ["PID|1||Q7731||SMITHERS^JO|||F", "NK1|1|SMITHERS^AL|SPO", "PV1|1|I|W1||||Q7731^SMITHERS", "ORC|RE|Q7731", "OBX|1|TX|N^Note||text", "GT1|1||SMITHERS^AL"];
+        foreach (string first in segments)
+        {
+            foreach (string second in segments)
+            {
+                foreach (string end in (string[])["", "|", "|7", "|mmol/L"])
+                {
+                    if (second.StartsWith("ORC", StringComparison.Ordinal) && !end.EndsWith('|') && !end.EndsWith('7')) continue; // could be a word
+                    Assert.Throws<Hl7Exception>(() => new Hl7Anonymizer().Anonymize(Msh + first + end + second + "\r"));
+                }
+            }
+        }
+        // Ordinary values that end in the same letters.
+        foreach (string text in (string[])["DG1|1||PID||20260101\r", "OBX|1|ST|LIPID||RAPID||\r", "OBX|1|ST|X^RAPID||CONTROL|1\r"])
+            Assert.Contains(text[..5], new Hl7Anonymizer().Anonymize(Msh + text), StringComparison.Ordinal);
     }
 }

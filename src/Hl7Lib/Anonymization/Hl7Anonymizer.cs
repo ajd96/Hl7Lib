@@ -332,9 +332,11 @@ public sealed partial class Hl7Anonymizer
         // When the line break after the header is lost, the patient's fields become header fields, some of which are kept.
         if (DamagedHeaderField(message.Header) is { } damaged)
             throw new Hl7Exception($"MSH-{damaged} does not hold what it should, so the header may be damaged and hold patient data. The message was not anonymised.");
-        // The same goes for EVN, which comes between the header and the patient in most messages about patients.
-        if (message.GetSegments("EVN").Any(evn => evn.Fields.Any(f => PatientSegmentAtEndRegex().IsMatch(f.Raw))))
-            throw new Hl7Exception("The line break after the EVN segment is missing, so it holds patient data. The message was not anonymised.");
+        for (int i = 1; i < message.Segments.Count; i++)
+        {
+            if (_rules.ContainsKey(message.Segments[i].Name) && HoldsAnotherSegment(message.Segments[i]))
+                throw new Hl7Exception($"The line break after segment {i + 1} ({message.Segments[i].Name}) seems to be missing, so patient data may be in the wrong fields. The message was not anonymised.");
+        }
         var pseudonyms = new Pseudonyms(_key, cancellationToken);
 
         // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
@@ -387,8 +389,30 @@ public sealed partial class Hl7Anonymizer
     [GeneratedRegex(@"^([0-9](\.[0-9]{1,2}){0,3})?\z")]
     private static partial Regex VersionRegex();
 
-    [GeneratedRegex(@"(^|[^A-Za-z])PID\z")]
-    private static partial Regex PatientSegmentAtEndRegex();
+    /// <summary>
+    /// True when a field ends in the name of another segment and the field after it looks like that segment's first: a line
+    /// break was lost between the two.
+    /// </summary>
+    private static bool HoldsAnotherSegment(Hl7Segment segment)
+    {
+        for (int f = 1; f < segment.FieldCount; f++)
+        {
+            string raw = segment.Fields[f - 1].Raw;
+            if (!JoinedSegmentRegex().IsMatch(raw) || !SetIdRegex().IsMatch(segment.Fields[f].Raw)) continue;
+            // Also the abbreviation of a diagnosis.
+            if (raw == "PID" && segment.Name.Equals("DG1", StringComparison.OrdinalIgnoreCase) && f == 3) continue;
+            return true;
+        }
+        return false;
+    }
+
+    // Not the words rapid, lipid, cupid, vapid, torpid and insipid.
+    [GeneratedRegex(@"((?<!RA|LI|CU|VA|TOR|INSI)PID|AL1|DG1|GT1|IN[123]|MRG|NK1|OBR|OBX|PD1|PR1|PV[12]|(?<![A-Za-z])(ACC|ORC|ROL|RXA|SCH|SPM|TXA))\z")]
+    private static partial Regex JoinedSegmentRegex();
+
+    /// <summary>A sequence number or an order control code, or nothing.</summary>
+    [GeneratedRegex(@"^([0-9]{0,4}|[A-Z]{2})\z")]
+    private static partial Regex SetIdRegex();
 
     [GeneratedRegex(@"(ACC|AIG|AIL|AIP|AIS|AL1|ARV|DB1|DG1|ERR|EVN|FT1|GT1|IN[123]|MFI|MRG|MSA|NK1|NTE|OBR|OBX|ORC|PD1|PID|PR1|PV[12]|QAK|QPD|QRD|RCP|RGS|ROL|RX[A-Z]|SCH|SFT|SPM|TXA|UAC|Z[A-Z0-9]{2})\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SegmentNameAtEndRegex();
