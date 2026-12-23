@@ -83,19 +83,19 @@ jobs:
           Get-SmbShareAccess hl7test | Format-Table | Out-String
           function Fresh($t) { Restart-Service LanmanWorkstation -Force -WarningAction SilentlyContinue; Start-Sleep 1; "--- $t" }
           function Cancel { "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))" }
-          foreach ($s in '\\localhost\hl7test', "\\$env:COMPUTERNAME\hl7test") {
+          foreach ($s in "\\localhost\hl7test") {
             "##### $s"
             Fresh 'runner account, no sign-in'
-            "exists $(Test-Path $s)"; Conns
+            "exists $([IO.Directory]::Exists($s))"; Conns
             Fresh 'connect, cancel, look'
-            "add $([W.N]::Add($s, $k, $u))"; Conns; Cancel; Conns; "after $(Test-Path $s)"; Conns
+            "add $([W.N]::Add($s, $k, $u))"; Conns; Cancel; Conns; "after $([IO.Directory]::Exists($s))"; Conns
             Fresh 'connect, look, cancel, look'
-            "add $([W.N]::Add($s, $k, $u))"; "during $(Test-Path $s)"; Conns; Cancel; Conns
-            1..12 | % { "after ${_}s: exists $(Test-Path $s)"; Start-Sleep 1 }; Conns; Cancel
+            "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; Conns; Cancel; Conns
+            1..12 | % { "after ${_}s: exists $([IO.Directory]::Exists($s))"; Start-Sleep 1 }; Conns; Cancel
             Fresh 'connect, look, cancel, wait 15s without looking'
-            "add $([W.N]::Add($s, $k, $u))"; "during $(Test-Path $s)"; Cancel; Start-Sleep 15; Conns; "after $(Test-Path $s)"; Conns
+            "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; Cancel; Start-Sleep 15; Conns; "after $([IO.Directory]::Exists($s))"; Conns
             Fresh 'other account'
-            "add $([W.N]::Add($s, $k, $o))"; Conns; "during $(Test-Path $s)"; Cancel
+            "add $([W.N]::Add($s, $k, $o))"; Conns; "during $([IO.Directory]::Exists($s))"; Cancel
             Fresh 'wrong key'
             "add $([W.N]::Add($s, 'nope', $u))"
             Fresh 'first account, then the other'
