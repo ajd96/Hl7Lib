@@ -23,7 +23,9 @@ internal static class SafeRead
         FileStream stream;
         try
         {
-            stream = OperatingSystem.IsWindows() ? OpenManaged(path) : OpenUnix(path, noFollow: root is not null);
+            stream = OperatingSystem.IsWindows() ? OpenManaged(path)
+                : OperatingSystem.IsLinux() ? OpenLinux(path, noFollow: root is not null)
+                : throw new PlatformNotSupportedException("Hl7Lib supports Windows and Linux."); // the numbers below are Linux's
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
@@ -72,14 +74,12 @@ internal static class SafeRead
     private static FileStream OpenManaged(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-    private static FileStream OpenUnix(string path, bool noFollow)
+    private static FileStream OpenLinux(string path, bool noFollow)
     {
-        bool mac = !OperatingSystem.IsLinux();
         bool arm = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64 or Architecture.Armv6 or Architecture.Ppc64le;
         // Read-only. O_NONBLOCK makes opening a named pipe return at once; it has no effect on regular files.
-        int closeOnExec = mac ? 0x1000000 : 0x80000;
-        int nonBlock = mac ? 0x4 : 0x800;
-        int noFollowFlag = mac ? 0x100 : arm ? 0x8000 : 0x20000;
+        const int closeOnExec = 0x80000, nonBlock = 0x800;
+        int noFollowFlag = arm ? 0x8000 : 0x20000;
         int flags = closeOnExec | nonBlock | (noFollow ? noFollowFlag : 0);
         byte[] name = Encoding.UTF8.GetBytes(path + "\0");
 
@@ -106,7 +106,7 @@ internal static class SafeRead
         {
             // The same check .NET makes when it opens a file for shared reading: fail if a .NET program is still writing it.
             const int sharedLock = 1, doNotWait = 4;
-            if (flock(fd, sharedLock | doNotWait) != 0 && Marshal.GetLastPInvokeError() == (mac ? 35 : 11))
+            if (flock(fd, sharedLock | doNotWait) != 0 && Marshal.GetLastPInvokeError() == 11 /* EWOULDBLOCK */)
                 throw new IOException("The file is being used by another process.");
             return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
         }

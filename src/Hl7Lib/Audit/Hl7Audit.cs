@@ -48,7 +48,7 @@ public sealed record Hl7AuditEvent
     public string Host { get; init; } = Environment.MachineName;
 
     /// <summary>The account the process ran as.</summary>
-    public string Account { get; init; } = Environment.UserDomainName is { Length: > 0 } d && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()
+    public string Account { get; init; } = OperatingSystem.IsWindows() && Environment.UserDomainName is { Length: > 0 } d
         ? $@"{d}\{Environment.UserName}"
         : Environment.UserName;
 
@@ -147,7 +147,7 @@ public sealed class CallbackAuditSink(Action<Hl7AuditEvent> callback) : IHl7Audi
 /// Appends events as JSON Lines (one JSON object per line) to <c>audit-yyyyMMdd.jsonl</c> files in a folder,
 /// one file per UTC day. Only one writer can use a file: when several processes or sinks share the folder, the others
 /// write <c>audit-yyyyMMdd_2.jsonl</c>, <c>_3</c>... (as does an account that may not write to the first account's file), so read <c>audit-*.jsonl</c> to get everything. Lines are only ever appended, and each is flushed to the operating system before
-/// <see cref="Write"/> returns. On Linux/macOS new files are 0640 by default. Thread-safe.
+/// <see cref="Write"/> returns. On Linux new files are 0640 by default. Thread-safe.
 /// </summary>
 /// <remarks>
 /// For tamper resistance, give the audit folder to a separate account that the processing service can only
@@ -209,7 +209,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             Mode = FileMode.Append,
             Access = FileAccess.Write,
             // Others may read the log while it is written, but never write to it: two writers would overwrite each other's
-            // lines. On Linux and macOS only FileShare.None takes the lock that stops a second .NET writer; it is advisory,
+            // lines. On Linux only FileShare.None takes the lock that stops a second .NET writer; it is advisory,
             // so tail, log shippers and so on can still read the file.
             Share = OperatingSystem.IsWindows() ? FileShare.Read : FileShare.None,
         };

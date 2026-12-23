@@ -21,7 +21,7 @@ public sealed class SecurityTests : IDisposable
     private const UnixFileMode Mode0640 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
     private const UnixFileMode Mode0750 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
 
-    // ----- Finding 1: patient data readable by every local account (Linux/macOS) ------------------------
+    // ----- Finding 1: patient data readable by every local account (Linux) ------------------------
 
     [Fact]
     public async Task Written_files_and_new_folders_are_not_readable_by_other_users()

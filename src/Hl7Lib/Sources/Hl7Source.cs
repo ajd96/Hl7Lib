@@ -78,7 +78,7 @@ public static class Hl7Source
     internal static EnumerationOptions FolderEnumeration(bool recursive, bool followSymbolicLinks) => new()
     {
         RecurseSubdirectories = recursive,
-        MatchCasing = MatchCasing.CaseInsensitive, // same behaviour on Windows, macOS and Linux
+        MatchCasing = MatchCasing.CaseInsensitive, // same behaviour on Windows and Linux
         IgnoreInaccessible = true,                 // an unreadable sub-folder is skipped rather than ending the run
         AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (followSymbolicLinks ? 0 : FileAttributes.ReparsePoint),
     };

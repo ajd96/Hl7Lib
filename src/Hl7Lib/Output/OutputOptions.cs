@@ -35,7 +35,7 @@ public sealed class Hl7FileWriteOptions
     /// <summary>Text written between messages in a multi-message file without batch headers. Default: nothing.</summary>
     public string MessageSeparator { get; set; } = string.Empty;
 
-    /// <summary>Linux/macOS permissions for new files and folders. Default: 0640 files, 0750 folders.</summary>
+    /// <summary>Linux permissions for new files and folders. Default: 0640 files, 0750 folders.</summary>
     public FilePermissions Permissions { get; set; } = FilePermissions.Default;
 
     internal Hl7FileWriteOptions WithOverwritePolicy(OverwritePolicy policy) => new()
@@ -97,7 +97,7 @@ public sealed class OutputOptions
 
 /// <summary>
 /// Decides the file name (without folder or extension) for each message. Names are cleaned so they are
-/// valid on Windows, macOS and Linux.
+/// valid on Windows and Linux.
 /// </summary>
 public sealed class FileNamingStrategy
 {

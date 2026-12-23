@@ -1,0 +1,412 @@
+using System.Diagnostics;
+using System.Runtime.Versioning;
+using Hl7Lib.Audit;
+using Hl7Lib.Output;
+using Hl7Lib.Processing;
+using Hl7Lib.Retention;
+using Hl7Lib.Sources;
+using Hl7Lib.Transfer;
+using Hl7Lib.Validation;
+
+namespace Hl7Lib.Tests;
+
+/// <summary>Behaviour that only Linux has: file modes, advisory file locks, symbolic links and names Windows does not allow.</summary>
+[SupportedOSPlatform("linux")]
+public sealed class LinuxTests : IDisposable
+{
+    private const UnixFileMode Mode0640 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+    private const UnixFileMode Mode0750 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+    private const UnixFileMode Everyone = (UnixFileMode)0b111_111_111;
+
+    private readonly TempDir _dir;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public LinuxTests()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "Checks Linux behaviour.");
+        _dir = new TempDir();
+    }
+
+    public void Dispose() => _dir?.Dispose();
+
+    private string Write(string folder, string name, string text = "content")
+    {
+        string path = Path.Combine(_dir.Sub(folder), name);
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunAsync(string program, params string[] arguments)
+    {
+        using var p = Process.Start(new ProcessStartInfo(program, arguments) { RedirectStandardOutput = true, RedirectStandardError = true })!;
+        string output = await p.StandardOutput.ReadToEndAsync(Ct);
+        await p.WaitForExitAsync(Ct);
+        return (p.ExitCode, output);
+    }
+
+    // ----- Permissions -----
+
+    [Theory]
+    [InlineData(OutputMode.FilePerMessage)]
+    [InlineData(OutputMode.SingleFile)]
+    public async Task Output_quarantine_and_audit_files_cannot_be_read_by_other_accounts(OutputMode mode)
+    {
+        using (var sink = new JsonLinesAuditSink(Path.Combine(_dir.Path, "new", "audit")))
+        {
+            var options = new Hl7ProcessingOptions
+            {
+                Audit = sink,
+                Output = new() { Mode = mode, Directory = Path.Combine(_dir.Path, "new", "out", "sub") },
+                Validation = new()
+                {
+                    RuleSet = new Hl7RuleSet().ForAllMessages().RequireField("PID-5"),
+                    OnFailure = FailureAction.Quarantine,
+                    QuarantineDirectory = Path.Combine(_dir.Path, "new", "quarantine"),
+                },
+            };
+            string invalid = TestData.Adt(2).Replace("PATIENT^TEST2", string.Empty, StringComparison.Ordinal);
+            var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromStrings([TestData.Adt(1), invalid]), Ct);
+            Assert.Equal((1, 1), (result.SucceededCount, result.QuarantinedCount));
+        }
+
+        string[] files = _dir.Files("new");
+        Assert.Equal(4, files.Length); // the output, the quarantined message and its report, the audit log
+        Assert.All(files, f => Assert.Equal(Mode0640, File.GetUnixFileMode(f)));
+        Assert.All(Directory.GetDirectories(_dir.Path, "*", SearchOption.AllDirectories), d => Assert.Equal(Mode0750, File.GetUnixFileMode(d)));
+    }
+
+    [Theory]
+    [InlineData(TransferMode.Copy)]
+    [InlineData(TransferMode.Move)]
+    public async Task Transferred_files_do_not_keep_a_looser_mode(TransferMode mode)
+    {
+        string source = Write("in", "a.hl7");
+        File.SetUnixFileMode(source, Everyone);
+
+        var result = await new Hl7FileTransfer(new() { Mode = mode }).TransferFileAsync(source, Path.Combine(_dir.Path, "out"), Ct);
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Equal(Mode0640, File.GetUnixFileMode(result.DestinationFile!));
+    }
+
+    [Fact]
+    public async Task Another_account_is_refused_by_the_system()
+    {
+        Assert.SkipUnless(Environment.IsPrivilegedProcess, "Needs root, to act as another account.");
+        string folder = _dir.Sub("open");
+        File.SetUnixFileMode(folder, Everyone); // so only the file's own mode protects it
+        string? file = await Hl7FileWriter.WriteAsync(Hl7Message.Parse(TestData.AdtA01), Path.Combine(folder, "a.hl7"), cancellationToken: Ct);
+        string open = Write("open", "open.txt");
+
+        string[] asNobody = ["--reuid=65534", "--regid=65534", "--clear-groups", "cat"];
+        Assert.Equal(0, (await RunAsync("setpriv", [.. asNobody, open])).ExitCode);
+        Assert.NotEqual(0, (await RunAsync("setpriv", [.. asNobody, file!])).ExitCode);
+    }
+
+    // ----- Audit log locking -----
+
+    private static readonly Hl7AuditEvent Event = new() { Type = Hl7AuditEventType.MessageProcessed, Outcome = "Succeeded" };
+
+    [Fact]
+    public async Task Audit_log_can_be_read_by_other_tools_but_not_written_by_dotnet_while_it_is_open()
+    {
+        using var sink = new JsonLinesAuditSink(_dir.Sub("audit"));
+        sink.Write(Event);
+        string file = Assert.Single(_dir.Files("audit"));
+
+        Assert.Contains("MessageProcessed", (await RunAsync("tail", "-n", "1", file)).Output);
+        Assert.Throws<IOException>(() => new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.Read).Dispose());
+    }
+
+    [Fact]
+    public void Audit_writers_sharing_a_folder_get_a_file_each()
+    {
+        using var one = new JsonLinesAuditSink(_dir.Sub("audit"));
+        using var two = new JsonLinesAuditSink(_dir.Sub("audit"));
+        for (int i = 0; i < 20; i++)
+        {
+            one.Write(Event);
+            two.Write(Event);
+        }
+        one.Dispose();
+        two.Dispose();
+
+        string[] files = _dir.Files("audit");
+        Assert.Equal(2, files.Length);
+        Assert.All(files, f => Assert.Equal(20, File.ReadAllLines(f).Length));
+    }
+
+    [Fact]
+    public void Audit_log_that_denies_writing_is_left_alone_and_the_next_name_is_used()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may write to every file.");
+        using (var first = new JsonLinesAuditSink(_dir.Sub("audit"))) first.Write(Event);
+        string file = Assert.Single(_dir.Files("audit"));
+        File.SetUnixFileMode(file, UnixFileMode.UserRead);
+
+        using (var second = new JsonLinesAuditSink(_dir.Sub("audit"))) second.Write(Event);
+
+        Assert.Equal(2, _dir.Files("audit").Length);
+        Assert.Single(File.ReadAllLines(file));
+    }
+
+    // ----- Files that are in use: Linux only stops other .NET programs, and lets open files be replaced and deleted -----
+
+    [Fact]
+    public async Task Transfer_waits_for_a_file_that_a_dotnet_program_is_still_writing()
+    {
+        string source = Write("in", "a.hl7");
+        var transfer = new Hl7FileTransfer(new() { RetryCount = 8, RetryDelay = TimeSpan.FromMilliseconds(50) });
+
+        Task<TransferResult> running;
+        using (new FileStream(source, FileMode.Open, FileAccess.Write, FileShare.None))
+        {
+            running = transfer.TransferFileAsync(source, _dir.Sub("out"), Ct);
+            await Task.Delay(120, Ct);
+        }
+        var result = await running;
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.True(result.Attempts > 1);
+    }
+
+    [Fact]
+    public async Task Move_and_overwrite_do_not_disturb_a_program_that_is_reading()
+    {
+        string source = Write("in", "a.hl7", "new"), target = Write("out", "a.hl7", "old");
+        using var sourceReader = new StreamReader(new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read));
+        using var targetReader = new StreamReader(new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read));
+
+        var result = await new Hl7FileTransfer(new() { Mode = TransferMode.Move, OverwritePolicy = OverwritePolicy.Overwrite })
+            .TransferFileAsync(source, _dir.Sub("out"), Ct);
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Null(result.Error);
+        Assert.False(File.Exists(source));
+        Assert.Equal("new", await File.ReadAllTextAsync(target, Ct));
+        Assert.Equal("new", await sourceReader.ReadToEndAsync(Ct));
+        Assert.Equal("old", await targetReader.ReadToEndAsync(Ct));
+    }
+
+    [Fact]
+    public async Task Locked_and_unreadable_input_files_fail_alone()
+    {
+        Write("in", "a.hl7", TestData.Adt(1));
+        string locked = Write("in", "b.hl7", TestData.Adt(2)), unreadable = Write("in", "c.hl7", TestData.Adt(3));
+        File.SetUnixFileMode(unreadable, UnixFileMode.None);
+        using var writer = new FileStream(locked, FileMode.Open, FileAccess.Write, FileShare.None);
+
+        var result = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in")), Ct);
+
+        // Root may read every file, whatever its mode.
+        Assert.Equal((3, Environment.IsPrivilegedProcess ? 2 : 1), (result.Total, result.SucceededCount));
+    }
+
+    [Fact]
+    public async Task Move_and_retention_report_files_they_may_not_delete()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may delete every file.");
+        string source = Write("in", "a.hl7");
+        File.SetLastWriteTimeUtc(source, DateTime.UtcNow.AddDays(-90));
+        File.SetUnixFileMode(_dir.Sub("in"), UnixFileMode.UserRead | UnixFileMode.UserExecute); // deleting needs write access to the folder
+
+        var moved = await new Hl7FileTransfer(new() { Mode = TransferMode.Move }).TransferFileAsync(source, _dir.Sub("out"), Ct);
+        var cleaned = new Hl7RetentionCleaner(new() { Directory = Path.Combine(_dir.Path, "in"), MaxAge = TimeSpan.FromDays(30) }).Run(Ct);
+        File.SetUnixFileMode(Path.Combine(_dir.Path, "in"), Mode0750); // so the test folder can be deleted
+
+        Assert.True(moved.Succeeded);
+        Assert.Contains("could not be deleted", moved.Error);
+        Assert.Equal([source], cleaned.Failures.Select(f => f.Path));
+        Assert.True(File.Exists(source));
+    }
+
+    // ----- Links -----
+
+    [Fact]
+    public async Task Linked_folders_are_not_followed()
+    {
+        string outside = Write("outside", "secret.hl7", TestData.Adt(9));
+        File.SetLastWriteTimeUtc(outside, DateTime.UtcNow.AddDays(-90));
+        Write("in", "real.hl7", TestData.Adt(1));
+        Directory.CreateSymbolicLink(Path.Combine(_dir.Sub("in"), "link"), _dir.Sub("outside"));
+        Directory.CreateSymbolicLink(Path.Combine(_dir.Sub("in"), "loop"), _dir.Sub("in"));
+        Assert.True(File.Exists(Path.Combine(_dir.Path, "in", "link", "secret.hl7")));
+
+        var read = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in"), recursive: true), Ct);
+        Assert.Equal(["MSG00001"], read.SucceededMessages.Select(m => m.ControlId));
+
+        var sent = await new Hl7FileTransfer().TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], recursive: true, cancellationToken: Ct);
+        Assert.Single(sent.Results);
+
+        new Hl7RetentionCleaner(new() { Directory = _dir.Sub("in"), MaxAge = TimeSpan.FromDays(30), Recursive = true, DeleteEmptyFolders = true }).Run(Ct);
+        Assert.True(File.Exists(outside));
+        Assert.True(Directory.Exists(Path.Combine(_dir.Path, "in", "link")));
+    }
+
+    // ----- Paths and names -----
+
+    [Fact]
+    public async Task Paths_longer_than_1000_characters_work()
+    {
+        string folder = Path.Combine([_dir.Path, .. Enumerable.Repeat(new string('d', 200), 5)]);
+        string? written = await Hl7FileWriter.WriteAsync(Hl7Message.Parse(TestData.AdtA01), Path.Combine(folder, "a.hl7"), cancellationToken: Ct);
+        Assert.True(written!.Length > 1000);
+
+        var result = await new Hl7FileTransfer().TransferFileAsync(written, Path.Combine(folder, "copy"), Ct);
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Single(await Hl7FileReader.ReadAsync(result.DestinationFile!, cancellationToken: Ct));
+    }
+
+    [Theory]
+    [InlineData("-rf")]
+    [InlineData("$(id)")]
+    [InlineData("../../x")]
+    [InlineData("患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者患者")]
+    public async Task Awkward_control_ids_become_ordinary_files(string controlId)
+    {
+        var options = new Hl7ProcessingOptions { Output = new() { Mode = OutputMode.FilePerMessage, Directory = _dir.Sub("out") } };
+        string text = TestData.Adt(1).Replace("MSG00001", controlId, StringComparison.Ordinal);
+
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromStrings([text]), Ct);
+
+        string file = Assert.Single(_dir.Files("out"));
+        Assert.Equal(file, Assert.Single(result.OutputFiles));
+        Assert.Equal(text, await File.ReadAllTextAsync(file, Ct));
+    }
+
+    [Fact]
+    public async Task Names_that_differ_only_in_case_are_separate_files()
+    {
+        Write("in", "a.hl7", TestData.Adt(1));
+        Write("in", "A.HL7", TestData.Adt(2));
+
+        var read = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in")), Ct);
+        Assert.Equal(2, read.SucceededCount);
+
+        var sent = await new Hl7FileTransfer().TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+        Assert.Equal(2, sent.SucceededCount);
+        Assert.Equal(2, _dir.Files("out").Length);
+    }
+
+    [Fact]
+    public async Task A_file_name_that_is_not_utf8_fails_alone()
+    {
+        Write("in", "good.hl7", TestData.Adt(1));
+        var made = await RunAsync("bash", "-c", "printf 'MSH|' > \"$1\"/$'bad\\xff.hl7'", "bash", _dir.Sub("in"));
+        Assert.Equal(0, made.ExitCode);
+
+        var result = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in")), Ct);
+
+        Assert.Equal((2, 1), (result.Total, result.SucceededCount));
+    }
+}
+
+/// <summary>
+/// Uses a real SMB share that Linux has mounted (<c>mount -t cifs</c>). HL7LIB_MOUNT_PATH is a mount whose account may write, HL7LIB_MOUNT_FOLDER
+/// is the shared folder itself on this computer, and HL7LIB_MOUNT_READONLY_PATH is a mount of it whose account may only read.
+/// </summary>
+[SupportedOSPlatform("linux")]
+public sealed class LinuxShareTests : IDisposable
+{
+    private static readonly string? Mount = Environment.GetEnvironmentVariable("HL7LIB_MOUNT_PATH");
+    private static readonly string Folder = Environment.GetEnvironmentVariable("HL7LIB_MOUNT_FOLDER") ?? string.Empty;
+    private static readonly string ReadOnlyMount = Environment.GetEnvironmentVariable("HL7LIB_MOUNT_READONLY_PATH") ?? string.Empty;
+
+    private readonly TempDir _dir;
+    private readonly string _name = Guid.NewGuid().ToString("N");
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public LinuxShareTests()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux() && Mount is not null, "Set HL7LIB_MOUNT_PATH to run the Linux share tests.");
+        _dir = new TempDir();
+    }
+
+    public void Dispose() => _dir?.Dispose();
+
+    private string OnShare => Path.Combine(Mount!, _name);
+
+    private string MakeFile(string name = "a.hl7", string text = TestData.AdtA01)
+    {
+        string path = Path.Combine(_dir.Sub("in"), name);
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    [Fact]
+    public async Task Copies_to_the_share()
+    {
+        var result = await new Hl7FileTransfer().TransferFileAsync(MakeFile(), OnShare, Ct);
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Equal(1, result.Attempts);
+        Assert.Equal(["a.hl7"], Directory.GetFiles(Path.Combine(Folder, _name)).Select(Path.GetFileName)); // and no temporary file
+        Assert.Equal(TestData.AdtA01, await File.ReadAllTextAsync(Path.Combine(Folder, _name, "a.hl7"), Ct));
+    }
+
+    [Fact]
+    public async Task Moves_from_the_share()
+    {
+        Directory.CreateDirectory(OnShare);
+        // Written by another system, not through this mount.
+        await File.WriteAllTextAsync(Path.Combine(Folder, _name, "a.hl7"), TestData.AdtA01, Ct);
+
+        var report = await new Hl7FileTransfer(new() { Mode = TransferMode.Move }).TransferFolderAsync(OnShare, [_dir.Sub("out")], cancellationToken: Ct);
+
+        Assert.True(report.AllSucceeded && report.Results[0].Error is null, report.Results[0].Error); // the error says if the source was kept
+        Assert.Empty(Directory.GetFiles(Path.Combine(Folder, _name)));
+        Assert.Single(_dir.Files("out"));
+    }
+
+    [Fact]
+    public async Task Existing_files_on_the_share_are_kept_or_replaced_as_asked()
+    {
+        async Task<TransferResult> Send(string text, OverwritePolicy policy) =>
+            await new Hl7FileTransfer(new() { OverwritePolicy = policy }).TransferFileAsync(MakeFile(text: text), OnShare, Ct);
+        string first = Path.Combine(OnShare, "a.hl7");
+
+        Assert.Equal(TransferStatus.Succeeded, (await Send("one", OverwritePolicy.Fail)).Status);
+        Assert.Equal(TransferStatus.Failed, (await Send("two", OverwritePolicy.Fail)).Status);
+        Assert.Equal(TransferStatus.Skipped, (await Send("two", OverwritePolicy.Skip)).Status);
+        Assert.Equal("one", await File.ReadAllTextAsync(first, Ct));
+        Assert.Equal(Path.Combine(OnShare, "a_1.hl7"), (await Send("two", OverwritePolicy.Rename)).DestinationFile);
+        Assert.Equal(TransferStatus.Succeeded, (await Send("three", OverwritePolicy.Overwrite)).Status);
+        Assert.Equal("three", await File.ReadAllTextAsync(first, Ct));
+        Assert.Equal(2, Directory.GetFiles(OnShare).Length);
+    }
+
+    [Fact]
+    public async Task Pipeline_reads_from_writes_to_and_audits_on_the_share()
+    {
+        string input = Path.Combine(OnShare, "in");
+        Directory.CreateDirectory(input);
+        for (int i = 1; i <= 20; i++) await File.WriteAllTextAsync(Path.Combine(input, $"{i}.hl7"), TestData.Adt(i), Ct);
+
+        using (var sink = new JsonLinesAuditSink(Path.Combine(OnShare, "audit")))
+        {
+            var options = new Hl7ProcessingOptions { MaxDegreeOfParallelism = 4, Audit = sink, Output = new() { Mode = OutputMode.FilePerMessage, Directory = Path.Combine(OnShare, "out") } };
+            var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(input), Ct);
+            Assert.Equal((20, 0L), (result.SucceededCount, result.AuditFailures));
+        }
+
+        Assert.Equal(20, Directory.GetFiles(Path.Combine(Folder, _name, "out"), "*.hl7").Length);
+        Assert.Equal(22, File.ReadAllLines(Assert.Single(Directory.GetFiles(Path.Combine(Folder, _name, "audit")))).Length);
+    }
+
+    [Fact]
+    public async Task An_account_that_may_only_read_the_share_can_copy_from_it_but_not_to_it()
+    {
+        Directory.CreateDirectory(OnShare);
+        await File.WriteAllTextAsync(Path.Combine(OnShare, "a.hl7"), TestData.AdtA01, Ct);
+        string readOnly = Path.Combine(ReadOnlyMount, _name);
+
+        var from = await new Hl7FileTransfer().TransferFileAsync(Path.Combine(readOnly, "a.hl7"), _dir.Sub("out"), Ct);
+        var to = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFileAsync(MakeFile("b.hl7"), readOnly, Ct);
+
+        Assert.True(from.Succeeded, from.Error);
+        Assert.Equal(TransferStatus.Failed, to.Status);
+        Assert.Single(Directory.GetFiles(Path.Combine(Folder, _name)));
+    }
+}

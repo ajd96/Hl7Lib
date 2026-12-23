@@ -1,12 +1,12 @@
 # Hl7Lib
 
-A lightweight HL7 v2 library for .NET 11. It can:
+A lightweight HL7 v2 library for .NET 11, on Windows and Linux. It can:
 
 - parse and modify HL7 v2 messages
 - validate them
 - write `.hl7` files, one per message or one combined file
 - process large batches in parallel
-- copy or move the finished files to local or network folders on Windows, macOS and Linux
+- copy or move the finished files to local or network folders
 - keep an audit trail with no patient data, make anonymised test data, and delete files past their retention period
 
 An optional package reads messages from Microsoft SQL Server and writes results back to it.
@@ -15,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 348 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 373 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -62,6 +62,9 @@ To test on Windows without a Windows computer, start the **Windows tests** workf
 Actions tab. It runs the release check on Windows Server 2025 and 2022, with SQL Server LocalDB and a test share, on
 GitHub's standard machines (free while the repository is public). Nothing else runs on GitHub.
 
+On Linux, run the tests as an ordinary user and as root: each skips a few tests that only the other can run. The tests
+that use a network share run when `HL7LIB_MOUNT_PATH` is set; `LinuxTests.cs` describes the share they need.
+
 ## How it fits together
 
 ```
@@ -69,7 +72,7 @@ GitHub's standard machines (free while the repository is public). Nothing else r
  ─────────────               ─────────────────────────────────────────────────        ──────────          ─────────────────
  Strings / messages   ──►   Parse → Validate → Modify (your code) → Validate   ──►   One file each  ──►  Local folders
  Streams / async lists                     │                                         or one combined     \\server\share
- Files / folders                           └─ invalid ─► quarantine folder           file (FHS/BHS)      /mnt, /Volumes
+ Files / folders                           └─ invalid ─► quarantine folder           file (FHS/BHS)      /mnt/...
  SQL Server                                                                                              + SQL write-back
 ```
 
@@ -165,10 +168,10 @@ var back = await Hl7FileReader.ReadAsync(@"D:\HL7\Out\batch.hl7");
 
 **How files are written:**
 - In the character set the message declares in MSH-18 (UTF-8 without a byte-order mark if it declares none), so the file matches what the message says it is. `TextEncoding` overrides this. The segment terminator is configurable.
-- On Linux and macOS, new files are `0640` (owner read/write, group read) and new folders `0750`, so other local accounts can't read patient data. Set `Permissions = FilePermissions.OperatingSystemDefault` to use the OS defaults instead. Windows applies the folder's access control list.
+- On Linux, new files are `0640` (owner read/write, group read) and new folders `0750`, so other local accounts can't read patient data. Set `Permissions = FilePermissions.OperatingSystemDefault` to use the OS defaults instead. Windows applies the folder's access control list.
 - Each file is written to `name.hl7.xxxxxxxx.tmp`, flushed to disk, then renamed. A system watching the folder never sees half a file.
 - If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`. `Overwrite`, `Skip` and `Fail` are also available.
-- File names are cleaned so they're valid on Windows, macOS and Linux.
+- File names are cleaned so they're valid on Windows and Linux.
 
 ### Character sets
 
@@ -234,7 +237,7 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 
 **Async changes:** if your change calls a database or API, pass `async (msg, ct) => { ... }`.
 
-## Copying files between servers (Windows, macOS, Linux)
+## Copying files between servers (Windows, Linux)
 
 ```csharp
 var transfer = new Hl7FileTransfer(new TransferOptions
@@ -254,7 +257,7 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
 **When Move deletes the source:** only after every destination has received the file. The source is kept if any destination failed or skipped it, if it changed during the copy, or if the destination is the folder it is already in. With `Overwrite`, two source files with the same name don't replace each other: the second is reported as failed.
 
 **What it supports:**
-- Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on macOS (`/Volumes/...`) or Linux (`/mnt/...`).
+- Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on Linux (`/mnt/...`).
 - Each copy is written as a `.tmp` file and renamed when complete. In-progress `.tmp` files are ignored as sources.
 - Sub-folders are recreated at the destination.
 - Copies are dated when they arrive. `PreserveTimestamps = true` keeps the original date, but don't use it for folders cleaned by the retention clean-up, which goes by that date.
@@ -271,7 +274,7 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
   ```
 
   Windows allows one account per server per session. If you see error 1219, another connection to that server is using a different account. The password can't be read back from `NetworkShareCredential`, so loggers and serialisers can't write it out.
-- **macOS and Linux:** .NET can't log in to SMB shares itself. Mount the share with the OS (`mount -t cifs`, `/etc/fstab`, Finder's "Connect to Server") and use the mounted path.
+- **Linux:** .NET can't log in to SMB shares itself. Mount the share with the OS (`mount -t cifs`, `/etc/fstab`) and use the mounted path.
 - **Network:** SMB (TCP 445) must be open between the servers.
 
 **Other destinations:** implement `ITransferDestination` (e.g. SFTP or cloud storage) and pass it to `TransferFilesAsync`.
@@ -376,7 +379,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 | `RetentionDelete` | The retention clean-up deleting (or failing to delete) a file |
 
 - Each file has one writer. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, and so does an account that may not write to the first one's file. Collect `audit-*.jsonl`.
-- To read a log while it is being written: on Windows, open it with `FileShare.ReadWrite`. On Linux and macOS, use tools such as `tail` or a log shipper; .NET programs there can't open it until the writer closes it.
+- To read a log while it is being written: on Windows, open it with `FileShare.ReadWrite`. On Linux, use tools such as `tail` or a log shipper; .NET programs there can't open it until the writer closes it.
 - Every run ends with `RunCompleted`, with the outcome `Completed`, `Stopped`, `Cancelled` or `Failed`.
 - A failing sink never stops processing. Check `AuditFailures` and alert on it.
 - To send events to your logging system instead, use `new CallbackAuditSink(e => logger.LogInformation("{Audit}", e.ToJson()))`.
@@ -454,7 +457,7 @@ Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 f
 - Symbolic links, junctions, hidden and system files are skipped and never followed. A drive or filesystem root
   is refused, and `MaxAge` must be at least an hour.
 - `DeleteEmptyFolders = true` tidies up date-based sub-folders.
-- Deleting a file does not overwrite its data. Keep patient data on encrypted volumes (BitLocker, LUKS, FileVault)
+- Deleting a file does not overwrite its data. Keep patient data on encrypted volumes (BitLocker, LUKS)
   so deleted files cannot be recovered from the disk.
 
 ## Security
@@ -467,7 +470,7 @@ A security review covered dependencies, the .NET runtime patch level, Microsoft'
 | HL7 segment injection (a value containing a line break and a fake segment) | Values are escaped on set; raw values and new segments containing line breaks or higher-level delimiters are rejected |
 | A value ending a message early on a network link (MLLP framing characters `0x0B` and `0x1C`) | Escaped on set, rejected in raw values and new segments, and never written at the end of a segment |
 | SQL injection | Queries and updates take parameters only |
-| Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux/macOS |
+| Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux |
 | Half-written or swapped files | Exclusive creation, temp file then no-overwrite rename |
 | Losing the only copy of a file | Move deletes a source only after every destination has received it; success is reported only when the file is in place |
 | Corrupted names from the wrong character set | Strict conversion using MSH-18; text that does not fit fails the message |
@@ -507,6 +510,7 @@ and commit the changed lock files.
 
 - **No network transport (MLLP):** this library works with messages and files, not live connections.
 - **No full HL7 conformance checking:** there are no per-version message structures or code tables. Use `IHl7Validator` to plug one in.
-- **Shares on macOS and Linux** must be mounted by the OS before use.
-- **Not tested on macOS**, where opening files, audit file locking and folder permissions use different system calls. Run the tests there before production use.
+- **Shares on Linux** must be mounted by the OS before use.
+- **Windows and Linux only.** macOS is not supported: reading files there throws `PlatformNotSupportedException`.
 - **Windows shares are tested on one computer only:** signing in to a share, copying and moving were tested with a share and local accounts on the same machine. Test copying between two servers, and signing in with a domain account, on your own Windows servers before production use.
+- **Linux shares are tested on one computer only:** copying and moving were tested on x64 Ubuntu 24.04 with an encrypted SMB 3.1.1 share that the same machine served (Samba) and mounted. Test with your own file server before production use.
