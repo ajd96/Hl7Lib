@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 499 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 501 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -464,7 +464,7 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
   the day the message was sent. That reveals the patient's other clinical dates, but the date of birth only to within a year.
 - **Exact ages:** if your tests need them, add `new AnonymizeRule("PID", 7, AnonymizeAction.Date)`. The date of birth
   then moves with the clinical dates, and can be worked out from any one of them.
-- **Damaged headers:** a message whose MSH-12 is not a version number is refused with an `Hl7Exception`. When the line break after the header is lost, the patient's fields end up in header fields.
+- **Damaged headers:** a message whose header cannot be right (for example, MSH-12 is not a version number, or MSH-18 ends in `PID`) is refused with an `Hl7Exception`. When the line break after the header is lost, the patient's fields end up in header fields.
 - **Limit:** a message with more than 20,000 different identifiers and phone numbers is refused with an `Hl7Exception`, because
   replacing them takes time and only a hostile message has so many. To be able to cancel, use `Anonymize(message, cancellationToken)`.
 - **File names:** `FileNamingStrategy.BySourceName` gives the output the name of the input file, and the default does so for a message without a control ID. If input files are named after patients, use `ByMessageTypeAndTimestamp` or `Custom`.

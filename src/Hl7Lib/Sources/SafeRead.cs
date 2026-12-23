@@ -66,6 +66,21 @@ internal static class SafeRead
     private static FileStream OpenManaged(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
+    /// <summary>
+    /// A new process holds everything its parent has open until its own program starts, so a finished file can look
+    /// unfinished for a moment after any program is started. Look again before refusing it.
+    /// </summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    private static bool IsStillBeingWritten(SafeFileHandle handle)
+    {
+        for (int look = 0; look < 6; look++)
+        {
+            if (look > 0) Thread.Sleep(10);
+            if (!NativeFiles.IsBeingWritten(handle)) return false;
+        }
+        return true;
+    }
+
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     private static FileStream OpenLinux(string path, string? root)
     {
@@ -74,7 +89,7 @@ internal static class SafeRead
         {
             // The first is the check .NET makes when it opens a file for shared reading: fail if a .NET program is still
             // writing it. Other programs take no lock, so ask the kernel about them.
-            if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || NativeFiles.IsBeingWritten(handle))
+            if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || IsStillBeingWritten(handle))
                 throw new IOException("The file is being used by another process.");
             return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
         }

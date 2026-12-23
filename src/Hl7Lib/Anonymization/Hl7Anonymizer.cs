@@ -330,8 +330,11 @@ public sealed partial class Hl7Anonymizer
     {
         ArgumentNullException.ThrowIfNull(message);
         // When the line break after the header is lost, the patient's fields become header fields, some of which are kept.
-        if (!VersionRegex().IsMatch(message.Version.Trim()))
-            throw new Hl7Exception("MSH-12 is not an HL7 version, so the header may be damaged and hold patient data. The message was not anonymised.");
+        if (DamagedHeaderField(message.Header) is { } damaged)
+            throw new Hl7Exception($"MSH-{damaged} does not hold what it should, so the header may be damaged and hold patient data. The message was not anonymised.");
+        // The same goes for EVN, which comes between the header and the patient in most messages about patients.
+        if (message.GetSegments("EVN").Any(evn => evn.Fields.Any(f => PatientSegmentAtEndRegex().IsMatch(f.Raw))))
+            throw new Hl7Exception("The line break after the EVN segment is missing, so it holds patient data. The message was not anonymised.");
         var pseudonyms = new Pseudonyms(_key, cancellationToken);
 
         // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
@@ -350,8 +353,45 @@ public sealed partial class Hl7Anonymizer
         }
     }
 
+    /// <summary>
+    /// The first header field that cannot be right, or null. Either its value has the wrong form, or it ends in the name of the
+    /// segment that should have started on the next line (<c>8859/1PID</c>).
+    /// </summary>
+    private static int? DamagedHeaderField(Hl7Segment msh)
+    {
+        for (int f = 9; f <= 20; f++)
+        {
+            string value = msh.GetValue(f).Trim();
+            if (value.Length == 0) continue;
+            bool right = f switch
+            {
+                9 => MessageTypeRegex().IsMatch(string.Join('^', value.Split(msh.Encoding.ComponentSeparator))),
+                11 => ProcessingRegex().IsMatch(string.Join('^', value.Split(msh.Encoding.ComponentSeparator))),
+                12 => VersionRegex().IsMatch(msh.GetValue(12, 1).Trim()),
+                15 or 16 => value.Length <= 2,
+                17 => value.Length <= 3,
+                _ => true,
+            };
+            // A control ID may end in any letters. Three letters on their own can be a country, such as ZAF or SPM.
+            if (!right || (f != 10 && SegmentNameAtEndRegex().IsMatch(value) && !(f == 17 && value.ToUpperInvariant() is "ZAF" or "ZMB" or "ZWE" or "SPM"))) return f;
+        }
+        return null;
+    }
+
+    [GeneratedRegex(@"^([A-Za-z][A-Za-z0-9]{2})?(\^[A-Za-z0-9]{0,3})?(\^[A-Za-z0-9_]{0,7})?\z")]
+    private static partial Regex MessageTypeRegex();
+
+    [GeneratedRegex(@"^[A-Za-z]?(\^[A-Za-z]?)?\z")]
+    private static partial Regex ProcessingRegex();
+
     [GeneratedRegex(@"^([0-9](\.[0-9]{1,2}){0,3})?\z")]
     private static partial Regex VersionRegex();
+
+    [GeneratedRegex(@"(^|[^A-Za-z])PID\z")]
+    private static partial Regex PatientSegmentAtEndRegex();
+
+    [GeneratedRegex(@"(ACC|AIG|AIL|AIP|AIS|AL1|ARV|DB1|DG1|ERR|EVN|FT1|GT1|IN[123]|MFI|MRG|MSA|NK1|NTE|OBR|OBX|ORC|PD1|PID|PR1|PV[12]|QAK|QPD|QRD|RCP|RGS|ROL|RX[A-Z]|SCH|SFT|SPM|TXA|UAC|Z[A-Z0-9]{2})\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SegmentNameAtEndRegex();
 
     /// <summary>Anonymises a message given as text and returns the result.</summary>
     public string Anonymize(string messageText)

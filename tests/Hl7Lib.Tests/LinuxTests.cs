@@ -97,6 +97,28 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task Starting_programs_does_not_make_finished_files_look_unfinished()
+    {
+        // For a moment, a new process holds everything its parent has open, including a file that is just being written.
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var starter = Task.Run(async () => { while (!stop.IsCancellationRequested) await RunAsync("true"); }, Ct);
+        try
+        {
+            string path = Path.Combine(_dir.Path, "a.hl7");
+            for (int i = 0; i < 3_000; i++)
+            {
+                await File.WriteAllTextAsync(path, "content", Ct);
+                await SafeRead.Open(path).DisposeAsync();
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await starter;
+        }
+    }
+
+    [Fact]
     public async Task Files_in_a_folder_that_only_lists_names_fail_alone()
     {
         Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may read every folder.");

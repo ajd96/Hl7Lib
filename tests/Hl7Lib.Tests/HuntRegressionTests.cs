@@ -640,4 +640,37 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Equal([Path.Combine(_dir.Sub("out"), name)], _dir.Files("out"));
         Assert.Matches(@"\.hl7\.[0-9a-f]{8}\.tmp$", SafeFile.TempPathFor(Path.Combine(_dir.Path, name))); // what the clean-up looks for
     }
+
+    // ----- Fifth round -----
+
+    [Fact]
+    public void A_header_that_lost_the_line_break_after_it_is_never_anonymised()
+    {
+        // Wherever the header ends, and whether or not it has empty fields after that, the patient's fields must not pass as header fields.
+        string[] header = "MSH|^~\\&|APP|HOSP|EPR|HOSP|20260101||ADT^A01^ADT_A01|M1|P|2.5.1|1||AL|NE|GBR|8859/1|EN|".Split('|');
+        foreach (string next in (string[])["PID|1||Q7731^^^H^MR|Q7731|SMITHERS^JO||19800101|F", "PID|||||SMITHERS^JO", "PID||Q7731||Q7731", "EVN|A01|20260101\rPID|1||Q7731", "ZPI|Q7731|Q7731|Q7731|Q7731|Q7731"])
+        {
+            for (int fields = 6; fields <= header.Length; fields++)
+            {
+                foreach (string end in (string[])["", "|", "||"])
+                {
+                    string text = string.Join('|', header[..fields]) + end + next + "\r";
+                    string result;
+                    try
+                    {
+                        result = new Hl7Anonymizer().Anonymize(text);
+                    }
+                    catch (Hl7Exception)
+                    {
+                        continue;
+                    }
+                    Assert.False(result.Contains("Q7731", StringComparison.Ordinal) || result.Contains("SMITHERS", StringComparison.Ordinal), text + " -> " + result);
+                }
+            }
+        }
+        foreach (string evn in (string[])["EVN|A01", "EVN|A01|20260101", "EVN|A01|20260101|", "EVN|A01|20260101|||C9^LEE|20260101"])
+            Assert.Throws<Hl7Exception>(() => new Hl7Anonymizer().Anonymize(Msh + evn + "PID|1|Q7731|Q7731||SMITHERS^JO\r"));
+        Assert.Contains("|GBR|8859/1", new Hl7Anonymizer().Anonymize(string.Join('|', header) + "\rPID|1||Q7731\r"), StringComparison.Ordinal);
+        Assert.Contains("|SPM", new Hl7Anonymizer().Anonymize("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1|||||SPM\r"), StringComparison.Ordinal);
+    }
 }
