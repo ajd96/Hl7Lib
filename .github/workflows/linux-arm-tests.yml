@@ -77,8 +77,8 @@ jobs:
           tests="$PWD/tests/Hl7Lib.Tests/bin/Release/net11.0/Hl7Lib.Tests.dll"
           export HL7LIB_MOUNT_PATH=/mnt/rw HL7LIB_MOUNT_READONLY_PATH=/mnt/ro HL7LIB_MOUNT_FOLDER=$folder
           run() { # mount options, then the command to run the tests with
-            sudo mount -t cifs //127.0.0.1/hl7test /mnt/rw -o "seal,vers=3.1.1$1,username=hl7share,password=$key"
-            sudo mount -t cifs //127.0.0.1/hl7test /mnt/ro -o "seal,vers=3.1.1$1,username=hl7other,password=$key"
+            sudo PASSWD="$key" mount -t cifs //127.0.0.1/hl7test /mnt/rw -o "seal,vers=3.1.1$1,username=hl7share"
+            sudo PASSWD="$key" mount -t cifs //127.0.0.1/hl7test /mnt/ro -o "seal,vers=3.1.1$1,username=hl7other"
             "${@:2}" /opt/dotnet11/dotnet "$tests" -class Hl7Lib.Tests.LinuxShareTests -noColor
             sudo umount /mnt/rw /mnt/ro; sudo rm -rf /tmp/hl7lib-tests
           }

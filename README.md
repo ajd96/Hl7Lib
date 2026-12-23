@@ -40,7 +40,7 @@ The same packages work everywhere: there is nothing to choose or install per sys
 - The Linux distributions other than Ubuntu were tested in containers, which use the kernel of the computer they run on.
 - 32-bit systems are not tested.
 - **SQL Server on Alpine:** `Hl7Lib.SqlServer` needs ICU. Microsoft's small Alpine images leave it out, and connecting then fails with "Globalization Invariant Mode is not supported". Add it: `apk add icu-libs icu-data-full` and set `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false`. `Hl7Lib` itself works without it.
-- **SQL Server and ARM:** SQL Server itself has no ARM version, but an ARM computer can connect to one elsewhere. LocalDB runs emulated on Windows 11 on ARM; from an ARM build of .NET, connect to its pipe name (`SqlLocalDB info <instance>` shows it), not to `(localdb)\<instance>`.
+- **SQL Server and ARM:** SQL Server itself has no ARM version, but an ARM computer can connect to one elsewhere. On Linux ARM, `Hl7Lib.SqlServer` was tested against Azure SQL Edge, a retired product with the same engine, and not against SQL Server on another computer. LocalDB runs emulated on Windows 11 on ARM; from an ARM build of .NET, connect to its pipe name (`SqlLocalDB info <instance>` shows it), not to `(localdb)\<instance>`.
 
 ## Build and test
 
@@ -542,4 +542,4 @@ and commit the changed lock files.
 - **Shares on Linux** must be mounted by the OS before use.
 - **Windows and Linux only.** macOS is not supported: reading files there throws `PlatformNotSupportedException`.
 - **Windows shares are tested on one computer only:** signing in to a share, copying and moving were tested with a share and local accounts on the same machine. Test copying between two servers, and signing in with a domain account, on your own Windows servers before production use.
-- **Linux shares are tested on one computer only:** copying and moving were tested on x64 Ubuntu 24.04 with an encrypted SMB 3.1.1 share that the same machine served (Samba) and mounted. Test with your own file server before production use.
+- **Linux shares are tested on one computer only:** copying and moving were tested on Ubuntu 24.04, x64 and ARM64, with an encrypted SMB 3.1.1 share that the same machine served (Samba) and mounted. Test with your own file server before production use.
