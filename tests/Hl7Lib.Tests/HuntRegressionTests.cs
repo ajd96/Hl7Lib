@@ -571,4 +571,15 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("MSH$%*!@$A$B$C$D$20260101$$ADT%A01$M1$P$2.5.1PID|1||12345||SMITH^JO\r")]
     public void A_header_joined_to_the_next_segment_is_not_anonymised(string text) =>
         Assert.Throws<Hl7Exception>(() => new Hl7Anonymizer().Anonymize(text));
+
+    // ----- Third round -----
+
+    [Fact]
+    public async Task Very_long_header_values_do_not_fill_the_audit_log()
+    {
+        var events = new List<Hl7AuditEvent>();
+        string text = Msh.Replace("M1", new string('9', 100_000), StringComparison.Ordinal).Replace("ADT^A01", new string('A', 100_000), StringComparison.Ordinal);
+        await Run(Hl7Source.FromString(text), o => o.Audit = new CallbackAuditSink(events.Add));
+        Assert.All(events, e => Assert.True(e.ToJson().Length < 1_000));
+    }
 }

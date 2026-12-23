@@ -29,7 +29,7 @@ public sealed class NetworkShareCredential
 
 /// <summary>
 /// Windows only: connects to a network share (<c>\\server\share</c>) with a specific account, and
-/// disconnects when disposed. Use it when the application's own account cannot reach the share:
+/// disconnects when disposed (the last one, when the program has several to the same share). Use it when the application's own account cannot reach the share:
 /// <code>
 /// using var source = NetworkShareConnection.Connect(@"\\SERVER-A\HL7", credentialA);
 /// using var target = NetworkShareConnection.Connect(@"\\SERVER-B\Inbound", credentialB);
@@ -47,8 +47,19 @@ public sealed class NetworkShareConnection : IDisposable
     private const int ErrorSessionCredentialConflict = 1219;
     private const int ErrorAlreadyAssigned = 85;
 
+    /// <summary>
+    /// How many connections of this program use each share. Windows keeps only one per share and account, so closing it for
+    /// one of them would cut off the others: it is closed with the last.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Uses> InUse = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class Uses
+    {
+        public int Count { get; set; }
+    }
+
     private readonly string _shareRoot;
-    private bool _disposed;
+    private int _disposed;
 
     private NetworkShareConnection(string shareRoot) => _shareRoot = shareRoot;
 
@@ -63,7 +74,13 @@ public sealed class NetworkShareConnection : IDisposable
             ?? throw new ArgumentException($"'{uncPath}' is not a network share path such as \\\\server\\share.", nameof(uncPath));
 
         var resource = new NetResource { dwType = ResourceTypeDisk, lpRemoteName = root };
-        int result = WNetAddConnection2(ref resource, credential.Password, credential.UserName, 0);
+        var uses = InUse.GetOrAdd(root, _ => new Uses());
+        int result;
+        lock (uses)
+        {
+            result = WNetAddConnection2(ref resource, credential.Password, credential.UserName, 0);
+            if (result is 0 or ErrorAlreadyAssigned) uses.Count++;
+        }
         if (result == ErrorSessionCredentialConflict)
             throw new Hl7Exception(
                 $"Windows already has a connection to '{root}' using a different account (error 1219). " +
@@ -80,8 +97,17 @@ public sealed class NetworkShareConnection : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        var uses = InUse[_shareRoot];
+        lock (uses)
+        {
+            if (--uses.Count > 0) return;
+            Disconnect();
+        }
+    }
+
+    private void Disconnect()
+    {
         // Not forced: if another program (or this one) still has files open on the share, Windows keeps the
         // connection rather than breaking their work.
         _ = WNetCancelConnection2(_shareRoot, 0, false);

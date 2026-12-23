@@ -487,6 +487,31 @@ public sealed class LinuxShareTests : IDisposable
     }
 
     [Fact]
+    public void Renaming_on_the_share_never_replaces_a_file()
+    {
+        Directory.CreateDirectory(OnShare);
+        string from = Path.Combine(OnShare, "new.tmp"), to = Path.Combine(OnShare, "a.hl7");
+        File.WriteAllText(from, "new");
+        File.WriteAllText(to, "old");
+        Assert.Equal(false, NativeFiles.TryRenameNoReplace(from, to)); // null: the share cannot do it
+        Assert.Equal("old", File.ReadAllText(to));
+        File.Delete(to);
+        Assert.Equal(true, NativeFiles.TryRenameNoReplace(from, to));
+    }
+
+    [Fact]
+    public void The_clean_up_works_on_the_share()
+    {
+        Directory.CreateDirectory(Path.Combine(OnShare, "sub"));
+        string file = Path.Combine(OnShare, "sub", "a.hl7");
+        File.WriteAllText(file, "old");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-9));
+        var report = new Hl7RetentionCleaner(new() { Directory = OnShare, MaxAge = TimeSpan.FromDays(1), Recursive = true, DeleteEmptyFolders = true }).Run(Ct);
+        Assert.Equal((1, 0), (report.DeletedCount, report.FailedCount));
+        Assert.False(Directory.Exists(Path.Combine(OnShare, "sub")));
+    }
+
+    [Fact]
     public async Task Existing_files_on_the_share_are_kept_or_replaced_as_asked()
     {
         async Task<TransferResult> Send(string text, OverwritePolicy policy) =>

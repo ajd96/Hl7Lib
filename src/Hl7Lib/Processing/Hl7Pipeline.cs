@@ -464,11 +464,14 @@ public sealed class Hl7Pipeline
             if (_audit.Enabled) _audit.Write(AuditEventFor(result, controlId, messageType));
         }
 
+        /// <summary>Real values are short. A hostile one of many megabytes must not fill the audit log.</summary>
+        private static string? Short(string? value) => value is { Length: > 200 } ? value[..200] + "..." : value;
+
         private static (string? ControlId, string? MessageType) HeaderOf(Hl7Message? message)
         {
             try
             {
-                return (message?.ControlId, message?.MessageType);
+                return (Short(message?.ControlId), Short(message?.MessageType));
             }
             catch (Hl7Exception)
             {

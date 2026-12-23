@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 487 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 490 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -257,6 +257,7 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 - If a batch trailer (BTS-1, FTS-1) gives another total than what is there, the messages are processed and the difference is reported as one more, failed item. `Hl7FileReader` and `ParseMany` throw. A batch cut off before its trailer can't be noticed.
 - A folder that can't be read stops the run with an exception; a sub-folder that can't be read is reported as a failed item.
 - **Files that are still being written** are refused on Windows and, where Linux can tell, on Linux. It can't tell on network shares, for files owned by another account (unless you run as root), or when the sender closes the file between writes. There, have senders write under another name and rename, or pass `minFileAge: TimeSpan.FromMinutes(1)` to leave recent files for the next run.
+- With `recursive`, keep the output and quarantine folders outside the input folder, or the next run reads them too.
 - Several sources in sequence: `Combine`.
 - A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
 

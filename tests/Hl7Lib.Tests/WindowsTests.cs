@@ -294,6 +294,10 @@ public sealed class WindowsTests : IDisposable
         var result = await new Hl7FileTransfer().TransferFileAsync(written, Path.Combine(folder, "copy"), Ct);
         Assert.True(result.Succeeded, result.Error);
         Assert.Single(await Hl7FileReader.ReadAsync(result.DestinationFile!, cancellationToken: Ct));
+
+        File.SetLastWriteTimeUtc(written, DateTime.UtcNow.AddDays(-9));
+        var report = new Hl7RetentionCleaner(new() { Directory = _dir.Path, MaxAge = TimeSpan.FromDays(1), Recursive = true }).Run(Ct);
+        Assert.Equal((1, 0), (report.DeletedCount, report.FailedCount));
     }
 
     [Theory]

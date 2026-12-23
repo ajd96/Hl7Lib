@@ -173,7 +173,11 @@ internal static class NativeFiles
     private static SafeFileHandle HoldFolder(string folder)
     {
         const uint readAttributes = 0x80, shareReadWrite = 3, openExisting = 3, backupSemantics = 0x02000000, openLink = 0x00200000;
-        var handle = CreateFileW(Path.GetFullPath(folder), readAttributes | 1 /* list */, shareReadWrite, 0, openExisting, backupSemantics | openLink, 0);
+        string name = Path.GetFullPath(folder);
+        // Without this prefix, Windows refuses paths over 260 characters. .NET adds it itself in its own calls.
+        if (!name.StartsWith(@"\\?\", StringComparison.Ordinal) && !name.StartsWith(@"\\.\", StringComparison.Ordinal))
+            name = name.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + name[2..] : @"\\?\" + name;
+        var handle = CreateFileW(name, readAttributes | 1 /* list */, shareReadWrite, 0, openExisting, backupSemantics | openLink, 0);
         if (!handle.IsInvalid) return handle;
         int error = Marshal.GetLastPInvokeError();
         handle.Dispose();
