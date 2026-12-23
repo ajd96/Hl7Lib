@@ -7,10 +7,12 @@ namespace Hl7Lib;
 /// The delimiter characters used by one HL7 v2 message, as declared in MSH-1 and MSH-2,
 /// plus escaping and unescaping of data values.
 /// </summary>
-public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
+public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
 {
     /// <summary>The standard delimiters: <c>|^~\&amp;</c>.</summary>
     public static Hl7Encoding Default { get; } = new('|', '^', '~', '\\', '&');
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
 
     public Hl7Encoding(char fieldSeparator, char componentSeparator, char repetitionSeparator,
         char escapeCharacter, char subComponentSeparator, char? truncationCharacter = null)
@@ -46,6 +48,17 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         string.Concat(ComponentSeparator, RepetitionSeparator, EscapeCharacter, SubComponentSeparator)
         + (TruncationCharacter is { } t ? t.ToString() : string.Empty);
 
+    /// <summary>The character set the message declares, which <c>\Xhh\</c> sequences are written in; empty when it has none.</summary>
+    private string _charset = string.Empty;
+
+    internal Hl7Encoding WithCharset(string charset)
+    {
+        if (charset.Length == 0) return this;
+        var copy = (Hl7Encoding)MemberwiseClone();
+        copy._charset = charset;
+        return copy;
+    }
+
     /// <summary>
     /// Reads the delimiters from the start of an MSH, FHS or BHS segment.
     /// </summary>
@@ -68,6 +81,12 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
     /// <summary>
     /// Escapes delimiter characters, line breaks, MLLP framing characters and ESC in plain text so it can be stored in a
     /// message. ESC becomes <c>\X1B\</c>, which <see cref="Unescape"/> leaves as it is, for safety.
+    /// <para>
+    /// The sequences <see cref="Unescape"/> leaves in place are left in place here too, so text can be read, changed and set
+    /// again without breaking them: formatting (<c>\.br\</c>, <c>\H\</c>, <c>\N\</c>...), character set changes (<c>\C..\</c>,
+    /// <c>\M..\</c>) and undecodable <c>\Xhh\</c>. Text that happens to contain one, such as the folder <c>\H\</c> in a path, is
+    /// therefore read by receivers as that sequence. Local <c>\Z..\</c> sequences are escaped: set those as encoded text.
+    /// </para>
     /// </summary>
     public string Escape(string? value)
     {
@@ -75,9 +94,22 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         if (!NeedsEscaping(value)) return value;
 
         var sb = new StringBuilder(value.Length + 16);
-        foreach (char c in value)
+        for (int i = 0; i < value.Length; i++)
         {
-            if (c == EscapeCharacter) Append(sb, "E");
+            char c = value[i];
+            if (c == EscapeCharacter)
+            {
+                int length = KeptSequenceLength(value.AsSpan(i));
+                if (length == 0)
+                {
+                    Append(sb, "E");
+                }
+                else
+                {
+                    sb.Append(value, i, length);
+                    i += length - 1;
+                }
+            }
             else if (c == FieldSeparator) Append(sb, "F");
             else if (c == ComponentSeparator) Append(sb, "S");
             else if (c == SubComponentSeparator) Append(sb, "T");
@@ -143,6 +175,17 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
         return sb.ToString();
     }
 
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(\.(sp|br|fi|nf|in|ti|sk|ce)[+-]?[0-9]{0,4}|H|N|C[0-9A-Fa-f]{4}|M[0-9A-Fa-f]{4}([0-9A-Fa-f]{2})?|X([0-9A-Fa-f]{2})+)\z")]
+    private static partial System.Text.RegularExpressions.Regex KeptSequence();
+
+    /// <summary>The length of the sequence at the start of the text if it is one that <see cref="Unescape"/> leaves in place, or 0.</summary>
+    private int KeptSequenceLength(ReadOnlySpan<char> text)
+    {
+        int close = text[1..].IndexOf(EscapeCharacter) + 1;
+        if (close < 2 || !KeptSequence().IsMatch(text[1..close])) return 0;
+        return text[1] == 'X' && DecodeHex(text[2..close].ToString()) is not null ? 0 : close + 1;
+    }
+
     private bool NeedsEscaping(string value)
     {
         foreach (char c in value)
@@ -158,7 +201,7 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
     private void Append(StringBuilder sb, string code) =>
         sb.Append(EscapeCharacter).Append(code).Append(EscapeCharacter);
 
-    private static string? DecodeHex(string hex)
+    private string? DecodeHex(string hex)
     {
         if (hex.Length == 0 || hex.Length % 2 != 0) return null;
         var bytes = new byte[hex.Length / 2];
@@ -169,13 +212,16 @@ public sealed class Hl7Encoding : IEquatable<Hl7Encoding>
                 || !byte.TryParse(hex.AsSpan(b * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bytes[b]))
                 return null;
         }
+        // The bytes are in the message's character set. Without one, senders use UTF-8 or Latin-1.
         string text;
+        var declared = _charset.Length == 0 ? null : Hl7Charset.FromName(_charset);
         try
         {
-            text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes);
+            text = (declared ?? StrictUtf8).GetString(bytes);
         }
         catch (DecoderFallbackException)
         {
+            if (declared is not null && declared.CodePage != StrictUtf8.CodePage) return null;
             text = System.Text.Encoding.Latin1.GetString(bytes);
         }
 

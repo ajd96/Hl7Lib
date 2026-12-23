@@ -1,0 +1,488 @@
+using System.Diagnostics;
+using System.Text;
+using Hl7Lib.Anonymization;
+using Hl7Lib.Audit;
+using Hl7Lib.Output;
+using Hl7Lib.Processing;
+using Hl7Lib.Retention;
+using Hl7Lib.Sources;
+using Hl7Lib.Transfer;
+using Hl7Lib.Validation;
+
+namespace Hl7Lib.Tests;
+
+/// <summary>One or more tests for each problem found in the manual search of December 2026.</summary>
+public sealed class HuntRegressionTests : IDisposable
+{
+    private const string Msh = "MSH|^~\\&|A|B|C|D|20260101120000||ADT^A01|M1|P|2.5.1\r";
+    private const string Pid = "PID|1||12345||FICTIONAL^PAT\r";
+
+    private readonly TempDir _dir = new();
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public void Dispose() => _dir.Dispose();
+
+    private string Write(string folder, string name, string text = Msh)
+    {
+        string path = Path.Combine(_dir.Sub(folder), name);
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    private static Task<Hl7ProcessingResult> Run(IHl7Source source, Action<Hl7ProcessingOptions>? configure = null, Action<Hl7Message>? modify = null)
+    {
+        var options = new Hl7ProcessingOptions();
+        configure?.Invoke(options);
+        var pipeline = new Hl7Pipeline(options);
+        return modify is null ? pipeline.RunAsync(source, Ct) : pipeline.RunAsync(source, modify, Ct);
+    }
+
+    // ----- Files never replace each other -----
+
+    [Theory]
+    [InlineData(OverwritePolicy.Rename)]
+    [InlineData(OverwritePolicy.Fail)]
+    [InlineData(OverwritePolicy.Skip)]
+    public async Task Writers_using_the_same_names_at_once_never_replace_each_others_files(OverwritePolicy policy)
+    {
+        string folder = _dir.Sub("out");
+        const int writers = 8, names = 150;
+        var reported = new System.Collections.Concurrent.ConcurrentBag<(string Path, string Text)>();
+        using var together = new Barrier(writers);
+        var threads = Enumerable.Range(0, writers).Select(w => new Thread(() =>
+        {
+            for (int n = 0; n < names; n++)
+            {
+                string text = $"{w}:{n}", target = Path.Combine(folder, $"M{n}.hl7"), temp = SafeFile.TempPathFor(target);
+                File.WriteAllText(temp, text);
+                together.SignalAndWait();
+                try
+                {
+                    if (SafeFile.CommitTemp(temp, target, policy) is { } path) reported.Add((path, text));
+                }
+                catch (IOException) when (policy == OverwritePolicy.Fail)
+                {
+                    // Another writer was first.
+                }
+                SafeFile.TryDelete(temp);
+            }
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        await Task.Run(() => threads.ForEach(t => t.Join()), Ct);
+
+        Assert.Equal(policy == OverwritePolicy.Rename ? writers * names : names, reported.Count);
+        Assert.All(reported, r => Assert.Equal(r.Text, File.ReadAllText(r.Path)));
+        Assert.Equal(reported.Count, Directory.GetFiles(folder).Length);
+    }
+
+    [Fact]
+    public async Task Many_files_with_one_name_do_not_stop_new_ones()
+    {
+        for (int i = 0; i < 100; i++) Write("out", i == 0 ? "M1.hl7" : $"M1_{i}.hl7", "old");
+
+        var result = await Run(Hl7Source.FromString(Msh), o => o.Output = new() { Mode = OutputMode.FilePerMessage, Directory = _dir.Sub("out") });
+
+        Assert.True(result.Messages[0].Succeeded, result.Messages[0].Error);
+        Assert.Matches(@"M1_[0-9a-f]{12}\.hl7$", result.Messages[0].OutputFile);
+        Assert.Equal(101, _dir.Files("out").Length);
+    }
+
+    // ----- Files still being written -----
+
+    [Fact]
+    public async Task A_file_still_open_for_writing_is_not_read_or_moved()
+    {
+        string path = Write("in", "x.hl7", string.Empty);
+        // Locks nobody out, like a program in another language.
+        using (var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            writer.Write(Encoding.ASCII.GetBytes(Msh));
+            writer.Flush();
+
+            var result = await Run(Hl7Source.FromFolder(_dir.Sub("in")));
+            Assert.Equal(Hl7ProcessingStage.Parse, Assert.Single(result.Messages).Stage);
+
+            var report = await new Hl7FileTransfer(new() { Mode = TransferMode.Move, RetryCount = 0 }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+            Assert.Equal(TransferStatus.Failed, Assert.Single(report.Results).Status);
+        }
+        Assert.True(File.Exists(path));
+        Assert.Empty(_dir.Files("out"));
+        Assert.Equal(1, (await Run(Hl7Source.FromFolder(_dir.Sub("in")))).SucceededCount);
+    }
+
+    [Fact]
+    public async Task Files_newer_than_the_minimum_age_wait_for_the_next_run()
+    {
+        Write("in", "new.hl7");
+        File.SetLastWriteTimeUtc(Write("in", "old.hl7"), DateTime.UtcNow.AddMinutes(-10));
+        File.SetLastWriteTimeUtc(Write("in", "wrong-clock.hl7"), DateTime.UtcNow.AddYears(1));
+        var age = TimeSpan.FromMinutes(5);
+
+        var result = await Run(Hl7Source.FromFolder(_dir.Sub("in"), minFileAge: age));
+        var report = await new Hl7FileTransfer(new() { MinFileAge = age }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+
+        Assert.Equal(["old.hl7", "wrong-clock.hl7"], result.Messages.Select(m => m.SourceId));
+        Assert.Equal(2, report.Results.Count);
+    }
+
+    [Fact]
+    public async Task Unfinished_files_of_this_library_are_not_read()
+    {
+        Write("in", "a.hl7.1a2b3c4d.tmp");
+        Write("in", "b.hl7");
+        Assert.Equal("b.hl7", Assert.Single((await Run(Hl7Source.FromFolder(_dir.Sub("in"), "*"))).Messages).SourceId);
+    }
+
+    // ----- Retention -----
+
+    [Fact]
+    public void The_clean_up_is_not_led_elsewhere_by_a_folder_swapped_for_a_link()
+    {
+        foreach (string folder in (string[])["root/sub", "elsewhere"])
+        {
+            foreach (string name in (string[])["a.hl7", "b.hl7"]) File.SetLastWriteTimeUtc(Write(folder, name), DateTime.UtcNow.AddDays(-9));
+        }
+        string root = _dir.Sub("root"), sub = Path.Combine(root, "sub");
+        bool swapped = false;
+        var swap = new CallbackAuditSink(_ =>
+        {
+            if (swapped) return;
+            swapped = true;
+            Directory.Move(sub, Path.Combine(root, "moved"));
+            if (!TryLinkFolder(sub, _dir.Sub("elsewhere"))) Assert.Skip("This account may not create links.");
+        });
+
+        var report = new Hl7RetentionCleaner(new() { Directory = root, MaxAge = TimeSpan.FromDays(1), Recursive = true, Audit = swap }).Run(Ct);
+
+        Assert.True(swapped);
+        Assert.Equal(2, _dir.Files("elsewhere").Length);
+        Assert.Equal((1, 1), (report.DeletedCount, report.FailedCount));
+    }
+
+    /// <summary>A symbolic link, or on Windows a junction, which needs no special right.</summary>
+    private static bool TryLinkFolder(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return true;
+        }
+        using var p = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target]) { RedirectStandardOutput = true, RedirectStandardError = true })!;
+        p.WaitForExit();
+        return p.ExitCode == 0;
+    }
+
+    // ----- Patient data stays where it belongs -----
+
+    [Fact]
+    public async Task Logging_a_result_or_a_source_item_does_not_show_the_message()
+    {
+        var result = await Run(Hl7Source.FromString(Msh + Pid), modify: _ => throw new InvalidOperationException("FICTIONAL"));
+        Assert.DoesNotContain("FICTIONAL", $"{result.Messages[0]} {new Hl7SourceItem("id", Msh + Pid)} {new Hl7SourceItem("id", null, Hl7Message.Parse(Msh + Pid))}", StringComparison.Ordinal);
+    }
+
+    private sealed class Recorder : IHl7ResultHandler
+    {
+        public List<(Hl7ProcessingStage Stage, string? Text)> Calls { get; } = [];
+
+        public ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken)
+        {
+            Calls.Add((result.Stage, message?.ToString()));
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task Handlers_never_receive_a_message_whose_changes_are_incomplete()
+    {
+        var recorder = new Recorder();
+        void Configure(Hl7ProcessingOptions o) => o.ResultHandlers.Add(recorder);
+        var needsVisit = new Hl7RuleSet().ForAllMessages().RequireSegment("PV1").RuleSet;
+
+        await Run(Hl7Source.FromString(Msh + Pid), o => { Configure(o); o.Validation.RuleSet = needsVisit; }, m => m["PID-5"] = "X");
+        await Run(Hl7Source.FromString(Msh + Pid), Configure, m => { m["PID-3"] = "X"; throw new InvalidOperationException(); });
+        await Run(Hl7Source.FromString(Msh + Pid), o => { Configure(o); o.Validation.RuleSet = needsVisit; o.Validation.When = ValidationStage.AfterModify; }, m => m["PID-5"] = "X");
+        await Run(Hl7Source.FromString(Msh + Pid), Configure, m => m["PID-5"] = "X");
+
+        Assert.Equal([Hl7ProcessingStage.ValidateBefore, Hl7ProcessingStage.Modify, Hl7ProcessingStage.ValidateAfter, Hl7ProcessingStage.Completed], recorder.Calls.Select(c => c.Stage));
+        Assert.Equal([true, true, false, false], recorder.Calls.Select(c => c.Text is null));
+        Assert.All(recorder.Calls, c => Assert.DoesNotContain("FICTIONAL", c.Text ?? string.Empty, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("3-MAR-1980")]
+    [InlineData("03MAR1980")]
+    [InlineData("DOB3MAR1980")]
+    [InlineData("MAR-03-1980")]
+    [InlineData("1980MAR03")]
+    [InlineData("12/3/1980")]
+    [InlineData("12/3/80")]
+    [InlineData("12-03-80")]
+    [InlineData("1980_03_12")]
+    [InlineData("1980.3.12")]
+    [InlineData("1.555.867.5309")]
+    [InlineData("1.20.7946.0958")]
+    [InlineData("1.2.3.9434765919")]
+    [InlineData("1234_567890")]
+    [InlineData("1234*567890")]
+    [InlineData("QQ123456C")]
+    public void Dates_phone_numbers_and_ids_in_code_fields_are_removed(string value)
+    {
+        var m = Hl7Message.Parse(Msh + $"PV1|1|{value}\r");
+        new Hl7Anonymizer().Anonymize(m, Ct);
+        Assert.Equal(string.Empty, m["PV1-2"]);
+    }
+
+    [Theory]
+    [InlineData("2.16.840.1.113883.6.96")]
+    [InlineData("1.2.840.10008")]
+    [InlineData("1.2.826.0.1.3680043")]
+    [InlineData("2.16.840.1.113883.3.12.11.10")]
+    [InlineData("8480-6")]
+    [InlineData("E11.9")]
+    [InlineData("2.5.1")]
+    [InlineData("120/80")]
+    [InlineData("WARD1")]
+    [InlineData("MARCH")]
+    public void Ordinary_codes_are_kept(string value)
+    {
+        var m = Hl7Message.Parse(Msh + $"PV1|1|{value}\r");
+        new Hl7Anonymizer().Anonymize(m, Ct);
+        Assert.Equal(value, m["PV1-2"]);
+    }
+
+    [Fact]
+    public void A_relatives_date_of_birth_does_not_reveal_the_patients()
+    {
+        const string text = Msh + "PID|1||{0}||F^P||20150604\rGT1|1||F^Q|||||19800101\rIN1|1|||||||||||||||||20150604\r";
+        static int Moved(string from, string to) => DateOnly.ParseExact(to, "yyyyMMdd").DayNumber - DateOnly.ParseExact(from, "yyyyMMdd").DayNumber;
+        var anonymizer = new Hl7Anonymizer(new() { Key = new byte[32] });
+        int same = 0;
+        for (int i = 0; i < 40; i++)
+        {
+            var m = Hl7Message.Parse(string.Format(System.Globalization.CultureInfo.InvariantCulture, text, i));
+            anonymizer.Anonymize(m, Ct);
+            Assert.Equal(m["PID-7"], m["IN1-18"]); // the patient insuring themselves still matches
+            if (Moved("20150604", m["PID-7"]) == Moved("19800101", m["GT1-8"])) same++;
+        }
+        Assert.True(same < 3, $"{same} of 40 moved by the same amount.");
+    }
+
+    [Fact]
+    public void Padding_and_case_do_not_change_whose_pseudonym_it_is()
+    {
+        var anonymizer = new Hl7Anonymizer(new() { Key = new byte[32] });
+        string Pseudonym(string id)
+        {
+            var m = Hl7Message.Parse(Msh + $"PID|1||{id}^^^X\r");
+            anonymizer.Anonymize(m, Ct);
+            return m["PID-3-1"];
+        }
+        string expected = Pseudonym("AB12345");
+        Assert.NotEqual("AB12345", expected);
+        Assert.Equal(expected, Pseudonym("AB12345  "));
+        Assert.Equal(expected, Pseudonym(" AB12345"));
+        Assert.Equal(expected.ToLowerInvariant(), Pseudonym("ab12345"));
+    }
+
+    // ----- Text -----
+
+    [Theory]
+    [InlineData("line one\\.br\\line two")]
+    [InlineData("\\H\\bold\\N\\ \\.sp2\\ \\.in+4\\ \\C2842\\ \\M2442\\")]
+    [InlineData("\\X1B\\")]
+    [InlineData("C:\\E\\temp\\E\\x")]
+    [InlineData("\\E\\\\.br\\")]
+    public void Reading_text_and_setting_it_again_changes_nothing(string raw)
+    {
+        var m = Hl7Message.Parse(Msh + $"OBX|1|TX|||{raw}\r");
+        string value = m["OBX-5"];
+        m["OBX-5"] = value;
+        Assert.Equal(value, m["OBX-5"]);
+        if (!raw.Contains("\\E\\", StringComparison.Ordinal)) Assert.Equal(raw, m.GetRawValue("OBX-5"));
+    }
+
+    [Theory]
+    [InlineData("\\X41\\")]
+    [InlineData("\\temp\\")]
+    [InlineData("\\F\\")]
+    [InlineData("\\Zebra\\")]
+    [InlineData("a|b\\.br\\c^d")]
+    [InlineData("\\")]
+    [InlineData("\\\\")]
+    [InlineData("\\H")]
+    public void Any_text_that_is_set_reads_back_the_same(string text)
+    {
+        var m = Hl7Message.Parse(Msh + "OBX|1|TX|||x\r");
+        m["OBX-5"] = text;
+        Assert.Equal(text, m.Clone()["OBX-5"]);
+        Assert.Equal(5, m.Segments[1].FieldCount);
+    }
+
+    [Theory]
+    [InlineData("GB18030", "\\XC4E3\\", "你")]
+    [InlineData("BIG5", "\\XA741\\", "你")]
+    [InlineData("8859/1", "\\XE9\\", "é")]
+    [InlineData("8859/2", "\\XB3\\", "ł")]
+    [InlineData("UNICODE UTF-8", "\\XC3A9\\", "é")]
+    [InlineData("", "\\XE9\\", "é")]
+    [InlineData("GB18030", "\\XFF\\", "\\XFF\\")]
+    public void Hex_sequences_use_the_character_set_of_the_message(string charset, string raw, string expected)
+    {
+        var m = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1||||||{charset}\rPID|1||1||{raw}\r");
+        Assert.Equal(expected, m["PID-5"]);
+    }
+
+    // ----- Batches -----
+
+    [Theory]
+    [InlineData("BTS|100\rFTS|1\r", "100 message(s)")]
+    [InlineData("BTS|2\rFTS|3\r", "3 batch(es)")]
+    [InlineData("BTS|2\rFTS|1\r", null)]
+    [InlineData("BTS\rFTS\r", null)]
+    [InlineData("", null)]
+    public async Task Wrong_batch_totals_are_reported(string trailer, string? problem)
+    {
+        string text = "FHS|^~\\&\rBHS|^~\\&\r" + Msh + Msh + trailer;
+        string path = Write("in", "b.hl7", text);
+
+        foreach (var source in (IHl7Source[])[Hl7Source.FromFile(path), Hl7Source.FromString(text)])
+        {
+            var result = await Run(source);
+            Assert.Equal(2, result.SucceededCount);
+            Assert.Equal(problem is null ? 0 : 1, result.InvalidCount);
+            if (problem is not null) Assert.Contains(problem, result.Messages[^1].Error, StringComparison.Ordinal);
+        }
+        if (problem is null) Assert.Equal(2, (await Hl7FileReader.ReadAsync(path, cancellationToken: Ct)).Count);
+        else await Assert.ThrowsAsync<Hl7ParseException>(() => Hl7FileReader.ReadAsync(path, cancellationToken: Ct));
+    }
+
+    [Fact]
+    public async Task An_undecodable_message_still_counts_towards_the_batch_total()
+    {
+        byte[] bytes = [.. Encoding.ASCII.GetBytes("BHS|^~\\&\r" + Msh + Msh + "PID|1||"), 0xFF, .. Encoding.ASCII.GetBytes("\rBTS|2\r")];
+        var result = await Run(Hl7Source.FromStream(new MemoryStream(bytes)));
+        Assert.Equal((1, 1), (result.SucceededCount, result.InvalidCount));
+    }
+
+    // ----- Validation -----
+
+    [Fact]
+    public async Task A_message_with_very_many_problems_lists_only_some()
+    {
+        string text = Msh.Replace("|M1|", "||", StringComparison.Ordinal) + string.Concat(Enumerable.Repeat("abc\r", 5_000));
+        var result = await Run(Hl7Source.FromString(text), o =>
+        {
+            o.Validation.OnFailure = FailureAction.Quarantine;
+            o.Validation.QuarantineDirectory = _dir.Sub("q");
+        });
+
+        var issues = result.Messages[0].Validation!.Issues;
+        Assert.InRange(issues.Count, 25, 30);
+        Assert.Contains(issues, i => i is { Code: "REQUIRED", Location: "MSH-10" }); // still there, though it was found after the limit
+        Assert.Equal("4,975 more problem(s) are not listed.", issues[^1].Description);
+        Assert.True(new FileInfo(_dir.Files("q", "*.errors.txt").Single()).Length < 5_000);
+    }
+
+    [Theory]
+    [InlineData(@"^(\d+)+$", "PATTERN")]
+    [InlineData(@"^(?=x|(\d+)+$)", "PATTERN_TIMEOUT")] // needs the engine that can be slow
+    public void A_slow_pattern_has_one_second_for_the_whole_message(string pattern, string code)
+    {
+        var rules = new Hl7RuleSet().ForAllMessages().Matches("OBX-5", pattern).RuleSet;
+        var m = Hl7Message.Parse(Msh + string.Concat(Enumerable.Repeat("OBX|1|ST|||1111111111111111111111x\r", 200)));
+        var clock = Stopwatch.StartNew();
+        Assert.Contains(rules.Validate(m).Issues, i => i.Code == code);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"{clock.Elapsed}");
+    }
+
+    [Theory]
+    [InlineData("ADT&^A01")]
+    [InlineData("ADT^A01&")]
+    [InlineData("ADT^A01&X")]
+    public void A_damaged_message_type_does_not_avoid_its_rules(string type)
+    {
+        var rules = new Hl7RuleSet { IncludeStructuralChecks = false }.ForMessageType("ADT^A01").RequireField("PID-3").RuleSet;
+        Assert.False(rules.Validate(Hl7Message.Parse(Msh.Replace("ADT^A01", type, StringComparison.Ordinal))).IsValid);
+    }
+
+    [Theory]
+    [InlineData("ADT!^A01", false)]
+    [InlineData("ADT\u200B^A01", false)]
+    [InlineData("ADT^A01^ADT_A01", true)]
+    [InlineData("ACK", true)]
+    public void A_message_type_no_rule_could_match_is_an_error(string type, bool valid) =>
+        Assert.Equal(valid, StructuralValidator.Instance.Validate(Hl7Message.Parse(Msh.Replace("ADT^A01", type, StringComparison.Ordinal))).IsValid);
+
+    [Fact]
+    public void A_rule_for_the_first_segment_leaves_the_others_alone()
+    {
+        const string text = Msh + "OBX|1||||||||||F\rOBX|2||||||||||P\r";
+        ValidationResult Check(string path) => new Hl7RuleSet().ForAllMessages().AllowedValues(path, "F").Validate(Hl7Message.Parse(text));
+        Assert.True(Check("OBX[1]-11").IsValid);
+        Assert.Equal("OBX[2]-11", Check("OBX[2]-11").Issues.Single().Location);
+        Assert.False(Check("OBX-11").IsValid);
+    }
+
+    [Theory]
+    [InlineData("20260101120000+9999", false)]
+    [InlineData("20260101120000+0160", false)]
+    [InlineData("20260101120000+1400", true)]
+    [InlineData("20260101120000-0330", true)]
+    public void Time_zones_must_exist(string value, bool valid) => Assert.Equal(valid, Hl7DateTime.IsValid(value));
+
+    private sealed class FixedValidator(ValidationResult? result) : IHl7Validator
+    {
+        public ValidationResult Validate(Hl7Message message) => result!;
+    }
+
+    private sealed class FailingProgress : IProgress<Hl7Progress>
+    {
+        public void Report(Hl7Progress value) => throw new InvalidOperationException();
+    }
+
+    [Fact]
+    public async Task Faulty_validators_and_progress_handlers_do_not_end_the_run()
+    {
+        var source = Hl7Source.FromStrings([Msh, Msh]);
+        Assert.Equal(2, (await Run(source, o => o.Validation.Validator = new FixedValidator(null))).InvalidCount);
+        Assert.Equal(2, (await Run(source, o => o.Progress = new FailingProgress())).SucceededCount);
+    }
+
+    [Fact]
+    public async Task Level_none_turns_a_custom_validator_off_too()
+    {
+        var bad = new FixedValidator(new([new(ValidationSeverity.Error, "x", "X", "x")]));
+        Assert.Equal(1, (await Run(Hl7Source.FromString(Msh), o => o.Validation = new() { Validator = bad, Level = ValidationLevel.None })).SucceededCount);
+        Assert.Equal(1, (await Run(Hl7Source.FromString(Msh), o => o.Validation.Validator = bad)).InvalidCount);
+    }
+
+    // ----- Reports and names -----
+
+    [Fact]
+    public async Task A_transfer_that_skipped_a_file_did_not_all_succeed()
+    {
+        Write("in", "a.hl7");
+        Write("out", "a.hl7", "old");
+        var report = await new Hl7FileTransfer(new() { OverwritePolicy = OverwritePolicy.Skip }).TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+        Assert.Equal((1, false), (report.SkippedCount, report.AllSucceeded));
+    }
+
+    [Fact]
+    public async Task Audit_events_say_which_folder_a_file_came_from()
+    {
+        string[] paths = [Write("in/w1", "a.hl7"), Write("in/w2", "a.hl7")];
+        var events = new List<Hl7AuditEvent>();
+        await Run(Hl7Source.FromFolder(_dir.Sub("in"), recursive: true), o => o.Audit = new CallbackAuditSink(events.Add));
+        Assert.Equal(paths, events.Where(e => e.Type == Hl7AuditEventType.MessageProcessed).Select(e => e.SourcePath));
+        Assert.Contains("\"sourcePath\":", events[1].ToJson(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("CONIN$")]
+    [InlineData("conout$.x")]
+    [InlineData("COM\u00B9")]
+    [InlineData("NUL .x")]
+    public void Windows_device_names_are_avoided(string name) => Assert.StartsWith("_", FileNamingStrategy.Sanitize(name), StringComparison.Ordinal);
+}

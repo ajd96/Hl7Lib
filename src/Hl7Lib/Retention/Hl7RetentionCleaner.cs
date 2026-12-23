@@ -1,6 +1,7 @@
 using System.IO.Enumeration;
 using System.Text.RegularExpressions;
 using Hl7Lib.Audit;
+using Hl7Lib.Output;
 
 namespace Hl7Lib.Retention;
 
@@ -62,7 +63,7 @@ public sealed class RetentionOptions
     }
 }
 
-/// <summary>One file the clean-up deleted, would delete (dry run), or failed to delete.</summary>
+/// <summary>One file the clean-up deleted, would delete (dry run), or failed to delete, or a sub-folder it could not read.</summary>
 public sealed record RetentionItem(string Path, DateTime LastWriteTimeUtc, long Length, string? Error = null)
 {
     public bool Failed => Error is not null;
@@ -107,7 +108,7 @@ public sealed class RetentionReport
 /// Deletion is an ordinary file delete: on disks without encryption the data may be recoverable, so keep
 /// patient data on encrypted volumes.
 /// </remarks>
-public sealed partial class Hl7RetentionCleaner
+public sealed class Hl7RetentionCleaner
 {
     private readonly RetentionOptions _options;
 
@@ -118,8 +119,7 @@ public sealed partial class Hl7RetentionCleaner
         _options = options;
     }
 
-    [GeneratedRegex(@"\.[0-9a-f]{8}\.tmp$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex TempSuffix();
+    private static Regex TempSuffix() => Sources.FolderFiles.TempSuffix();
 
     /// <summary>Deletes the expired files and returns what was done.</summary>
     public RetentionReport Run(CancellationToken cancellationToken = default)
@@ -137,10 +137,16 @@ public sealed partial class Hl7RetentionCleaner
         var items = new List<RetentionItem>();
         var touchedFolders = new HashSet<string>(StringComparer.Ordinal);
 
-        var enumeration = Hl7Lib.Sources.Hl7Source.FolderEnumeration(_options.Recursive, followSymbolicLinks: false);
-        foreach (string file in Directory.EnumerateFiles(root, "*", enumeration))
+        foreach (var (file, listingError) in Sources.FolderFiles.List(root, "*", _options.Recursive, followSymbolicLinks: false))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (listingError is not null)
+            {
+                // Expired files may be in there, so it must not look as if all is well.
+                items.Add(new RetentionItem(file, default, 0, listingError));
+                audit.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.RetentionDelete, Outcome = "Failed", File = file, Detail = listingError });
+                continue;
+            }
             var info = new FileInfo(file);
             if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
 
@@ -168,7 +174,7 @@ public sealed partial class Hl7RetentionCleaner
             {
                 try
                 {
-                    info.Delete();
+                    NativeFiles.DeleteBeneath(root, file);
                     touchedFolders.Add(info.DirectoryName!);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -212,7 +218,7 @@ public sealed partial class Hl7RetentionCleaner
                 {
                     var info = new DirectoryInfo(dir);
                     if (info.LinkTarget is not null || info.EnumerateFileSystemInfos().Any()) break;
-                    info.Delete();
+                    NativeFiles.DeleteBeneath(root, dir, folder: true);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {

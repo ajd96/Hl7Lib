@@ -17,7 +17,8 @@ public sealed class SqlWriteBackOptions
     /// <item><c>@id</c>: the row key read by <see cref="SqlServerSource"/>, as text. For a binary key it is
     /// <c>0x0A1B...</c>, so compare with <c>CONVERT(varbinary(8), @id, 1)</c>.</item>
     /// <item><c>@status</c>: see <see cref="StatusText"/>.</item>
-    /// <item><c>@message</c>: the processed HL7 text (NULL if it could not be parsed).</item>
+    /// <item><c>@message</c>: the processed HL7 text (NULL if it could not be parsed, or your
+    /// changes to it were not completed: the original is never stored as the processed message).</item>
     /// <item><c>@error</c>: the error description, or NULL.</item>
     /// <item><c>@outputFile</c>: the file written, or NULL.</item>
     /// <item><c>@processedAt</c>: the UTC time.</item>
@@ -99,10 +100,13 @@ public sealed partial class SqlServerWriteBack : IHl7ResultHandler
         }
     }
 
+    /// <summary>A longer value would be cut to the size without any error, and a shortened key could match another row.</summary>
+    private static int SizeFor(string? value, int usual) => usual < 0 || value is null || value.Length <= usual ? usual : value.Length <= 4000 ? 4000 : -1;
+
     private void Add(SqlCommand command, string name, SqlDbType type, int size, string? value)
     {
         if (!_usedParameters.Contains(name)) return;
-        command.Parameters.Add(new SqlParameter("@" + name, type, size) { Value = (object?)value ?? DBNull.Value });
+        command.Parameters.Add(new SqlParameter("@" + name, type, SizeFor(value, size)) { Value = (object?)value ?? DBNull.Value });
     }
 }
 

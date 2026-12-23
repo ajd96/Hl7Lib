@@ -73,7 +73,7 @@ public sealed class ValidationOptions
 
     internal IHl7Validator? GetValidator() => Level switch
     {
-        ValidationLevel.None => Validator,
+        ValidationLevel.None => null,
         ValidationLevel.Structural when RuleSet is not null => throw new InvalidOperationException(
             "Validation.RuleSet is set but Level is Structural, so the rules would not run. Remove the Level setting or use ValidationLevel.Rules."),
         ValidationLevel.Structural => Validator ?? StructuralValidator.Instance,
@@ -117,7 +117,7 @@ public sealed class Hl7ProcessingOptions
     /// </summary>
     public bool RetainMessages { get; set; } = true;
 
-    /// <summary>Receives a progress update after each message. Called from worker threads.</summary>
+    /// <summary>Receives a progress update after each message. Called from worker threads. Exceptions from it are ignored.</summary>
     public IProgress<Hl7Progress>? Progress { get; set; }
 
     /// <summary>Called after each message, e.g. to update a database row. Must be thread-safe.</summary>
@@ -154,7 +154,10 @@ public sealed record Hl7Progress(long Processed, long Succeeded, long NotSucceed
 public interface IHl7ResultHandler
 {
     /// <param name="result">The outcome.</param>
-    /// <param name="message">The processed message, or null if it could not be parsed.</param>
+    /// <param name="message">
+    /// The processed message, or null if it could not be parsed or your changes to it were not completed (it failed the first
+    /// validation, or your code threw): what is stored as the processed message must not be the original.
+    /// </param>
     /// <param name="cancellationToken">
     /// Not cancelled with the run: the message has already been dealt with, and the record of it should not be lost. Use a
     /// timeout of your own.
@@ -204,7 +207,11 @@ public sealed record Hl7MessageResult
     /// <summary>Where processing finished: <see cref="Hl7ProcessingStage.Completed"/>, or the stage that failed.</summary>
     public Hl7ProcessingStage Stage { get; init; } = Hl7ProcessingStage.Completed;
 
-    /// <summary>The processed message (when <see cref="Hl7ProcessingOptions.RetainMessages"/> is true).</summary>
+    /// <summary>
+    /// The message (when <see cref="Hl7ProcessingOptions.RetainMessages"/> is true). When processing ended at
+    /// <see cref="Hl7ProcessingStage.ValidateBefore"/> or <see cref="Hl7ProcessingStage.Modify"/>, your changes were not made,
+    /// or only partly: it then still holds original data.
+    /// </summary>
     public Hl7Message? Message { get; init; }
 
     /// <summary>The file written for this message (per-message mode), or the quarantine file.</summary>
@@ -233,6 +240,10 @@ public sealed record Hl7MessageResult
     public Exception? HandlerException { get; init; }
 
     public bool Succeeded => Status == Hl7MessageStatus.Succeeded;
+
+    /// <summary>For logs: leaves out the message and the exceptions, which can hold patient data.</summary>
+    public override string ToString() =>
+        $"Hl7MessageResult {{ Index = {Index}, SourceId = {SourceId}, Status = {Status}, Stage = {Stage}, OutputFile = {OutputFile}, Error = {Error}, HandlerError = {HandlerError} }}";
 }
 
 /// <summary>The outcome of a pipeline run.</summary>

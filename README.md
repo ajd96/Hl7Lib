@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 385 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 476 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -145,6 +145,7 @@ string hl7 = msg.ToString();               // segments end with \r, as the stand
 
 **Reading values:**
 - Values come back as plain text, with escape sequences decoded.
+- Formatting sequences such as `\.br\` and `\H\` stay in the text, and setting that text keeps them, so you can read, change and set a value safely. Text that happens to contain one (the folder `\H\` in a path, say) is read by receivers as formatting. Local `\Z..\` sequences are escaped when set: use `GetRawValue` and `SetRawValue` for those.
 - If the addressed item still has parts (e.g. the whole of `PID-5`), its encoded text is returned instead.
 - A missing segment or field reads as an empty string. Setting a value on a missing segment throws `Hl7PathException`.
 
@@ -158,7 +159,7 @@ There are three levels:
 
 | Level | Checks |
 |---|---|
-| **Structural** (default) | The message starts with MSH; segment IDs are valid; MSH-9, MSH-10, MSH-11 and MSH-12 are present; MSH-7 is a valid date; the version is a known HL7 v2 version. |
+| **Structural** (default) | The message starts with MSH; segment IDs are valid; MSH-9, MSH-10, MSH-11 and MSH-12 are present; MSH-7 is a valid date; MSH-9 holds only letters, digits and underscores; the version is a known HL7 v2 version. |
 | **Rules** | Structural checks plus your own `Hl7RuleSet` (see below). |
 | **Full conformance** | Not built in. Plug any validator in through `IHl7Validator`, e.g. a wrapper around NHapi. |
 
@@ -178,8 +179,11 @@ ValidationResult result = rules.Validate(msg);
 ```
 
 **How the rules work:**
+- A message lists at most 25 problems, plus the first of each kind; `MORE_ISSUES` then says how many more there are.
 - Setting `Validation.RuleSet` in the pipeline is enough to run the rules. Combining it with `Level = Structural` is refused, because the rules would silently not run.
 - `ForMessageType` ignores upper and lower case, and the third part of `ADT^A01^ADT_A01`. A type that could never match, such as `ADT_A01`, throws an `ArgumentException`.
+- `Level = None` turns all validation off, including a custom `Validator`.
+- A path that names a segment number (`OBX[1]-11`) checks that one only; `OBX-11` checks them all.
 - If you set a custom `Validation.Validator` as well as a `RuleSet`, both run.
 - `RequireField` needs real content: `^^^`, spaces and the HL7 delete marker `""` count as missing, and so does a message without the segment. For optional segments, use `RequireField("OBX-11", onlyIfSegmentPresent: true)`.
 - A path that names a component but no repetition (`PID-3-1`) checks every repetition. `RequireField` is satisfied if one of them has a value.
@@ -199,7 +203,7 @@ var back = await Hl7FileReader.ReadAsync(@"D:\HL7\Out\batch.hl7");
 - In the character set the message declares in MSH-18 (UTF-8 without a byte-order mark if it declares none), so the file matches what the message says it is. `TextEncoding` overrides this. The segment terminator is configurable.
 - On Linux, new files are `0640` (owner read/write, group read) and new folders `0750`, so other local accounts can't read patient data. Set `Permissions = FilePermissions.OperatingSystemDefault` to use the OS defaults instead. Windows applies the folder's access control list.
 - Each file is written to `name.hl7.xxxxxxxx.tmp`, flushed to disk, then renamed. A system watching the folder never sees half a file.
-- If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`. `Overwrite`, `Skip` and `Fail` are also available.
+- If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`; after 99 of those, the suffix is random. `Overwrite`, `Skip` and `Fail` are also available.
 - File names are cleaned so they're valid on Windows and Linux. A leading dot becomes `_`, because Linux hides such files and folder reads and transfers skip hidden files.
 
 ### Character sets
@@ -250,6 +254,9 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 - Inputs larger than 100 MB (`Hl7Source.DefaultMaxInputBytes`, adjustable per source) and unreadable files are reported as failed items rather than read, and the run carries on.
 - Each input can hold up to 250,000 messages, and each message up to 99,999 segments and 1 million delimiters.
 - A message that can't be read (an invalid byte for its character set, or stray lines outside any message) fails on its own; the other messages in the same file are still processed. `Hl7FileReader` is stricter: it throws if any part of the file can't be read.
+- If a batch trailer (BTS-1, FTS-1) gives another total than what is there, the messages are processed and the difference is reported as one more, failed item. `Hl7FileReader` and `ParseMany` throw. A batch cut off before its trailer can't be noticed.
+- A folder that can't be read stops the run with an exception; a sub-folder that can't be read is reported as a failed item.
+- **Files that are still being written** are refused on Windows and, where Linux can tell, on Linux. It can't tell on network shares, for files owned by another account (unless you run as root), or when the sender closes the file between writes. There, have senders write under another name and rename, or pass `minFileAge: TimeSpan.FromMinutes(1)` to leave recent files for the next run.
 - Several sources in sequence: `Combine`.
 - A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
 
@@ -263,6 +270,8 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 - A message that fails to parse, fails validation, or throws in your code doesn't stop the run, unless you choose `FailureAction.Stop` or `ContinueOnError = false`. A timeout in your code counts as that message failing.
 - With `Transfer.OverwritePolicy = Skip`, a message whose file was already at a destination is reported as `Skipped`, not succeeded, because that destination did not receive it.
 - When a run stops early, messages already being processed are finished and reported. Only your `CancellationToken` cancels them.
+
+**Result handlers** receive the processed message. It is null when your changes were not completed (the message failed the first validation, or your code threw), so original data is never stored as processed. `Message` in the results does hold the message then.
 
 **Async changes:** if your change calls a database or API, pass `async (msg, ct) => { ... }`.
 
@@ -289,6 +298,8 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
 - Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on Linux (`/mnt/...`).
 - Each copy is written as a `.tmp` file and renamed when complete. In-progress `.tmp` files are ignored as sources.
 - Sub-folders are recreated at the destination.
+- Files that are still being written: as for folder sources above, with `MinFileAge`. This matters most with `Move`.
+- A sub-folder that can't be read is reported as failed. `AllSucceeded` is false if anything failed or was skipped.
 - Copies are dated when they arrive. `PreserveTimestamps = true` keeps the original date, but don't use it for folders cleaned by the retention clean-up, which goes by that date.
 
 **Which account connects to a share:**
@@ -348,7 +359,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
   If a worker crashes, its rows stay as `Processing`; reset old ones with a scheduled query.
 
 **Writing back:**
-- Write-back runs after each message. It can use `@id`, `@status` (Processed / Invalid / Quarantined / Failed / Skipped), `@message`, `@error`, `@outputFile` and `@processedAt`.
+- Write-back runs after each message. It can use `@id`, `@status` (Processed / Invalid / Quarantined / Failed / Skipped), `@message`, `@error`, `@outputFile` and `@processedAt`. `@message` is NULL when your changes were not completed.
 - `@error` never includes the text of exceptions thrown by your modification code or by SQL Server, only their type, because such text can quote patient data. The full exceptions are on `Exception` and `HandlerException` in the results, for your own logging.
 - Messages longer than `MaxMessageLength` (default 100 million characters) are reported as failed without being read into memory.
 - An update that changes no rows is reported in `HandlerError`, because the message would be processed again next time. Set `RequireRowChange = false` if that is normal. It can't be detected under `SET NOCOUNT ON`.
@@ -383,8 +394,8 @@ Your numbers will differ; run the benchmark on the target server. The full Bench
 
 ## Audit trail
 
-Set `Audit` to record who processed which message, where each file went and what was deleted. Events hold
-message control IDs (MSH-10), message types, statuses, validation rule codes, file paths and SHA-256 hashes;
+Set `Audit` to record who processed which message, where each file went and what was deleted. Events hold input file
+paths, message control IDs (MSH-10), message types, statuses, validation rule codes, file paths and SHA-256 hashes;
 they never hold field values or exception text, which can quote patient data.
 
 ```csharp
@@ -412,7 +423,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 - Every run ends with `RunCompleted`, with the outcome `Completed`, `Stopped`, `Cancelled` or `Failed`.
 - A failing sink never stops processing. Check `AuditFailures` and alert on it.
 - To send events to your logging system instead, use `new CallbackAuditSink(e => logger.LogInformation("{Audit}", e.ToJson()))`.
-- `SourceId` is the input file name. If your feeds name files after patients, those names will appear.
+- `SourceId` is the input file name and `SourcePath` its full path. If your feeds name files after patients, those names will appear.
 - Protect the audit log from the service that writes it: give the service append-only rights to the folder, or
   forward events to a central log store, so a compromised service cannot rewrite its own history.
 
@@ -428,15 +439,15 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
 
 | Data | What happens |
 |---|---|
-| Identifiers (PID-2/3/4/18/19/21, MRG, visit, order and message control numbers) | Same-shape pseudonym, e.g. `12345` → `80417`, `C123` → `K905`. Two identifiers never share a pseudonym. Assigning authority and type code kept |
+| Identifiers (PID-2/3/4/18/19/21, MRG, visit, order and message control numbers) | Same-shape pseudonym, e.g. `12345` → `80417`, `C123` → `K905`. Two identifiers never share a pseudonym; spaces around one and its case make no difference. Assigning authority and type code kept |
 | Names (patient, mother, alias, next of kin, guarantor, insured) | Fictional surname and given name; title (MRS) and name type kept; the rest removed |
 | Staff (attending, ordering, entered by...) | ID and name pseudonymised; title kept |
 | Clinical dates (admission, observation, death...) | Moved by up to a year, by a different amount for each patient, so the intervals between them stay true; precision and time of day kept. Invalid dates removed |
 | Message times (MSH-7, EVN-2, PID-33) | Moved by a separate amount for each patient, so knowing when a message was sent doesn't reveal the clinical dates. They no longer line up with the clinical dates |
-| Dates of birth | Moved with the clinical dates, then up to a year earlier. Ages come out up to a year too high |
+| Dates of birth | Moved with the clinical dates, then up to a year earlier, by an amount that also depends on the date, so a relative's date of birth doesn't reveal the patient's. Ages come out up to a year too high |
 | Addresses | Fictional street and town; UK and US postcodes cut to their area (`LS1 1AA` → `LS1`), others removed; country kept |
 | Phone numbers, emails | Digits pseudonymised, format kept; emails become `user…@example.invalid` |
-| Codes (OBX-3, DG1-3, PV1-2...) | Code and coding system kept if they look like codes; descriptions and original text removed. Values with 8 or more digits in a row are removed as likely dates, patient or phone numbers, except OIDs, UUIDs, and SNOMED CT, dm+d and NDC codes sent with their coding system |
+| Codes (OBX-3, DG1-3, PV1-2...) | Code and coding system kept if they look like codes; descriptions and original text removed. Dates (`3-MAR-1980`, `12/3/1980`), UK National Insurance numbers and values with 8 or more digits, whatever the punctuation between them, are removed as likely personal, except OIDs, UUIDs, and SNOMED CT, dm+d and NDC codes sent with their coding system |
 | Results (`OBX-5`) | By the type in OBX-2: numbers and codes kept (numbers with 8 or more whole digits are removed, as they are more likely IDs); names, identifiers, dates, addresses and phone numbers as above; text and unknown types `[REDACTED]`; embedded documents removed |
 | Comments (`NTE-3`) | `[REDACTED]` |
 | Everything else, including all Z segments | Removed |
@@ -482,6 +493,7 @@ Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 f
 
 - Only `*.hl7` and quarantine reports (`*.errors.txt`) are deleted by default; change `Patterns` to suit. Patterns that match almost anything (`*`, `*.*`, `?*`) are refused.
 - Age is the file's last-modified date. Copies made by this library are dated when they arrive, unless `PreserveTimestamps` is on.
+- A folder that can't be read throws; a sub-folder that can't be read is listed under `Failures`.
 - Leftover temporary files from this library (`name.hl7.1a2b3c4d.tmp`) older than a day are removed too.
 - Symbolic links, junctions, hidden and system files are skipped and never followed. A drive or filesystem root
   is refused, and `MaxAge` must be at least an hour.
@@ -491,7 +503,7 @@ Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 f
 
 ## Security
 
-A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `SecurityTests.cs`, `HardeningTests.cs`, `FuzzRegressionTests.cs` and `CharsetTests.cs` in `tests/Hl7Lib.Tests` check them.
+A security review covered dependencies, the .NET runtime patch level, Microsoft's security analysers and hands-on attack checks. The library defends against these by default; `SecurityTests.cs`, `HardeningTests.cs`, `FuzzRegressionTests.cs`, `HuntRegressionTests.cs` and `CharsetTests.cs` in `tests/Hl7Lib.Tests` check them.
 
 | Risk | Protection |
 |---|---|
@@ -500,13 +512,13 @@ A security review covered dependencies, the .NET runtime patch level, Microsoft'
 | A value ending a message early on a network link (MLLP framing characters `0x0B` and `0x1C`) | Escaped on set, rejected in raw values and new segments, and never written at the end of a segment |
 | SQL injection | Queries and updates take parameters only |
 | Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux |
-| Half-written or swapped files | Exclusive creation, temp file then no-overwrite rename |
+| Half-written or swapped files | Exclusive creation, temp file, then a rename that the operating system refuses if the name is taken, also when two programs write at the same moment. Exception: a few Linux file systems and shares that offer neither such a rename nor hard links |
 | Losing the only copy of a file | Move deletes a source only after every destination has received it; success is reported only when the file is in place |
 | Corrupted names from the wrong character set | Strict conversion using MSH-18; text that does not fit fails the message |
-| A bad message, a buggy rule or a slow pattern stopping a whole batch | Each is reported as a failed message; patterns time out after 1 second |
-| Memory exhaustion | 100 MB input limit; limits on messages, segments and delimiters; values are read without splitting the whole message; single-file runs stay within a small window of the oldest unfinished message |
-| Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default, and checked again on the opened file; named pipes and devices are refused |
-| Patient data in error text | Library messages never include field values; exception text from your code is kept out of `Error` and `@error` |
+| A bad message, a buggy rule or a slow pattern stopping a whole batch | Each is reported as a failed message; a pattern rule gets 1 second per message, and patterns run on .NET's linear-time engine where it supports them |
+| Memory exhaustion | 100 MB input limit; limits on messages, segments and delimiters; values are read without splitting the whole message; at most 25 problems (and the first of each kind) are listed per message; single-file runs stay within a small window of the oldest unfinished message |
+| Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default, and not followed even if a folder is swapped for one meanwhile, also when the retention clean-up deletes; named pipes and devices are refused |
+| Patient data in error text | Library messages never include field values; exception text from your code is kept out of `Error` and `@error`; `ToString()` of a result or source item leaves the message out |
 | Repeated message IDs overwriting each other | Within a run, a repeated file name gets a random suffix, whatever the overwrite policy |
 | Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF, tab and the two MLLP framing characters are decoded |
 | Typos or hostile paths such as `PID-5000000` | Path numbers are limited to 99,999 |

@@ -35,7 +35,7 @@ public static class Hl7Parser
             throw new Hl7ParseException("A message must start with an MSH segment.");
         }
 
-        var encoding = Hl7Encoding.FromHeaderSegment(first);
+        var encoding = Hl7Encoding.FromHeaderSegment(first).WithCharset(Hl7Charset.DeclaredIn(first));
         var span = text.AsSpan();
         long delimiters = (long)span.Count(encoding.FieldSeparator) + span.Count(encoding.RepetitionSeparator)
             + span.Count(encoding.ComponentSeparator) + span.Count(encoding.SubComponentSeparator);
@@ -61,8 +61,15 @@ public static class Hl7Parser
     }
 
     /// <summary>Parses text holding one or more messages, with or without FHS/BHS batch headers.</summary>
-    public static IReadOnlyList<Hl7Message> ParseMany(string text) =>
-        Hl7BatchSplitter.Split(text).Select(Parse).ToList();
+    /// <exception cref="Hl7ParseException">
+    /// A message is not well formed, or a batch trailer gives another number of messages than there are (some may be missing).
+    /// To read the messages anyway, parse each result of <see cref="Hl7BatchSplitter.Split(string?)"/>.
+    /// </exception>
+    public static IReadOnlyList<Hl7Message> ParseMany(string text)
+    {
+        var messages = Hl7BatchSplitter.Split(text).Select(Parse).ToList();
+        return Hl7BatchSplitter.TotalsProblem([text]) is { } problem ? throw new Hl7ParseException(problem) : messages;
+    }
 
     /// <summary>Splits text into segment lines, accepting CR, LF and CRLF, and dropping blank lines and MLLP framing.</summary>
     /// <exception cref="Hl7ParseException">There are more than <paramref name="maxLines"/> lines.</exception>
@@ -118,6 +125,60 @@ public static class Hl7BatchSplitter
     /// <summary>Returns the text of each message, with segments separated by carriage returns.</summary>
     /// <exception cref="Hl7ParseException">A segment comes before the first MSH, or there are too many messages.</exception>
     public static IEnumerable<string> Split(string? text) => Split(text, keepStrayText: false);
+
+    /// <summary>
+    /// Compares the totals in the batch trailers (BTS-1 messages, FTS-1 batches) with what is there. Returns the first
+    /// difference, or null. Totals that are missing or not numbers are not checked.
+    /// </summary>
+    /// <param name="pieces">The text, in order, with null for each piece that could not be decoded: at most one message.</param>
+    internal static string? TotalsProblem(IEnumerable<string?> pieces)
+    {
+        // Lowest and highest possible counts: an unreadable piece may be a message or a batch segment.
+        (long Min, long Max) messages = default, batches = default;
+        foreach (string? piece in pieces)
+        {
+            if (piece is null)
+            {
+                messages.Max++;
+                batches.Max++;
+                continue;
+            }
+            foreach (var line in new Hl7Parser.LineEnumerator(piece))
+            {
+                if (line.StartsWith("MSH"))
+                {
+                    messages = (messages.Min + 1, messages.Max + 1);
+                }
+                else if (line.StartsWith("BHS"))
+                {
+                    messages = default;
+                    batches = (batches.Min + 1, batches.Max + 1);
+                }
+                else if (line.StartsWith("BTS"))
+                {
+                    if (Total(line) is { } total && (total < messages.Min || total > messages.Max))
+                        return $"The batch trailer (BTS-1) says the batch holds {total} message(s), but {messages.Min} were found. Some may be missing.";
+                    messages = default;
+                }
+                else if (line.StartsWith("FHS"))
+                {
+                    messages = batches = default;
+                }
+                else if (line.StartsWith("FTS"))
+                {
+                    // Without BHS segments the messages count as one batch.
+                    if (Total(line) is { } total && batches.Min > 0 && (total < batches.Min || total > batches.Max))
+                        return $"The file trailer (FTS-1) says the file holds {total} batch(es), but {batches.Min} were found. Some may be missing.";
+                    batches = default;
+                }
+            }
+        }
+        return null;
+
+        static long? Total(ReadOnlySpan<char> line) =>
+            line.Length > 4 && long.TryParse(RawText.Part(line, line[3], 2).Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out long n) ? n : null;
+    }
 
     /// <summary>
     /// With <paramref name="keepStrayText"/>, segments that belong to no message are returned as an item of their own,

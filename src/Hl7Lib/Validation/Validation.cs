@@ -19,6 +19,12 @@ public sealed record ValidationIssue(ValidationSeverity Severity, string Locatio
 
 public sealed class ValidationResult
 {
+    /// <summary>
+    /// The most problems the built-in checks and rules list for one message: 25. An issue with the code <c>MORE_ISSUES</c>
+    /// then says how many more there are.
+    /// </summary>
+    public const int MaxIssues = 25;
+
     public static ValidationResult Success { get; } = new([]);
 
     public ValidationResult(IReadOnlyList<ValidationIssue> issues) => Issues = issues;
@@ -37,6 +43,36 @@ public sealed class ValidationResult
 
     public override string ToString() =>
         Issues.Count == 0 ? "Valid" : string.Join(Environment.NewLine, Issues);
+}
+
+/// <summary>
+/// Collects the problems of one message, up to a limit: a small hostile message could otherwise produce so many that they
+/// fill the memory or the quarantine disk. The first of each code is always kept.
+/// </summary>
+internal sealed class IssueList
+{
+    private readonly List<ValidationIssue> _issues = [];
+    private readonly HashSet<string> _codes = new(StringComparer.Ordinal);
+    private int _left;
+    private bool _errorLeft;
+
+    public void Add(ValidationIssue issue)
+    {
+        if (_codes.Add(issue.Code) || _issues.Count < ValidationResult.MaxIssues)
+        {
+            _issues.Add(issue);
+            return;
+        }
+        _left++;
+        _errorLeft |= issue.Severity == ValidationSeverity.Error;
+    }
+
+    public ValidationResult ToResult()
+    {
+        if (_left > 0)
+            _issues.Add(new(_errorLeft ? ValidationSeverity.Error : ValidationSeverity.Warning, "message", "MORE_ISSUES", $"{_left:N0} more problem(s) are not listed."));
+        return new ValidationResult(_issues);
+    }
 }
 
 /// <summary>Checks a message and reports problems. Implementations must be thread-safe.</summary>
@@ -59,17 +95,26 @@ public sealed partial class StructuralValidator : IHl7Validator
     [GeneratedRegex(@"^[A-Z][A-Z0-9]{2}\z")]
     private static partial Regex SegmentIdRegex();
 
+    /// <summary>Anything else would match no rules, so the message would pass without the checks meant for its type.</summary>
+    private static bool IsTypePart(string value) => value.Trim().All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+
     public ValidationResult Validate(Hl7Message message)
     {
         ArgumentNullException.ThrowIfNull(message);
-        var issues = new List<ValidationIssue>();
+        var issues = new IssueList();
+        Check(message, issues);
+        return issues.ToResult();
+    }
+
+    internal static void Check(Hl7Message message, IssueList issues)
+    {
         void Error(string loc, string code, string text) => issues.Add(new(ValidationSeverity.Error, loc, code, text));
         void Warn(string loc, string code, string text) => issues.Add(new(ValidationSeverity.Warning, loc, code, text));
 
         if (message.Segments.Count == 0 || message.Segments[0].Name != "MSH")
         {
             Error("MSH", "MSH_FIRST", "The first segment must be MSH.");
-            return new ValidationResult(issues);
+            return;
         }
 
         for (int i = 0; i < message.Segments.Count; i++)
@@ -85,6 +130,8 @@ public sealed partial class StructuralValidator : IHl7Validator
 
         var msh = message.Header;
         if (!msh.HasContent(9, 1)) Error("MSH-9-1", "REQUIRED", "Message code (MSH-9-1) is required.");
+        else if (!IsTypePart(msh.GetValue(9, 1)) || !IsTypePart(msh.GetValue(9, 2)))
+            Error("MSH-9", "FORMAT", "The message type (MSH-9) may only hold letters, digits and underscores.");
         if (msh.GetValue(9, 2).Length == 0 && msh.GetValue(9, 1) != "ACK")
             Warn("MSH-9-2", "RECOMMENDED", "Trigger event (MSH-9-2) is missing.");
         if (!msh.HasContent(10)) Error("MSH-10", "REQUIRED", "Message control ID (MSH-10) is required.");
@@ -95,15 +142,13 @@ public sealed partial class StructuralValidator : IHl7Validator
         string version = msh.GetValue(12, 1);
         if (!msh.HasContent(12, 1)) Error("MSH-12", "REQUIRED", "Version ID (MSH-12) is required.");
         else if (!KnownVersions.Contains(version)) Warn("MSH-12", "VERSION", "Version ID (MSH-12) is not a known HL7 v2 version.");
-
-        return new ValidationResult(issues);
     }
 }
 
 /// <summary>Checks HL7 DT/DTM/TS values: YYYY[MM[DD[HH[MM[SS[.S[S[S[S]]]]]]]]][+/-ZZZZ].</summary>
 public static partial class Hl7DateTime
 {
-    [GeneratedRegex(@"^(?<y>[0-9]{4})((?<mo>[0-9]{2})((?<d>[0-9]{2})((?<h>[0-9]{2})((?<mi>[0-9]{2})((?<s>[0-9]{2})(\.[0-9]{1,4})?)?)?)?)?)?([+-][0-9]{4})?\z")]
+    [GeneratedRegex(@"^(?<y>[0-9]{4})((?<mo>[0-9]{2})((?<d>[0-9]{2})((?<h>[0-9]{2})((?<mi>[0-9]{2})((?<s>[0-9]{2})(\.[0-9]{1,4})?)?)?)?)?)?([+-](0[0-9]|1[0-4])[0-5][0-9])?\z")]
     private static partial Regex DateTimeRegex();
 
     public static bool IsValid(string? value)

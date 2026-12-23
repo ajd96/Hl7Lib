@@ -31,7 +31,7 @@ public enum Hl7AuditEventType
 /// One audit record: who did what, to which file or message, when, and with what outcome.
 /// It never contains field values from messages. Identifiers that are recorded:
 /// <list type="bullet">
-/// <item><see cref="SourceId"/>: the input file name or database key.</item>
+/// <item><see cref="SourceId"/> and <see cref="SourcePath"/>: the input file, or the database key.</item>
 /// <item><see cref="ControlId"/>: MSH-10, the message control ID.</item>
 /// <item><see cref="File"/> and <see cref="Destination"/>: file and folder paths.</item>
 /// </list>
@@ -57,6 +57,9 @@ public sealed record Hl7AuditEvent
     public string? Outcome { get; init; }
 
     public string? SourceId { get; init; }
+
+    /// <summary>The path of the input file, when the message came from one.</summary>
+    public string? SourcePath { get; init; }
     public string? ControlId { get; init; }
     public string? MessageType { get; init; }
 
@@ -94,6 +97,7 @@ public sealed record Hl7AuditEvent
             Write(w, "account", Account);
             Write(w, "outcome", Outcome);
             Write(w, "sourceId", SourceId);
+            Write(w, "sourcePath", SourcePath);
             Write(w, "controlId", ControlId);
             Write(w, "messageType", MessageType);
             Write(w, "stage", Stage);
@@ -261,7 +265,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     /// <summary>Linux only: locks an open log and gets ready to add to it. Returns true if its last line is cut short.</summary>
     internal static bool LockAndGoToEnd(FileStream stream)
     {
-        if (SafeRead.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
+        if (NativeFiles.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
         // Only now is the end of the file certain: until the lock was taken, another writer could still add lines, and
         // writing where the file ended when it was opened would overwrite them.
         long end = stream.Seek(0, SeekOrigin.End);

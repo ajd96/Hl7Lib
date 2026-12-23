@@ -67,6 +67,14 @@ public sealed class TransferOptions
     public bool FollowSymbolicLinks { get; set; }
 
     /// <summary>
+    /// When sending a folder, leave files that changed more recently than this for the next transfer. Default: none are left.
+    /// A file that is still open for writing is always refused on Windows and, where Linux can tell, on Linux. It cannot tell on
+    /// network shares, for files of another account, or when the sender closes the file between writes: set this there, above
+    /// all with <see cref="TransferMode.Move"/>, unless senders write under another name and rename.
+    /// </summary>
+    public TimeSpan MinFileAge { get; set; }
+
+    /// <summary>
     /// Records one audit event per file and destination, and one when a moved source file is deleted.
     /// Inside <see cref="Hl7Lib.Processing.Hl7Pipeline"/>, <see cref="Hl7Lib.Processing.Hl7ProcessingOptions.Audit"/> is used instead.
     /// </summary>
@@ -77,6 +85,7 @@ public sealed class TransferOptions
         ArgumentOutOfRangeException.ThrowIfNegative(RetryCount);
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxConcurrentTransfers, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(RetryDelay, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MinFileAge, TimeSpan.Zero);
     }
 }
 
@@ -138,7 +147,10 @@ public sealed class TransferReport
     public int SucceededCount => Results.Count(r => r.Status == TransferStatus.Succeeded);
     public int SkippedCount => Results.Count(r => r.Status == TransferStatus.Skipped);
     public int FailedCount => Results.Count(r => r.Status == TransferStatus.Failed);
-    public bool AllSucceeded => FailedCount == 0;
+
+    /// <summary>True when every file reached every destination. A skipped file did not.</summary>
+    public bool AllSucceeded => Results.All(r => r.Succeeded);
+
 
     public override string ToString() =>
         $"{Results.Count} transfers: {SucceededCount} succeeded, {SkippedCount} skipped, {FailedCount} failed in {Elapsed.TotalSeconds:F1}s";

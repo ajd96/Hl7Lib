@@ -93,10 +93,11 @@ public sealed class SecurityTests : IDisposable
     [Fact]
     public void A_pattern_that_times_out_is_reported_not_thrown()
     {
-        // Catastrophic backtracking: (a+)+$ against "aaaa...!" runs far longer than the 1-second limit.
+        // Catastrophic backtracking: (a+)+$ against "aaaa...!" runs far longer than the 1-second limit. The look-ahead rules
+        // out the engine that does not have this problem.
         var m = Hl7Message.Parse(Adt(1, "X"));
         m["PID-5-1"] = new string('a', 5000) + "!";
-        var rules = new Hl7RuleSet { IncludeStructuralChecks = false }.ForAllMessages().Matches("PID-5-1", "^(a+)+$");
+        var rules = new Hl7RuleSet { IncludeStructuralChecks = false }.ForAllMessages().Matches("PID-5-1", "^(?=(a+)+$)");
 
         var result = rules.Validate(m);
 

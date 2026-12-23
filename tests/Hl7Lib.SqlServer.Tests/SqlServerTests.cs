@@ -285,6 +285,45 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.Contains("limit", result.Messages[1].Error);
     }
 
+    [Fact]
+    public async Task A_very_long_key_updates_its_own_row_only()
+    {
+        RequireDatabase();
+        string table = _table + "_k", shorter = new('k', 450), longer = shorter + "-2";
+        await ExecuteAsync($"CREATE TABLE {table} (MessageId varchar(900) PRIMARY KEY, MessageText nvarchar(max), Status nvarchar(50))");
+        try
+        {
+            await ExecuteAsync($"INSERT INTO {table} VALUES (@a, '', 'Untouched'), (@b, @t, 'Pending')", ("@a", shorter), ("@b", longer), ("@t", Adt(1)));
+            var options = new Hl7ProcessingOptions();
+            options.ResultHandlers.Add(new SqlServerWriteBack(new() { ConnectionString = ConnectionString!, Command = $"UPDATE {table} SET Status = @status WHERE MessageId = @id" }));
+            var source = Hl7Source.FromSqlServer(new() { ConnectionString = ConnectionString!, Query = $"SELECT MessageId, MessageText FROM {table} WHERE Status = 'Pending'" });
+
+            var result = await new Hl7Pipeline(options).RunAsync(source, Ct);
+
+            Assert.Null(result.Messages.Single().HandlerError);
+            Assert.Equal("Untouched", await ScalarAsync($"SELECT Status FROM {table} WHERE LEN(MessageId) = 450"));
+            Assert.Equal("Processed", await ScalarAsync($"SELECT Status FROM {table} WHERE LEN(MessageId) > 450"));
+        }
+        finally
+        {
+            await ExecuteAsync($"DROP TABLE {table}");
+        }
+    }
+
+    [Fact]
+    public async Task A_message_whose_changes_failed_is_not_stored_as_processed()
+    {
+        RequireDatabase();
+        await InsertAsync(Adt(1));
+        var options = new Hl7ProcessingOptions();
+        options.ResultHandlers.Add(new SqlServerWriteBack(new() { ConnectionString = ConnectionString!, Command = $"UPDATE {_table} SET Status = @status, Processed = @message WHERE MessageId = @id" }));
+        var source = Hl7Source.FromSqlServer(new() { ConnectionString = ConnectionString!, Query = $"SELECT MessageId, MessageText FROM {_table}" });
+
+        await new Hl7Pipeline(options).RunAsync(source, _ => throw new InvalidOperationException(), Ct);
+
+        Assert.Equal("1", await ScalarAsync($"SELECT COUNT(*) FROM {_table} WHERE Status = 'Failed' AND Processed IS NULL"));
+    }
+
     private Task InsertAsync(string text) =>
         ExecuteAsync($"INSERT INTO {_table} (MessageText) VALUES (@t)", ("@t", text));
 

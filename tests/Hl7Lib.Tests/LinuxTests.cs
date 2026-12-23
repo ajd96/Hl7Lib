@@ -46,6 +46,68 @@ public sealed class LinuxTests : IDisposable
         return (p.ExitCode, output);
     }
 
+    // ----- Renaming, devices and folders that cannot be read -----
+
+    [Fact]
+    public void Renaming_never_replaces_a_file()
+    {
+        string from = Write("a", "x.hl7", "new"), to = Write("b", "x.hl7", "old");
+        Assert.Equal(false, NativeFiles.TryRenameNoReplace(from, to));
+        Assert.Equal(("new", "old"), (File.ReadAllText(from), File.ReadAllText(to)));
+        File.Delete(to);
+        Assert.Equal(true, NativeFiles.TryRenameNoReplace(from, to));
+        Assert.Equal((false, "new"), (File.Exists(from), File.ReadAllText(to)));
+    }
+
+    [Fact]
+    public async Task Devices_are_refused()
+    {
+        var report = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFileAsync("/dev/zero", _dir.Sub("out"), Ct);
+        Assert.Equal((TransferStatus.Failed, "Not a regular file."), (report.Status, report.Error));
+    }
+
+    [Fact]
+    public async Task Folders_that_cannot_be_read_are_reported()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may read every folder.");
+        const string text = "MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1\r";
+        Write("in", "a.hl7", text);
+        string hidden = Path.GetDirectoryName(Write("in/hidden", "b.hl7", text))!, root = _dir.Sub("in");
+        var retention = new RetentionOptions { Directory = root, MaxAge = TimeSpan.FromHours(1), Recursive = true };
+        try
+        {
+            File.SetUnixFileMode(hidden, UnixFileMode.None);
+            var result = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(root, recursive: true), Ct);
+            Assert.Equal((1, 1), (result.SucceededCount, result.InvalidCount));
+            Assert.Equal(hidden, result.Messages.Single(m => !m.Succeeded).SourcePath);
+            var report = await new Hl7FileTransfer().TransferFolderAsync(root, [_dir.Sub("out")], recursive: true, cancellationToken: Ct);
+            Assert.Equal((1, 1), (report.SucceededCount, report.FailedCount));
+            Assert.Equal(hidden, new Hl7RetentionCleaner(retention).Run(Ct).Failures.Single().Path);
+
+            File.SetUnixFileMode(root, UnixFileMode.UserExecute);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(root), Ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new Hl7FileTransfer().TransferFolderAsync(root, [_dir.Sub("out")], cancellationToken: Ct));
+            Assert.Throws<UnauthorizedAccessException>(() => new Hl7RetentionCleaner(retention).Run(Ct));
+        }
+        finally
+        {
+            File.SetUnixFileMode(root, Mode0750);
+            File.SetUnixFileMode(hidden, Mode0750);
+        }
+    }
+
+    [Fact]
+    public async Task A_program_in_another_language_that_is_still_writing_is_noticed()
+    {
+        string path = Path.Combine(_dir.Sub("in"), "x.hl7");
+        using var p = Process.Start(new ProcessStartInfo("sh", ["-c", "exec 3>\"$1\"; printf 'MSH|half' >&3; echo ready; read x", "sh", path]) { RedirectStandardInput = true, RedirectStandardOutput = true })!;
+        Assert.Equal("ready", await p.StandardOutput.ReadLineAsync(Ct));
+        Assert.Throws<IOException>(() => SafeRead.Open(path).Dispose());
+        p.StandardInput.Close();
+        await p.WaitForExitAsync(Ct);
+        SafeRead.Open(path).Dispose();
+    }
+
     // ----- Permissions -----
 
     [Theory]

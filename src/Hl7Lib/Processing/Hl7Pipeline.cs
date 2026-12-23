@@ -420,7 +420,14 @@ public sealed class Hl7Pipeline
 
             long processed = Interlocked.Increment(ref _processed);
             long succeeded = result.Succeeded ? Interlocked.Increment(ref _succeeded) : Interlocked.Read(ref _succeeded);
-            options.Progress?.Report(new Hl7Progress(processed, succeeded, processed - succeeded, _clock.Elapsed));
+            try
+            {
+                options.Progress?.Report(new Hl7Progress(processed, succeeded, processed - succeeded, _clock.Elapsed));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // A display problem must not end the run.
+            }
 
             bool invalid = result.Status is Hl7MessageStatus.Invalid or Hl7MessageStatus.Quarantined;
             if (invalid && options.Validation.OnFailure == FailureAction.Stop)
@@ -433,11 +440,13 @@ public sealed class Hl7Pipeline
         private async Task RecordAsync(Hl7MessageResult result, Hl7Message? message, string? controlId = null, string? messageType = null)
         {
             if (_audit.Enabled && message is not null) (controlId, messageType) = HeaderOf(message);
+            // Until the changes are complete, the message still holds original data (names not yet anonymised, for example).
+            var processed = result.Stage is Hl7ProcessingStage.Parse or Hl7ProcessingStage.ValidateBefore or Hl7ProcessingStage.Modify ? null : message;
             foreach (var handler in options.ResultHandlers)
             {
                 try
                 {
-                    await handler.OnMessageCompletedAsync(result, message, CancellationToken.None).ConfigureAwait(false);
+                    await handler.OnMessageCompletedAsync(result, processed, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -488,6 +497,7 @@ public sealed class Hl7Pipeline
                 Outcome = result.Status.ToString(),
                 Stage = result.Stage.ToString(),
                 SourceId = result.SourceId,
+                SourcePath = result.SourcePath,
                 ControlId = controlId,
                 MessageType = messageType,
                 File = result.OutputFile,
@@ -582,7 +592,8 @@ public sealed class Hl7Pipeline
         {
             try
             {
-                return _validator!.Validate(message);
+                return _validator!.Validate(message)
+                    ?? new ValidationResult([new ValidationIssue(ValidationSeverity.Error, "message", "VALIDATOR_ERROR", "The validator returned no result.")]);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {

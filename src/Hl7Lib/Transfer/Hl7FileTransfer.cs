@@ -44,7 +44,7 @@ public sealed class Hl7FileTransfer
     /// <summary>Sends several files to one or more destination folders.</summary>
     public Task<TransferReport> TransferFilesAsync(IEnumerable<string> sourceFiles, IEnumerable<TransferDestination> destinations,
         CancellationToken cancellationToken = default) =>
-        TransferCoreAsync(sourceFiles.Select(f => (Path.GetFullPath(f), string.Empty)), CreateDestinations(destinations), cancellationToken);
+        TransferCoreAsync(sourceFiles.Select(f => (Path.GetFullPath(f), string.Empty, (string?)null)), CreateDestinations(destinations), cancellationToken);
 
     /// <summary>
     /// Sends every matching file in a folder to one or more destinations. With <paramref name="recursive"/>,
@@ -56,10 +56,11 @@ public sealed class Hl7FileTransfer
         string root = Path.GetFullPath(sourceDirectory);
         if (!Directory.Exists(root)) throw new DirectoryNotFoundException($"Source folder not found: {sourceDirectory}");
 
-        var files = Directory.EnumerateFiles(root, searchPattern, Hl7Lib.Sources.Hl7Source.FolderEnumeration(recursive, _options.FollowSymbolicLinks))
-        .Where(f => !f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
-        .Order(StringComparer.OrdinalIgnoreCase)
-        .Select(f => (f, Path.GetDirectoryName(Path.GetRelativePath(root, f)) ?? string.Empty));
+        var files = Sources.FolderFiles.List(root, searchPattern, recursive, _options.FollowSymbolicLinks)
+            .Where(f => f.Error is not null || (!f.Path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) && !Sources.FolderFiles.IsTooNew(f.Path, _options.MinFileAge)))
+            .OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(f => (f.Path, Path.GetDirectoryName(Path.GetRelativePath(root, f.Path)) ?? string.Empty, f.Error))
+            .ToList(); // listed now, so a folder that cannot be read is reported before anything is sent
 
         return TransferCoreAsync(files, CreateDestinations(destinations, _options.FollowSymbolicLinks ? null : root), cancellationToken);
     }
@@ -70,7 +71,7 @@ public sealed class Hl7FileTransfer
     {
         ArgumentNullException.ThrowIfNull(destinations);
         if (destinations.Count == 0) throw new ArgumentException("At least one destination is required.", nameof(destinations));
-        return TransferCoreAsync(sourceFiles.Select(f => (Path.GetFullPath(f), string.Empty)), destinations, cancellationToken, disposeDestinations: false);
+        return TransferCoreAsync(sourceFiles.Select(f => (Path.GetFullPath(f), string.Empty, (string?)null)), destinations, cancellationToken, disposeDestinations: false);
     }
 
     /// <param name="destinations">The folders.</param>
@@ -82,7 +83,7 @@ public sealed class Hl7FileTransfer
         return list;
     }
 
-    private async Task<TransferReport> TransferCoreAsync(IEnumerable<(string File, string RelativeFolder)> files,
+    private async Task<TransferReport> TransferCoreAsync(IEnumerable<(string File, string RelativeFolder, string? Error)> files,
         IReadOnlyList<ITransferDestination> destinations, CancellationToken ct, bool disposeDestinations = true)
     {
         var sw = Stopwatch.StartNew();
@@ -93,14 +94,14 @@ public sealed class Hl7FileTransfer
             // With Overwrite, two source files with the same name would replace each other at the destination, and Move
             // would then delete both. The first keeps the name; the others are reported as failed and left alone.
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var indexed = files.Select((f, i) => (f.File, f.RelativeFolder, Index: (long)i,
-                Repeated: !names.Add(Path.Combine(f.RelativeFolder, Path.GetFileName(f.File))) && _options.OverwritePolicy == OverwritePolicy.Overwrite));
+            var indexed = files.Select((f, i) => (f.File, f.RelativeFolder, Index: (long)i, Refusal: f.Error
+                ?? (!names.Add(Path.Combine(f.RelativeFolder, Path.GetFileName(f.File))) && _options.OverwritePolicy == OverwritePolicy.Overwrite
+                    ? "Another file in this transfer has the same name and would be overwritten." : null)));
             await Parallel.ForEachAsync(indexed,
                 new ParallelOptions { MaxDegreeOfParallelism = _options.MaxConcurrentTransfers, CancellationToken = ct },
                 async (item, token) =>
                 {
-                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit,
-                        item.Repeated ? "Another file in this transfer has the same name and would be overwritten." : null).ConfigureAwait(false);
+                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit, item.Refusal).ConfigureAwait(false);
                     for (int d = 0; d < fileResults.Count; d++)
                         results.Add((item.Index * destinations.Count + d, fileResults[d]));
                 }).ConfigureAwait(false);
@@ -158,6 +159,8 @@ public sealed class Hl7FileTransfer
             {
                 if (Fingerprint(file) != before)
                     throw new IOException("it changed while it was being copied.");
+                // Opening it again fails if a program has opened it for writing since.
+                await Sources.SafeRead.Open(file).DisposeAsync().ConfigureAwait(false);
                 File.Delete(file);
                 audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Deleted", File = file });
             }
@@ -255,6 +258,8 @@ public sealed class FileSystemDestination : ITransferDestination
                 {
                     return new(sourceFile, Name, TransferStatus.Failed, target, attempts, "A file with the same name already exists.");
                 }
+                // The source is about to be deleted, so the new name must survive a power cut.
+                if (final is not null && _options.Mode == TransferMode.Move) NativeFiles.FlushFolder(dir);
                 return final is null
                     ? new(sourceFile, Name, TransferStatus.Skipped, target, attempts, "A file with the same name already exists.")
                     : new(sourceFile, Name, TransferStatus.Succeeded, final, attempts, Sha256: hash);

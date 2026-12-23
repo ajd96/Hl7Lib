@@ -228,7 +228,7 @@ public static class Hl7Charset
     }
 
     /// <summary>The first character set named in MSH-18 of a header line.</summary>
-    private static string DeclaredIn(string mshLine)
+    internal static string DeclaredIn(string mshLine)
     {
         if (mshLine.Length < 8) return string.Empty;
         var field = RawText.Part(mshLine, mshLine[3], 18); // MSH-1 is the separator itself, so MSH-18 is the 18th part
