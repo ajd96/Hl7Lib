@@ -179,7 +179,7 @@ internal static class SafeFile
     {
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            File.Delete(path); // does nothing when there is no such file
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

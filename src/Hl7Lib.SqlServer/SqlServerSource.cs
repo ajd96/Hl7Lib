@@ -108,33 +108,58 @@ public sealed class SqlServerSource : IHl7Source
 
                 // SequentialAccess streams large nvarchar(max) values instead of buffering whole rows;
                 // columns must then be read in ordinal order.
-                var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+                var reader = await ExecuteAsync(command, ct).ConfigureAwait(false);
                 await using (reader.ConfigureAwait(false))
                 {
                     int idOrdinal = GetOrdinal(reader, _options.IdColumn);
                     int msgOrdinal = GetOrdinal(reader, _options.MessageColumn);
                     bool binary = reader.GetFieldType(msgOrdinal) == typeof(byte[]);
 
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        string id;
-                        string? text, error;
-                        if (idOrdinal < msgOrdinal)
-                        {
-                            id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
-                            (text, error) = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            (text, error) = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
-                            id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
-                        }
-                        yield return text is null
-                            ? new Hl7SourceItem(id, null) { ReadError = error }
-                            : new Hl7SourceItem(id, text);
-                    }
+                    while (await ReadRowAsync(reader, idOrdinal, msgOrdinal, binary, ct).ConfigureAwait(false) is { } row)
+                        yield return row;
                 }
             }
+        }
+    }
+
+    private static async Task<SqlDataReader> ExecuteAsync(SqlCommand command, CancellationToken ct)
+    {
+        try
+        {
+            return await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+        }
+        catch (SqlException) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(ct); // SqlClient reports a cancelled query as "a severe error occurred"
+        }
+    }
+
+    /// <summary>Reads the next row, or returns null after the last one.</summary>
+    private async Task<Hl7SourceItem?> ReadRowAsync(SqlDataReader reader, int idOrdinal, int msgOrdinal, bool binary, CancellationToken ct)
+    {
+        try
+        {
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false)) return null;
+            string id;
+            string? text, error;
+            if (idOrdinal < msgOrdinal)
+            {
+                id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
+                (text, error) = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                (text, error) = await ReadMessageAsync(reader, msgOrdinal, binary, ct).ConfigureAwait(false);
+                id = await ReadIdAsync(reader, idOrdinal, ct).ConfigureAwait(false);
+            }
+            return text is null ? new Hl7SourceItem(id, null) { ReadError = error } : new Hl7SourceItem(id, text);
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested || ex is OperationCanceledException or InvalidOperationException or NotSupportedException)
+        {
+            ct.ThrowIfCancellationRequested(); // SqlClient can report a cancelled read as another error
+            // SqlClient's own errors when the connection drops or stalls inside a value, such as "a task was canceled",
+            // which would look as if the caller had stopped the run.
+            throw new IOException("The connection to SQL Server was lost, or timed out, while a row was being read.", ex);
         }
     }
 

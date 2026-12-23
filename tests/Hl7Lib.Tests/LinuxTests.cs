@@ -513,6 +513,25 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task An_expired_file_whose_date_cannot_be_read_is_reported()
+    {
+        // The folder's path is short enough for Linux, but not the file's (4,096 bytes).
+        string root = _dir.Sub("in"), step = new('d', 200);
+        int steps = (4_000 - root.Length) / 201;
+        string script = $"cd \"$1\" && for i in $(seq {steps}); do mkdir {step} && cd {step} || exit 1; done; echo x > {new string('f', 240)}.hl7";
+        Assert.Equal(0, (await RunAsync("sh", "-c", script, "sh", root)).ExitCode);
+        try
+        {
+            var report = new Hl7RetentionCleaner(new() { Directory = root, MaxAge = TimeSpan.FromDays(1), Recursive = true }).Run(Ct);
+            Assert.Equal((0, 1), (report.DeletedCount, report.FailedCount));
+        }
+        finally
+        {
+            await RunAsync("rm", "-rf", root);
+        }
+    }
+
+    [Fact]
     public async Task Files_under_a_name_that_is_not_utf8_are_not_missed_silently()
     {
         string root = _dir.Sub("in");

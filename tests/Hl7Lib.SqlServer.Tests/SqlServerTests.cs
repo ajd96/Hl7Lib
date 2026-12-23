@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Hl7Lib.Processing;
 using Hl7Lib.Sources;
@@ -283,6 +285,85 @@ public sealed class SqlServerTests : IAsyncLifetime
 
         Assert.Equal([Hl7MessageStatus.Succeeded, Hl7MessageStatus.Invalid, Hl7MessageStatus.Succeeded], result.Messages.Select(m => m.Status));
         Assert.Contains("limit", result.Messages[1].Error);
+    }
+
+    [Fact]
+    public async Task Stopping_while_the_query_starts_is_a_cancellation_not_an_error()
+    {
+        RequireDatabase();
+        await InsertAsync(Adt(1));
+        for (int i = 0; i < 20; i++)
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+            {
+                ConnectionString = ConnectionString!,
+                Query = $"WAITFOR DELAY '00:00:20'; SELECT MessageId, MessageText FROM {_table}",
+            });
+            stop.CancelAfter(200);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new Hl7Pipeline().RunAsync(source, stop.Token));
+        }
+    }
+
+    [Theory]
+    [InlineData("MessageText")]
+    [InlineData("MessageBin")]
+    public async Task A_connection_lost_in_the_middle_of_a_message_does_not_look_like_a_cancellation(string column)
+    {
+        RequireDatabase();
+        Assert.SkipWhen(new SqlConnectionStringBuilder(ConnectionString).DataSource.Contains('\\'), "Needs a server with a network address: LocalDB and named instances are reached another way.");
+        await ExecuteAsync($"INSERT INTO {_table} (MessageText, MessageBin) VALUES (REPLICATE(CONVERT(nvarchar(max), 'x'), 2000000), CONVERT(varbinary(max), REPLICATE(CONVERT(varchar(max), 'x'), 4000000)))");
+        for (int kilobytes = 100; kilobytes < 1500; kilobytes += 100)
+        {
+            await using var proxy = new CuttingProxy(new SqlConnectionStringBuilder(ConnectionString).DataSource, kilobytes * 1024);
+            var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+            {
+                ConnectionString = new SqlConnectionStringBuilder(ConnectionString) { DataSource = proxy.Address, Pooling = false, ConnectRetryCount = 0 }.ToString(),
+                Query = $"SELECT MessageId, {column} FROM {_table}",
+                MessageColumn = column,
+            });
+            var error = await Record.ExceptionAsync(() => new Hl7Pipeline().RunAsync(source, Ct));
+            Assert.True(error is IOException or SqlException, $"{kilobytes} KB: {error}");
+        }
+    }
+
+    /// <summary>Passes a connection on to SQL Server and breaks it after the server has sent this many bytes.</summary>
+    private sealed class CuttingProxy : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly Task _running;
+
+        public CuttingProxy(string server, int bytes)
+        {
+            _listener.Start();
+            _running = RunAsync(server, bytes);
+        }
+
+        public string Address => $"127.0.0.1,{((IPEndPoint)_listener.LocalEndpoint).Port}";
+
+        private async Task RunAsync(string server, int bytes)
+        {
+            string[] parts = server.Replace("tcp:", "", StringComparison.OrdinalIgnoreCase).Split(',');
+            using var client = await _listener.AcceptTcpClientAsync(Ct);
+            using var sql = new TcpClient();
+            await sql.ConnectAsync(parts[0], parts.Length > 1 ? int.Parse(parts[1]) : 1433, Ct);
+            var requests = client.GetStream().CopyToAsync(sql.GetStream(), Ct);
+            byte[] buffer = new byte[4096];
+            int read;
+            while (bytes > 0 && (read = await sql.GetStream().ReadAsync(buffer, Ct)) > 0)
+            {
+                await client.GetStream().WriteAsync(buffer.AsMemory(0, read), Ct);
+                bytes -= read;
+            }
+            client.Client.Close(0);
+            await requests.ContinueWith(_ => { }, Ct, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _running;
+            _listener.Stop();
+        }
     }
 
     [Fact]

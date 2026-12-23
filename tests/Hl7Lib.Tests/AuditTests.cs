@@ -29,6 +29,26 @@ public sealed class AuditTests : IDisposable
     }
 
     [Fact]
+    public void Clean_up_events_look_the_same_in_every_culture()
+    {
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        string file = Path.Combine(_dir.Path, "old.hl7");
+        File.WriteAllText(file, "x");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-5));
+        var sink = new ListSink();
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE") { NumberFormat = { NumberDecimalSeparator = "," } };
+            new Hl7Lib.Retention.Hl7RetentionCleaner(new() { Directory = _dir.Path, MaxAge = TimeSpan.FromDays(1), Audit = sink }).Run(Ct);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+        Assert.EndsWith("ageDays=5.0", sink.Events.Single(e => e.File == file).Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Pipeline_records_start_each_message_transfers_and_summary()
     {
         var sink = new ListSink();

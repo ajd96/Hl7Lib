@@ -175,6 +175,10 @@ public static class Hl7Charset
         }
         try
         {
+            if (encoding.CodePage == Greek)
+            {
+                foreach (var (dotNet, current) in GreekCorrections) messageText = messageText.Replace(current, dotNet);
+            }
             return Strict(encoding).GetBytes(messageText);
         }
         catch (EncoderFallbackException)
@@ -262,12 +266,40 @@ public static class Hl7Charset
     {
         try
         {
-            return strict.GetString(bytes);
+            return GetStringStrict(strict, bytes);
         }
         catch (DecoderFallbackException)
         {
             throw new Hl7ParseException($"The text is not valid {name}. Correct MSH-18, or pass the encoding the sender really uses (e.g. Encoding.Latin1).");
         }
+    }
+
+    private const int Greek = 28597;
+
+    /// <summary>.NET knows the 1987 edition of ISO 8859-7. These are its characters, and those of the current (2003) edition: quotes, euro, drachma and iota.</summary>
+    private static readonly (char DotNet, char Current)[] GreekCorrections =
+        [('\u02BD', '\u2018'), ('\u02BC', '\u2019'), ('\uF7C2', '\u20AC'), ('\uF7C3', '\u20AF'), ('\uF7C4', '\u037A')];
+
+    /// <summary>
+    /// Decodes with a strict encoding. For bytes that some character sets do not define, .NET gives private characters
+    /// without any error, even then; here they are errors too. User-defined Big5 and Korean characters are kept.
+    /// </summary>
+    /// <exception cref="DecoderFallbackException">The bytes are not valid in the character set.</exception>
+    internal static string GetStringStrict(Encoding strict, ReadOnlySpan<byte> bytes)
+    {
+        string text = strict.GetString(bytes);
+        if (strict.CodePage == Greek)
+        {
+            foreach (var (dotNet, current) in GreekCorrections) text = text.Replace(dotNet, current);
+        }
+        char firstUndefined = strict.CodePage switch
+        {
+            > 28591 and <= 28605 => '\uF700',
+            949 or 950 => '\uF8F0',
+            _ => char.MaxValue,
+        };
+        if (firstUndefined != char.MaxValue && text.AsSpan().IndexOfAnyInRange(firstUndefined, '\uF8FF') >= 0) throw new DecoderFallbackException();
+        return text;
     }
 
     private static Encoding Strict(Encoding encoding)
