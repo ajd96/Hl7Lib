@@ -201,6 +201,35 @@ public class FuzzRegressionTests
         Assert.Equal("MSG00001 Invalid MSG00003", Statuses(await Run(Encoding.ASCII.GetBytes(TestData.Adt(1) + japanese + TestData.Adt(3)))));
     }
 
+    [Fact]
+    public async Task An_ESC_character_in_a_value_can_be_written_and_read_back()
+    {
+        using var dir = new TempDir();
+        var m = Hl7Message.Parse(TestData.Adt(1));
+        m["PID-5-1"] = "A\u001B(B";
+
+        string file = (await Hl7FileWriter.WriteAsync(m, Path.Combine(dir.Path, "a.hl7"), cancellationToken: Ct))!;
+
+        var back = Assert.Single(await Hl7FileReader.ReadAsync(file, cancellationToken: Ct));
+        Assert.Equal(m.ToString(), back.ToString());
+        Assert.Equal("A\\X1B\\(B", back["PID-5-1"]);
+    }
+
+    [Fact]
+    public async Task A_message_that_could_not_be_read_back_is_not_written()
+    {
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "a.hl7");
+        var m = Hl7Message.Parse(TestData.Adt(1).Replace("TEST1", "\u001B$B;3ED\u001B(B", StringComparison.Ordinal));
+
+        await Assert.ThrowsAsync<Hl7Exception>(() => Hl7FileWriter.WriteAsync(m, path, cancellationToken: Ct));
+        Assert.Empty(Directory.GetFiles(dir.Path));
+
+        // Choosing the encoding still writes it.
+        await Hl7FileWriter.WriteAsync(m, path, new Hl7FileWriteOptions { TextEncoding = Encoding.ASCII }, Ct);
+        Assert.Contains("\u001B$B;3ED", await File.ReadAllTextAsync(path, Ct));
+    }
+
     // ----- Anonymiser time ----------------------------------------------------------------------------
 
     private static Hl7Message WithIds(IEnumerable<string> ids) => Hl7Message.Parse(TestData.Adt(1).Replace("10001^^^HOSP^MR", string.Join('~', ids), StringComparison.Ordinal));
@@ -232,6 +261,17 @@ public class FuzzRegressionTests
         Assert.Equal("1.5", m["OBX-5"]);
         Assert.EndsWith("101500.12", m["PID-7"]);
         Assert.Equal(m.ToString(), m.Clone().ToString());
+    }
+
+    [Fact]
+    public void Many_patients_without_identifiers_are_anonymised_quickly()
+    {
+        var m = Hl7Message.Parse(TestData.Adt(1) + string.Concat(Enumerable.Repeat("PID|1\r", 30_000)));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        new Anonymization.Hl7Anonymizer().Anonymize(m, Ct);
+
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), $"Took {clock.Elapsed}."); // it took minutes when each one hashed the whole message
     }
 
     [Fact]

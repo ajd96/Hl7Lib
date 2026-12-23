@@ -219,8 +219,8 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             string path = Path.Combine(_directory, n == 1 ? $"audit-{day:yyyyMMdd}.jsonl" : $"audit-{day:yyyyMMdd}_{n}.jsonl");
             try
             {
-                bool cutShort = EndsMidLine(path); // a crash or power cut can leave half a line: do not add to it
-                _stream = OpenForThisWriterOnly(path, options);
+                // A crash or power cut can leave half a line: do not add to it.
+                (_stream, bool cutShort) = OpenForThisWriterOnly(path, options);
                 _day = day;
                 _lineCutShort = cutShort;
                 return _stream;
@@ -234,25 +234,59 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
 
     /// <summary>
     /// Opens a log so that no second writer can use it. On Linux this takes the lock itself: .NET ignores a failed lock on a
-    /// mounted SMB share, and a lock that .NET already holds cannot be checked there.
+    /// mounted SMB share, and a lock that .NET already holds cannot be checked there. Also says if the last line is cut short.
     /// </summary>
-    private static FileStream OpenForThisWriterOnly(string path, FileStreamOptions options)
+    private static (FileStream Stream, bool CutShort) OpenForThisWriterOnly(string path, FileStreamOptions options)
     {
-        if (!OperatingSystem.IsLinux()) return new FileStream(path, options);
-        options.Share = FileShare.ReadWrite;
-        var stream = new FileStream(path, options);
+        if (!OperatingSystem.IsLinux())
+        {
+            bool cutShort = EndsMidLine(path);
+            return (new FileStream(path, options), cutShort);
+        }
+        var stream = OpenToShare(path, options);
         try
         {
-            if (SafeRead.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
-            return stream;
+            return (stream, LockAndGoToEnd(stream));
         }
         catch (Exception ex)
         {
             stream.Dispose();
             if (ex is not (DllNotFoundException or EntryPointNotFoundException)) throw;
-            options.Share = FileShare.None; // no C library to call: .NET's own lock is better than none
-            return new FileStream(path, options);
+            bool cutShort = EndsMidLine(path);
+            // No C library to call: .NET's own lock is better than none.
+            return (new FileStream(path, With(options, FileMode.Append, FileAccess.Write, FileShare.None)), cutShort);
         }
+    }
+
+    /// <summary>Linux only: locks an open log and gets ready to add to it. Returns true if its last line is cut short.</summary>
+    internal static bool LockAndGoToEnd(FileStream stream)
+    {
+        if (SafeRead.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
+        // Only now is the end of the file certain: until the lock was taken, another writer could still add lines, and
+        // writing where the file ended when it was opened would overwrite them.
+        long end = stream.Seek(0, SeekOrigin.End);
+        Span<byte> last = stackalloc byte[1];
+        return stream.CanRead && end > 0 && RandomAccess.Read(stream.SafeFileHandle, last, end - 1) == 1 && last[0] != '\n';
+    }
+
+    /// <summary>Opens a log without locking others out, with read access too (to check its last line) if the account has it.</summary>
+    internal static FileStream OpenToShare(string path, FileStreamOptions options)
+    {
+        try
+        {
+            return new FileStream(path, With(options, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite));
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return new FileStream(path, With(options, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
+        }
+    }
+
+    private static FileStreamOptions With(FileStreamOptions options, FileMode mode, FileAccess access, FileShare share)
+    {
+        var copy = new FileStreamOptions { Mode = mode, Access = access, Share = share };
+        if (!OperatingSystem.IsWindows()) copy.UnixCreateMode = options.UnixCreateMode;
+        return copy;
     }
 
     private static bool EndsMidLine(string path)
