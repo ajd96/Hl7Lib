@@ -36,6 +36,7 @@ fi
 EOF
 cat > "$work/test.sh" <<'EOF'
 cd /tmp; dotnet=$(command -v dotnet || echo /opt/dotnet/dotnet)
+export TMPDIR="/tmp/for-$(id -u)"; mkdir -p "$TMPDIR" # root's files would be in the ordinary user's way
 "$dotnet" /work/core/Hl7Lib.Tests.dll -noColor > "/tmp/log$(id -u)" 2>&1 || { cat "/tmp/log$(id -u)"; exit 1; }
 tail -n 1 "/tmp/log$(id -u)"
 [ -n "$HL7LIB_SQL_CONNECTION" ] || exit 0

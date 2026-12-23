@@ -37,7 +37,7 @@ jobs:
         run: |
           key="Aa1$(openssl rand -hex 20)"
           echo "::add-mask::$key"
-          docker run -d --name sql --network host --cap-add SYS_PTRACE -e ACCEPT_EULA=1 -e MSSQL_SA_PASSWORD="$key" mcr.microsoft.com/azure-sql-edge:latest
+          docker run -d --name sql --network host --cap-add SYS_PTRACE -e ACCEPT_EULA=1 -e MSSQL_SA_PASSWORD=$key mcr.microsoft.com/azure-sql-edge:latest
           echo "HL7LIB_SQL_CONNECTION=Server=127.0.0.1,1433;User Id=sa;Password=$key;Encrypt=true;TrustServerCertificate=true;Connect Timeout=60" >> "$GITHUB_ENV"
           for i in $(seq 60); do docker logs sql 2>&1 | grep -q 'SQL Server is now ready for client connections' && exit 0; sleep 2; done
           docker logs sql; exit 1
@@ -54,8 +54,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq samba cifs-utils "linux-modules-extra-$(uname -r)" >/dev/null
-          sudo modprobe cifs
+          sudo apt-get install -y -qq samba cifs-utils >/dev/null
+          sudo modprobe cifs || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null; sudo modprobe cifs; }
           key=$(openssl rand -hex 20); echo "::add-mask::$key"
           folder=$RUNNER_TEMP/share; mkdir -p "$folder"; chmod a+x "$HOME" "$RUNNER_TEMP"
           for u in hl7share hl7other; do sudo useradd -M "$u"; printf '%s\n%s\n' "$key" "$key" | sudo smbpasswd -s -a "$u" >/dev/null; done
