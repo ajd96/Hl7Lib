@@ -320,7 +320,7 @@ public sealed partial class Hl7Anonymizer
 
     /// <summary>Anonymises a message in place.</summary>
     /// <exception cref="Hl7Exception">
-    /// The message has more than <see cref="MaxPseudonyms"/> identifiers. It is then only partly anonymised: do not use it.
+    /// The message has more than <see cref="MaxPseudonyms"/> identifiers, or a damaged header. It is then not, or only partly, anonymised: do not use it.
     /// </exception>
     public void Anonymize(Hl7Message message) => Anonymize(message, CancellationToken.None);
 
@@ -329,6 +329,9 @@ public sealed partial class Hl7Anonymizer
     public void Anonymize(Hl7Message message, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(message);
+        // When the line break after the header is lost, the patient's fields become header fields, some of which are kept.
+        if (!VersionRegex().IsMatch(message.Version.Trim()))
+            throw new Hl7Exception("MSH-12 is not an HL7 version, so the header may be damaged and hold patient data. The message was not anonymised.");
         var pseudonyms = new Pseudonyms(_key, cancellationToken);
 
         // Before anything is changed: the dates of the header and of each patient move by that patient's offsets.
@@ -346,6 +349,9 @@ public sealed partial class Hl7Anonymizer
             AnonymizeSegment(segment, _rules.GetValueOrDefault(segment.Name) ?? [], shift, pseudonyms);
         }
     }
+
+    [GeneratedRegex(@"^([0-9](\.[0-9]{1,2}){0,3})?\z")]
+    private static partial Regex VersionRegex();
 
     /// <summary>Anonymises a message given as text and returns the result.</summary>
     public string Anonymize(string messageText)

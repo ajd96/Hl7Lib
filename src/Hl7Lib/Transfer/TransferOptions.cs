@@ -41,7 +41,7 @@ public sealed class TransferOptions
     /// <summary>Extra attempts after a transient I/O error, such as a brief network drop. Default: 3.</summary>
     public int RetryCount { get; set; } = 3;
 
-    /// <summary>The wait before the first retry; it doubles on each later retry. Default: 1 second.</summary>
+    /// <summary>The wait before the first retry; it doubles on each later retry, up to 1 minute. Default: 1 second.</summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>The most files copied at the same time, so a network share is not flooded. Default: 4.</summary>
@@ -79,6 +79,15 @@ public sealed class TransferOptions
     /// Inside <see cref="Hl7Lib.Processing.Hl7Pipeline"/>, <see cref="Hl7Lib.Processing.Hl7ProcessingOptions.Audit"/> is used instead.
     /// </summary>
     public Hl7Lib.Audit.IHl7AuditSink? Audit { get; set; }
+
+    /// <summary>The longest wait that doubling leads to.</summary>
+    private static readonly TimeSpan MaxGrownDelay = TimeSpan.FromMinutes(1);
+
+    internal TimeSpan DelayAfter(int attempts)
+    {
+        double grown = RetryDelay.TotalSeconds * Math.Pow(2, Math.Min(attempts - 1, 30));
+        return grown <= MaxGrownDelay.TotalSeconds ? TimeSpan.FromSeconds(grown) : RetryDelay > MaxGrownDelay ? RetryDelay : MaxGrownDelay;
+    }
 
     internal void Validate()
     {

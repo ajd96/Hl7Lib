@@ -48,22 +48,30 @@ public sealed class Hl7FileTransfer
 
     /// <summary>
     /// Sends every matching file in a folder to one or more destinations. With <paramref name="recursive"/>,
-    /// the sub-folder structure is recreated at each destination.
+    /// the sub-folder structure is recreated at each destination. A destination inside the source folder is left out of what is sent.
     /// </summary>
     public Task<TransferReport> TransferFolderAsync(string sourceDirectory, IEnumerable<TransferDestination> destinations,
         string searchPattern = "*.hl7", bool recursive = false, CancellationToken cancellationToken = default)
     {
         string root = Path.GetFullPath(sourceDirectory);
+        var targets = destinations.ToList();
+        // A destination inside the source folder: its files have been delivered already. Sending them again would nest them deeper each time.
+        var delivered = targets.Select(d => Path.TrimEndingDirectorySeparator(Path.GetFullPath(d.Path)) + Path.DirectorySeparatorChar)
+            .Where(d => d.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, PathComparison)
+                && d.Length > Path.TrimEndingDirectorySeparator(root).Length + 1).ToList();
         if (!Directory.Exists(root)) throw new DirectoryNotFoundException($"Source folder not found: {sourceDirectory}");
 
         var files = Sources.FolderFiles.List(root, searchPattern, recursive, _options.FollowSymbolicLinks)
             .Where(f => f.Error is not null || (!f.Path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) && !Sources.FolderFiles.IsTooNew(f.Path, _options.MinFileAge)))
+            .Where(f => !delivered.Exists(d => f.Path.StartsWith(d, PathComparison)))
             .OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase)
             .Select(f => (f.Path, Path.GetDirectoryName(Path.GetRelativePath(root, f.Path)) ?? string.Empty, f.Error))
             .ToList(); // listed now, so a folder that cannot be read is reported before anything is sent
 
-        return TransferCoreAsync(files, CreateDestinations(destinations, _options.FollowSymbolicLinks ? null : root), cancellationToken);
+        return TransferCoreAsync(files, CreateDestinations(targets, _options.FollowSymbolicLinks ? null : root), cancellationToken);
     }
+
+    private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     /// <summary>Sends files to custom destinations (e.g. your own SFTP implementation).</summary>
     public Task<TransferReport> TransferFilesAsync(IEnumerable<string> sourceFiles, IReadOnlyList<ITransferDestination> destinations,
@@ -277,8 +285,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 lastError = ex.Message;
                 if (attempts < maxAttempts)
                 {
-                    var delay = _options.RetryDelay * Math.Pow(2, attempts - 1);
-                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(_options.DelayAfter(attempts), cancellationToken).ConfigureAwait(false);
                 }
             }
             finally
@@ -349,5 +356,6 @@ public sealed class FileSystemDestination : ITransferDestination
     {
         _connection?.Dispose();
         _connection = null;
+        _connected = false; // connect again if it is used again
     }
 }

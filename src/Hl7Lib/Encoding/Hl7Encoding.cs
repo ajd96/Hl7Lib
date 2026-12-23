@@ -183,6 +183,8 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     {
         int close = text[1..].IndexOf(EscapeCharacter) + 1;
         if (close < 2 || !KeptSequence().IsMatch(text[1..close])) return 0;
+        // A message can declare + or . as a delimiter, which must not get in unescaped.
+        if (text[1..close].IndexOfAny([FieldSeparator, ComponentSeparator, RepetitionSeparator, SubComponentSeparator, TruncationCharacter ?? FieldSeparator]) >= 0) return 0;
         return text[1] == 'X' && DecodeHex(text[2..close].ToString()) is not null ? 0 : close + 1;
     }
 

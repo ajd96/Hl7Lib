@@ -24,8 +24,11 @@ internal static partial class FolderFiles
             AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (followSymbolicLinks ? 0 : FileAttributes.ReparsePoint),
         };
         var folders = new Stack<string>([root]);
+        // Links can lead back to a folder above them, or several to one folder: read each folder once.
+        var seen = followSymbolicLinks ? new HashSet<string>(StringComparer.Ordinal) : null;
         while (folders.TryPop(out string? folder))
         {
+            if (seen is not null && !seen.Add(RealPath(folder))) continue;
             List<string> files = [], subFolders = [];
             string? error = null;
             try
@@ -45,6 +48,28 @@ internal static partial class FolderFiles
             foreach (string file in files) yield return (file, null);
             foreach (string sub in subFolders) folders.Push(sub);
         }
+    }
+
+    /// <summary>The path with every link in it followed, or the path itself when that is not possible.</summary>
+    private static string RealPath(string folder)
+    {
+        string path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        try
+        {
+            for (int links = 0; links < 40; links++)
+            {
+                string? link = path;
+                while (link is not null && Directory.ResolveLinkTarget(link, returnFinalTarget: false) is null) link = Path.GetDirectoryName(link);
+                if (link is null) return path;
+                string target = Path.TrimEndingDirectorySeparator(Directory.ResolveLinkTarget(link, returnFinalTarget: false)!.FullName);
+                path = path.Length == link.Length ? target : Path.Join(target, path[link.Length..]);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Listing the folder reports it if it matters.
+        }
+        return path;
     }
 
     /// <summary>

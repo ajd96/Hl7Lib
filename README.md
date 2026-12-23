@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 476 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 487 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -297,7 +297,7 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
 **What it supports:**
 - Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on Linux (`/mnt/...`).
 - Each copy is written as a `.tmp` file and renamed when complete. In-progress `.tmp` files are ignored as sources.
-- Sub-folders are recreated at the destination.
+- Sub-folders are recreated at the destination. A destination inside the source folder is left out of what is sent.
 - Files that are still being written: as for folder sources above, with `MinFileAge`. This matters most with `Move`.
 - A sub-folder that can't be read is reported as failed. `AllSucceeded` is false if anything failed or was skipped.
 - Copies are dated when they arrive. `PreserveTimestamps = true` keeps the original date, but don't use it for folders cleaned by the retention clean-up, which goes by that date.
@@ -463,8 +463,10 @@ await new Hl7Pipeline(options).RunAsync(Hl7Source.FromFolder(@"D:\HL7\LiveSample
   the day the message was sent. That reveals the patient's other clinical dates, but the date of birth only to within a year.
 - **Exact ages:** if your tests need them, add `new AnonymizeRule("PID", 7, AnonymizeAction.Date)`. The date of birth
   then moves with the clinical dates, and can be worked out from any one of them.
+- **Damaged headers:** a message whose MSH-12 is not a version number is refused with an `Hl7Exception`. When the line break after the header is lost, the patient's fields end up in header fields.
 - **Limit:** a message with more than 20,000 different identifiers and phone numbers is refused with an `Hl7Exception`, because
   replacing them takes time and only a hostile message has so many. To be able to cancel, use `Anonymize(message, cancellationToken)`.
+- **File names:** `FileNamingStrategy.BySourceName` gives the output the name of the input file, and the default does so for a message without a control ID. If input files are named after patients, use `ByMessageTypeAndTimestamp` or `Custom`.
 - **Keep more** by adding rules, including for your Z segments: `new AnonymizeRule("ZPI", 2, AnonymizeAction.Code)`.
   Only the fields you list are kept. `RedactTextObservations = false` keeps text results; check they are safe first.
 - **Change the rules** with `options.Rules.Add(new AnonymizeRule("PID", 7, AnonymizeAction.Keep))`; the last rule

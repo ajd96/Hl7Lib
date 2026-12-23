@@ -114,7 +114,7 @@ public sealed class FileNamingStrategy
 
     /// <summary>Message type, local timestamp and position, e.g. <c>ADT_A01_20261217_142501123_000042</c>.</summary>
     public static FileNamingStrategy ByMessageTypeAndTimestamp { get; } = new((m, _, i) =>
-        $"{m.MessageType.Replace(m.Encoding.ComponentSeparator, '_')}_{DateTime.Now:yyyyMMdd_HHmmssfff}_{i + 1:D6}");
+        string.Create(CultureInfo.InvariantCulture, $"{m.MessageType.Replace(m.Encoding.ComponentSeparator, '_')}_{DateTime.Now:yyyyMMdd_HHmmssfff}_{i + 1:D6}"));
 
     /// <summary>Your own rule. The third argument is the message's 0-based position in the run.</summary>
     public static FileNamingStrategy Custom(Func<Hl7Message, Hl7SourceItem, long, string> name)

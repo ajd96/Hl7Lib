@@ -177,6 +177,10 @@ public sealed class Hl7RetentionCleaner
                     NativeFiles.DeleteBeneath(root, file);
                     touchedFolders.Add(info.DirectoryName!);
                 }
+                catch (FileNotFoundException)
+                {
+                    continue; // another clean-up was first
+                }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     error = ex.Message;

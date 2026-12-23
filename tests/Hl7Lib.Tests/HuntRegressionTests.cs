@@ -472,7 +472,7 @@ public sealed class HuntRegressionTests : IDisposable
     [Fact]
     public async Task Audit_events_say_which_folder_a_file_came_from()
     {
-        string[] paths = [Write("in/w1", "a.hl7"), Write("in/w2", "a.hl7")];
+        string[] paths = [Write(Path.Combine("in", "w1"), "a.hl7"), Write(Path.Combine("in", "w2"), "a.hl7")];
         var events = new List<Hl7AuditEvent>();
         await Run(Hl7Source.FromFolder(_dir.Sub("in"), recursive: true), o => o.Audit = new CallbackAuditSink(events.Add));
         Assert.Equal(paths, events.Where(e => e.Type == Hl7AuditEventType.MessageProcessed).Select(e => e.SourcePath));
@@ -485,4 +485,90 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("COM\u00B9")]
     [InlineData("NUL .x")]
     public void Windows_device_names_are_avoided(string name) => Assert.StartsWith("_", FileNamingStrategy.Sanitize(name), StringComparison.Ordinal);
+
+    // ----- Second round -----
+
+    [Theory]
+    [InlineData('+')]
+    [InlineData('-')]
+    [InlineData('.')]
+    public void Formatting_sequences_never_bring_in_a_delimiter(char separator)
+    {
+        var m = Hl7Message.Parse(Msh.Replace('|', separator) + "OBX|1".Replace('|', separator) + "\r");
+        const string text = "\\.sp+4\\ \\.in-4\\";
+        m.Segments[1].SetValue(5, text);
+        Assert.Equal(5, m.Clone().Segments[1].FieldCount);
+        Assert.Equal(text, m.Clone().Segments[1].GetValue(5));
+    }
+
+    [Fact]
+    public async Task File_names_have_the_same_dates_in_every_culture()
+    {
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        string year = DateTime.UtcNow.Year.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            // Thailand counts years from another date.
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("th-TH") { DateTimeFormat = { Calendar = new System.Globalization.ThaiBuddhistCalendar() } };
+            using (var sink = new JsonLinesAuditSink(_dir.Sub("audit")))
+                await Run(Hl7Source.FromString(Msh), o => o.Audit = sink);
+            string name = FileNamingStrategy.ByMessageTypeAndTimestamp.GetFileName(Hl7Message.Parse(Msh), new("x", null), 0);
+            Assert.StartsWith($"audit-{year}", Path.GetFileName(_dir.Files("audit").Single()), StringComparison.Ordinal);
+            Assert.StartsWith($"ADT_A01_{year}", name, StringComparison.Ordinal);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+    }
+
+    [Fact]
+    public void Rules_for_segments_work_in_any_case_and_refuse_impossible_names()
+    {
+        var m = Hl7Message.Parse(Msh + "PV1|1\rNK1|1\r" + Pid);
+        Assert.False(new Hl7RuleSet().ForAllMessages().ForbidSegment("nk1").Validate(m).IsValid);
+        Assert.False(new Hl7RuleSet().ForAllMessages().SegmentOrder("msh", "pid", "pv1").Validate(m).IsValid);
+        Assert.True(new Hl7RuleSet().ForAllMessages().RequireSegment("pv1").Validate(m).IsValid);
+        Assert.Throws<ArgumentException>(() => new Hl7RuleSet().ForAllMessages().ForbidSegment("NK1-2"));
+        Assert.Throws<ArgumentException>(() => new Hl7RuleSet().ForAllMessages().SegmentOrder("MSH", "PIDD"));
+    }
+
+    [Fact]
+    public async Task A_destination_inside_the_source_folder_is_not_sent_again()
+    {
+        Write("in", "a.hl7");
+        var transfer = new Hl7FileTransfer(new() { Mode = TransferMode.Move });
+        string done = _dir.Sub(Path.Combine("in", "done"));
+        for (int i = 0; i < 3; i++) await transfer.TransferFolderAsync(_dir.Sub("in"), [done], recursive: true, cancellationToken: Ct);
+        Assert.Equal([Path.Combine(done, "a.hl7")], _dir.Files("in"));
+    }
+
+    [Fact]
+    public async Task Following_links_does_not_go_round_in_circles()
+    {
+        Write("in", "a.hl7");
+        Write("in/sub", "b.hl7");
+        foreach (string link in (string[])["in/loop1", "in/loop2", "in/sub/loop3"])
+        {
+            if (!TryLinkFolder(Path.Combine(_dir.Path, link), _dir.Sub("in"))) Assert.Skip("This account may not create links.");
+        }
+        var result = await Run(Hl7Source.FromFolder(_dir.Sub("in"), recursive: true, followSymbolicLinks: true)).WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.Equal(["a.hl7", "b.hl7"], result.Messages.Select(m => m.SourceId));
+    }
+
+    [Fact]
+    public void The_wait_between_retries_does_not_grow_without_end()
+    {
+        // The 40th wait would be 17,000 years.
+        var options = new TransferOptions { RetryCount = 40, RetryDelay = TimeSpan.FromSeconds(1) };
+        Assert.Equal(TimeSpan.FromSeconds(4), options.DelayAfter(3));
+        Assert.Equal(TimeSpan.FromMinutes(1), options.DelayAfter(40));
+        Assert.Equal(TimeSpan.FromMinutes(5), new TransferOptions { RetryDelay = TimeSpan.FromMinutes(5) }.DelayAfter(9));
+    }
+
+    [Theory]
+    [InlineData("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1PID|1||12345||SMITH^JO|JONES\r")]
+    [InlineData("MSH$%*!@$A$B$C$D$20260101$$ADT%A01$M1$P$2.5.1PID|1||12345||SMITH^JO\r")]
+    public void A_header_joined_to_the_next_segment_is_not_anonymised(string text) =>
+        Assert.Throws<Hl7Exception>(() => new Hl7Anonymizer().Anonymize(text));
 }

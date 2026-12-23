@@ -218,9 +218,10 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             Share = FileShare.Read, // Linux: see OpenForThisWriterOnly
         };
         if (_permissions.FileMode is { } mode && !OperatingSystem.IsWindows()) options.UnixCreateMode = mode;
+        string date = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture); // some cultures count years differently
         for (int n = 1; ; n++)
         {
-            string path = Path.Combine(_directory, n == 1 ? $"audit-{day:yyyyMMdd}.jsonl" : $"audit-{day:yyyyMMdd}_{n}.jsonl");
+            string path = Path.Combine(_directory, n == 1 ? $"audit-{date}.jsonl" : $"audit-{date}_{n}.jsonl");
             try
             {
                 // A crash or power cut can leave half a line: do not add to it.

@@ -118,9 +118,15 @@ public sealed class MessageTypeRules : IHl7Validator
         }
     }
 
+    /// <summary>In upper case, as in messages. A name no segment can have is refused, because its rule would silently do nothing.</summary>
+    private static string SegmentName(string name) =>
+        name is { Length: 3 } && name.All(char.IsAsciiLetterOrDigit) ? name.ToUpperInvariant()
+            : throw new ArgumentException($"'{name}' is not a segment name, such as PID.", nameof(name));
+
     /// <summary>The message must contain at least <paramref name="minOccurs"/> (and at most <paramref name="maxOccurs"/>) of a segment.</summary>
     public MessageTypeRules RequireSegment(string name, int minOccurs = 1, int? maxOccurs = null)
     {
+        name = SegmentName(name);
         _rules.Add((msg, issues) =>
         {
             int count = msg.GetSegments(name).Count();
@@ -136,6 +142,7 @@ public sealed class MessageTypeRules : IHl7Validator
     /// <summary>The message must not contain a segment.</summary>
     public MessageTypeRules ForbidSegment(string name)
     {
+        name = SegmentName(name);
         _rules.Add((msg, issues) =>
         {
             if (msg.HasSegment(name))
@@ -147,6 +154,7 @@ public sealed class MessageTypeRules : IHl7Validator
     /// <summary>Segments, where present, must appear in this order (other segments may sit between them).</summary>
     public MessageTypeRules SegmentOrder(params string[] names)
     {
+        names = [.. names.Select(SegmentName)];
         _rules.Add((msg, issues) =>
         {
             int last = -1;
