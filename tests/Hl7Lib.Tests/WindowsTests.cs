@@ -267,6 +267,21 @@ public sealed class WindowsTests : IDisposable
         Directory.Delete(junction);
     }
 
+    [Fact]
+    public void Symbolic_links_are_neither_read_nor_deleted()
+    {
+        string outside = Write("outside", "secret.hl7"), link = Path.Combine(_dir.Sub("in"), "link.hl7");
+        File.SetLastWriteTimeUtc(outside, DateTime.UtcNow.AddDays(-90));
+        File.CreateSymbolicLink(link, outside); // needs administrator rights or Developer Mode
+
+        Assert.Throws<IOException>(() => SafeRead.Open(link, _dir.Sub("in")));
+        var report = new Hl7RetentionCleaner(new() { Directory = _dir.Sub("in"), MaxAge = TimeSpan.FromDays(30) }).Run(Ct);
+
+        Assert.Empty(report.Items);
+        Assert.True(File.Exists(link));
+        Assert.True(File.Exists(outside));
+    }
+
     // ----- Paths -----
 
     [Fact]
@@ -301,8 +316,8 @@ public sealed class WindowsTests : IDisposable
 }
 
 /// <summary>
-/// Signs in to a real Windows share. Needs a share that only the test account may use, described by HL7LIB_SHARE_PATH
-/// (<c>\\server\share</c>), HL7LIB_SHARE_FOLDER (the same folder as a local path), HL7LIB_SHARE_USER,
+/// Signs in to a real Windows share. Needs a share on this computer that only the test account may use, described by HL7LIB_SHARE_PATH
+/// (<c>\\localhost\share</c>), HL7LIB_SHARE_FOLDER (the same folder as a local path), HL7LIB_SHARE_USER,
 /// HL7LIB_SHARE_OTHER_USER (a second account, which may not use the share) and HL7LIB_SHARE_KEY (the password of both).
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -327,6 +342,12 @@ public sealed class WindowsShareTests : IDisposable
 
     private static NetworkShareCredential User(string? key = null) => new(Environment.GetEnvironmentVariable("HL7LIB_SHARE_USER")!, key ?? Key);
     private static NetworkShareCredential OtherUser() => new(Environment.GetEnvironmentVariable("HL7LIB_SHARE_OTHER_USER")!, Key);
+
+    /// <summary>
+    /// The same share under another name for this computer. Windows allows one account per server name, so tests that use
+    /// the share as another account, or as the account running the tests, need a name of their own.
+    /// </summary>
+    private static string ShareOn(string server) => $@"\\{server}\{Share!.Split('\\')[^1]}";
 
     private string MakeFile()
     {
@@ -367,14 +388,15 @@ public sealed class WindowsShareTests : IDisposable
     }
 
     [Fact]
-    public async Task Disposing_the_connection_ends_the_access()
+    public async Task Access_ends_soon_after_the_connection_is_disposed()
     {
-        using (NetworkShareConnection.Connect(Share!, User()))
-            Assert.True(Directory.Exists(Share));
+        string share = ShareOn(Environment.MachineName);
+        using (NetworkShareConnection.Connect(share, User()))
+            Assert.True(Directory.Exists(share));
 
-        // Windows may take a moment to close the session.
-        for (int i = 0; i < 50 && Directory.Exists(Share); i++) await Task.Delay(100, Ct);
-        Assert.False(Directory.Exists(Share));
+        // Windows keeps an idle session for some seconds after it is disconnected, and using the share renews it.
+        await Task.Delay(TimeSpan.FromSeconds(25), Ct);
+        Assert.False(Directory.Exists(share));
     }
 
     [Fact]
@@ -389,8 +411,15 @@ public sealed class WindowsShareTests : IDisposable
     }
 
     [Fact]
-    public void An_account_without_rights_to_the_share_is_refused() =>
-        Assert.Throws<Win32Exception>(() => NetworkShareConnection.Connect(Share!, OtherUser()));
+    public async Task An_account_without_rights_to_the_share_cannot_write_to_it()
+    {
+        // Windows accepts the sign-in and refuses the first use of the share.
+        var result = await new Hl7FileTransfer(new() { RetryCount = 0 })
+            .TransferFileAsync(MakeFile(), new TransferDestination($@"{ShareOn("127.0.0.1")}\{_name}", OtherUser()), Ct);
+
+        Assert.Equal(TransferStatus.Failed, result.Status);
+        Assert.False(Directory.Exists(Path.Combine(Folder, _name)));
+    }
 
     [Fact]
     public void A_second_account_on_the_same_server_gets_a_clear_error()

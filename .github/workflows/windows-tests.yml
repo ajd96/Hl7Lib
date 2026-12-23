@@ -82,35 +82,22 @@ jobs:
           $u = $env:HL7LIB_SHARE_USER; $o = $env:HL7LIB_SHARE_OTHER_USER; $k = $env:HL7LIB_SHARE_KEY
           Get-SmbShareAccess hl7test | Format-Table | Out-String
           function Fresh($t) { Restart-Service LanmanWorkstation -Force -WarningAction SilentlyContinue; Start-Sleep 1; "--- $t" }
-          function Cancel { "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))" }
-          foreach ($s in "\\localhost\hl7test") {
-            "##### $s"
-            Fresh 'runner account, no sign-in'
-            "exists $([IO.Directory]::Exists($s))"; Conns
-            Fresh 'connect, cancel, look'
-            "add $([W.N]::Add($s, $k, $u))"; Conns; Cancel; Conns; "after $([IO.Directory]::Exists($s))"; Conns
-            Fresh 'connect, look, cancel, look'
-            "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; Conns; Cancel; Conns
-            1..12 | % { "after ${_}s: exists $([IO.Directory]::Exists($s))"; Start-Sleep 1 }; Conns; Cancel
-            Fresh 'connect, look, cancel, wait 15s without looking'
-            "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; Cancel; Start-Sleep 15; Conns; "after $([IO.Directory]::Exists($s))"; Conns
-            Fresh 'other account'
-            "add $([W.N]::Add($s, $k, $o))"; Conns; "during $([IO.Directory]::Exists($s))"; Cancel
-            Fresh 'wrong key'
-            "add $([W.N]::Add($s, 'nope', $u))"
-            Fresh 'first account, then the other'
-            "add $([W.N]::Add($s, $k, $u))"; "add $([W.N]::Add($s, $k, $o))"; Cancel
-          }
+          $s = '\\localhost\hl7test'
+          Fresh 'connect, look, cancel with force'
+          "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; "cancel $([W.N]::WNetCancelConnection2W($s, 0, $true))"; "after $([IO.Directory]::Exists($s))"
+          Fresh 'connect, look, cancel, then the other account'
+          "add $([W.N]::Add($s, $k, $u))"; "during $([IO.Directory]::Exists($s))"; "cancel $([W.N]::WNetCancelConnection2W($s, 0, $false))"
+          0..5 | % { "other after $($_ * 4)s: $([W.N]::Add($s, $k, $o))"; Start-Sleep 4 }
+          Fresh 'done'
           exit 0
 
       - name: Release check, including all tests
-        if: false
         run: |
           & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File build/release-check.ps1
           exit $LASTEXITCODE
 
       - name: List every test and its result
-        if: false
+        if: ${{ !cancelled() }}
         run: |
           dotnet build Hl7Lib.slnx -c Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -119,7 +106,7 @@ jobs:
 
       # Runs the script's own secret check against a planted, made-up secret, so a check that never finds anything is noticed.
       - name: Check that the release check finds a planted secret
-        if: false
+        if: ${{ !cancelled() }}
         run: |
           Set-Content planted.txt ('pass' + 'word = "Fictional12345"')
           Set-Content planted2.txt ('pass' + 'word=Fictional12345')
