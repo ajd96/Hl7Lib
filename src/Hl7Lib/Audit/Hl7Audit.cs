@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Hl7Lib.Output;
+using Hl7Lib.Sources;
 
 namespace Hl7Lib.Audit;
 
@@ -209,9 +210,8 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             Mode = FileMode.Append,
             Access = FileAccess.Write,
             // Others may read the log while it is written, but never write to it: two writers would overwrite each other's
-            // lines. On Linux only FileShare.None takes the lock that stops a second .NET writer; it is advisory,
-            // so tail, log shippers and so on can still read the file.
-            Share = OperatingSystem.IsWindows() ? FileShare.Read : FileShare.None,
+            // lines. On Linux the lock is advisory, so tail, log shippers and so on can still read the file.
+            Share = FileShare.Read, // Linux: see OpenForThisWriterOnly
         };
         if (_permissions.FileMode is { } mode && !OperatingSystem.IsWindows()) options.UnixCreateMode = mode;
         for (int n = 1; ; n++)
@@ -220,7 +220,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             try
             {
                 bool cutShort = EndsMidLine(path); // a crash or power cut can leave half a line: do not add to it
-                _stream = new FileStream(path, options);
+                _stream = OpenForThisWriterOnly(path, options);
                 _day = day;
                 _lineCutShort = cutShort;
                 return _stream;
@@ -229,6 +229,29 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             {
                 // Another writer has this file, or it belongs to another account: try the next one.
             }
+        }
+    }
+
+    /// <summary>
+    /// Opens a log so that no second writer can use it. On Linux this takes the lock itself: .NET ignores a failed lock on a
+    /// mounted SMB share, and a lock that .NET already holds cannot be checked there.
+    /// </summary>
+    private static FileStream OpenForThisWriterOnly(string path, FileStreamOptions options)
+    {
+        if (!OperatingSystem.IsLinux()) return new FileStream(path, options);
+        options.Share = FileShare.ReadWrite;
+        var stream = new FileStream(path, options);
+        try
+        {
+            if (SafeRead.IsLockedByAnother(stream.SafeFileHandle, exclusive: true)) throw new IOException("Another writer has this file.");
+            return stream;
+        }
+        catch (Exception ex)
+        {
+            stream.Dispose();
+            if (ex is not (DllNotFoundException or EntryPointNotFoundException)) throw;
+            options.Share = FileShare.None; // no C library to call: .NET's own lock is better than none
+            return new FileStream(path, options);
         }
     }
 

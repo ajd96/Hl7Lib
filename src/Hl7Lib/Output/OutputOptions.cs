@@ -171,6 +171,8 @@ public sealed class FileNamingStrategy
 
         string result = sb.ToString().Trim().TrimEnd('.');
         if (result.Length == 0) return "message";
+        // Linux hides files whose name starts with a dot, and folder reads and transfers skip hidden files.
+        if (result[0] == '.') result = "_" + result[1..];
         result = Truncate(result, maxChars: 150, maxBytes: 180).TrimEnd(' ', '.');
         string stem = result.Split('.')[0];
         return ReservedNames.Contains(stem) ? "_" + result : result;

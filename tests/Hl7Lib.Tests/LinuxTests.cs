@@ -276,6 +276,18 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task A_control_id_that_starts_with_a_dot_does_not_make_a_hidden_file()
+    {
+        var options = new Hl7ProcessingOptions { Output = new() { Mode = OutputMode.FilePerMessage, Directory = _dir.Sub("out") } };
+        string text = TestData.Adt(1).Replace("MSG00001", ".X1", StringComparison.Ordinal);
+        await new Hl7Pipeline(options).RunAsync(Hl7Source.FromStrings([text]), Ct);
+
+        Assert.Equal("_X1.hl7", Path.GetFileName(Assert.Single(_dir.Files("out"))));
+        Assert.Equal(1, (await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("out")), Ct)).SucceededCount);
+        Assert.Equal(1, (await new Hl7FileTransfer().TransferFolderAsync(_dir.Sub("out"), [_dir.Sub("sent")], cancellationToken: Ct)).SucceededCount);
+    }
+
+    [Fact]
     public async Task Names_that_differ_only_in_case_are_separate_files()
     {
         Write("in", "a.hl7", TestData.Adt(1));
@@ -393,6 +405,26 @@ public sealed class LinuxShareTests : IDisposable
 
         Assert.Equal(20, Directory.GetFiles(Path.Combine(Folder, _name, "out"), "*.hl7").Length);
         Assert.Equal(22, File.ReadAllLines(Assert.Single(Directory.GetFiles(Path.Combine(Folder, _name, "audit")))).Length);
+    }
+
+    [Fact]
+    public void Audit_writers_on_the_share_get_a_file_each()
+    {
+        var e = new Hl7AuditEvent { Type = Hl7AuditEventType.MessageProcessed, Outcome = "Succeeded" };
+        using (var one = new JsonLinesAuditSink(OnShare))
+        using (var two = new JsonLinesAuditSink(OnShare))
+        {
+            one.Write(e);
+            Assert.Throws<IOException>(() => SafeRead.Open(Assert.Single(Directory.GetFiles(OnShare)))); // still being written
+            for (int i = 0; i < 20; i++)
+            {
+                one.Write(e);
+                two.Write(e);
+            }
+        }
+
+        string[] files = Directory.GetFiles(Path.Combine(Folder, _name));
+        Assert.Equal([20, 21], files.Select(f => File.ReadAllLines(f).Length).Order());
     }
 
     [Fact]

@@ -15,7 +15,7 @@ An optional package reads messages from Microsoft SQL Server and writes results 
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 373 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 375 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -171,7 +171,7 @@ var back = await Hl7FileReader.ReadAsync(@"D:\HL7\Out\batch.hl7");
 - On Linux, new files are `0640` (owner read/write, group read) and new folders `0750`, so other local accounts can't read patient data. Set `Permissions = FilePermissions.OperatingSystemDefault` to use the OS defaults instead. Windows applies the folder's access control list.
 - Each file is written to `name.hl7.xxxxxxxx.tmp`, flushed to disk, then renamed. A system watching the folder never sees half a file.
 - If a file already exists, the default (`OverwritePolicy.Rename`) writes `name_1.hl7`. `Overwrite`, `Skip` and `Fail` are also available.
-- File names are cleaned so they're valid on Windows and Linux.
+- File names are cleaned so they're valid on Windows and Linux. A leading dot becomes `_`, because Linux hides such files and folder reads and transfers skip hidden files.
 
 ### Character sets
 
@@ -378,7 +378,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 | `SourceFileDeleted` | A Move transfer deleting its source |
 | `RetentionDelete` | The retention clean-up deleting (or failing to delete) a file |
 
-- Each file has one writer. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, and so does an account that may not write to the first one's file. Collect `audit-*.jsonl`.
+- Each file has one writer, also on a mounted network share. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, and so does an account that may not write to the first one's file. Collect `audit-*.jsonl`.
 - To read a log while it is being written: on Windows, open it with `FileShare.ReadWrite`. On Linux, use tools such as `tail` or a log shipper; .NET programs there can't open it until the writer closes it.
 - Every run ends with `RunCompleted`, with the outcome `Completed`, `Stopped`, `Cancelled` or `Failed`.
 - A failing sink never stops processing. Check `AuditFailures` and alert on it.

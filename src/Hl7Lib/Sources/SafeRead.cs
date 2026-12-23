@@ -105,9 +105,7 @@ internal static class SafeRead
         try
         {
             // The same check .NET makes when it opens a file for shared reading: fail if a .NET program is still writing it.
-            const int sharedLock = 1, doNotWait = 4;
-            if (flock(fd, sharedLock | doNotWait) != 0 && Marshal.GetLastPInvokeError() == 11 /* EWOULDBLOCK */)
-                throw new IOException("The file is being used by another process.");
+            if (IsLockedByAnother(handle, exclusive: false)) throw new IOException("The file is being used by another process.");
             return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
         }
         catch
@@ -117,11 +115,23 @@ internal static class SafeRead
         }
     }
 
+    /// <summary>
+    /// Linux only: takes a lock on an open file, and returns true if another program holds one that conflicts. .NET's own check
+    /// misses that on a mounted SMB share, where Linux answers "permission denied" instead of "would block".
+    /// </summary>
+    internal static bool IsLockedByAnother(SafeFileHandle handle, bool exclusive)
+    {
+        const int sharedLock = 1, exclusiveLock = 2, doNotWait = 4;
+        // Any other error means the file system has no locks: carry on, as .NET does.
+        return flock(handle, (exclusive ? exclusiveLock : sharedLock) | doNotWait) != 0
+            && Marshal.GetLastPInvokeError() is 11 /* EWOULDBLOCK */ or 13 /* EACCES */;
+    }
+
 #pragma warning disable SYSLIB1054, IDE1006, CA5392 // Simple C calls; the names are the C library's, which is not a file beside the app.
     [DllImport("libc", SetLastError = true)]
     private static extern int open(byte[] path, int flags);
 
     [DllImport("libc", SetLastError = true)]
-    private static extern int flock(int fd, int operation);
+    private static extern int flock(SafeFileHandle fd, int operation);
 #pragma warning restore SYSLIB1054, IDE1006, CA5392
 }
