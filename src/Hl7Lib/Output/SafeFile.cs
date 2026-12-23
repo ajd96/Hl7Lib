@@ -17,7 +17,7 @@ public enum OverwritePolicy
 }
 
 /// <summary>
-/// Permissions for new files and folders on Linux and macOS. Windows ignores these: new files there take the
+/// Permissions for new files and folders on Linux. Windows ignores these: new files there take the
 /// folder's access control list. The process umask can only remove permissions from these, never add them.
 /// </summary>
 public sealed class FilePermissions
@@ -101,7 +101,7 @@ internal static class SafeFile
         }
     }
 
-    /// <summary>Creates a folder (and missing parents); on Linux/macOS new folders get the configured mode.</summary>
+    /// <summary>Creates a folder (and missing parents); on Linux new folders get the configured mode.</summary>
     public static void CreateDirectory(string dir, FilePermissions? permissions)
     {
         if (permissions?.DirectoryMode is { } mode && !OperatingSystem.IsWindows())
@@ -117,7 +117,7 @@ internal static class SafeFile
         }
     }
 
-    /// <summary>Options for creating a new file exclusively; on Linux/macOS it gets the configured mode.</summary>
+    /// <summary>Options for creating a new file exclusively; on Linux it gets the configured mode.</summary>
     public static FileStreamOptions NewFileOptions(FilePermissions? permissions, int bufferSize = 64 * 1024)
     {
         var options = new FileStreamOptions

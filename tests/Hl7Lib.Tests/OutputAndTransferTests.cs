@@ -186,7 +186,7 @@ public sealed class TransferTests : IDisposable
     [Fact]
     public async Task Credentials_need_windows_or_a_mounted_share()
     {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Checks the macOS/Linux behaviour.");
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Checks the Linux behaviour.");
         string src = MakeFile("src", "a.hl7");
         var dest = new TransferDestination(@"\\server\share\in", new NetworkShareCredential(@"DOMAIN\svc", "secret"));
 

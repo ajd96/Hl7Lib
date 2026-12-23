@@ -55,7 +55,7 @@ public sealed class TransferOptions
     public bool PreserveTimestamps { get; set; }
 
     /// <summary>
-    /// Linux/macOS permissions for copied files and new destination folders. Default: 0640 files, 0750 folders.
+    /// Linux permissions for copied files and new destination folders. Default: 0640 files, 0750 folders.
     /// On Windows (including shares), copies take the destination folder's access control list.
     /// </summary>
     public FilePermissions Permissions { get; set; } = FilePermissions.Default;
@@ -82,12 +82,12 @@ public sealed class TransferOptions
 
 /// <summary>
 /// A folder files are delivered to: a local folder (<c>C:\Out</c>, <c>/var/hl7/out</c>), a Windows share
-/// (<c>\\server\share\hl7</c>) or a network drive mounted on macOS/Linux (<c>/Volumes/HL7</c>, <c>/mnt/hl7</c>).
+/// (<c>\\server\share\hl7</c>) or a network drive mounted on Linux (<c>/mnt/hl7</c>).
 /// </summary>
 /// <param name="Path">The destination folder. It is created if it does not exist.</param>
 /// <param name="Credential">
 /// Windows only: the account used to connect to the share in <paramref name="Path"/>. Leave null to use the
-/// account the application runs as (recommended). On macOS and Linux, mount the share first instead.
+/// account the application runs as (recommended). On Linux, mount the share first instead.
 /// </param>
 public sealed record TransferDestination(string Path, NetworkShareCredential? Credential = null)
 {

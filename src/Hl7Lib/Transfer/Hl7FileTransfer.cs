@@ -17,7 +17,7 @@ public interface ITransferDestination : IDisposable
 }
 
 /// <summary>
-/// Copies or moves completed <c>.hl7</c> files to one or more local or network folders, on Windows, macOS and Linux.
+/// Copies or moves completed <c>.hl7</c> files to one or more local or network folders, on Windows and Linux.
 /// Each copy is written under a temporary name and renamed when complete, so a system watching the destination
 /// never picks up a half-written file.
 /// </summary>
@@ -177,7 +177,7 @@ public sealed class Hl7FileTransfer
     }
 }
 
-/// <summary>Delivers files to a local folder, a Windows UNC share, or a share mounted on macOS/Linux.</summary>
+/// <summary>Delivers files to a local folder, a Windows UNC share, or a share mounted on Linux.</summary>
 public sealed class FileSystemDestination : ITransferDestination
 {
     private const int BufferSize = 128 * 1024;
@@ -300,7 +300,7 @@ public sealed class FileSystemDestination : ITransferDestination
             if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException(
                     "Connecting to a share with a user name and password is only supported on Windows. " +
-                    "On macOS and Linux, mount the share with the operating system and use the mounted folder path.");
+                    "On Linux, mount the share with the operating system and use the mounted folder path.");
             if (!NetworkPaths.IsUncPath(_destination.Path))
                 throw new ArgumentException("A credential can only be used with a network share path such as \\\\server\\share.");
             _connection = NetworkShareConnection.Connect(_destination.Path, _destination.Credential);
