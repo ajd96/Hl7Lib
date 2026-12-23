@@ -500,7 +500,7 @@ and commit the changed lock files.
 - Use encrypted SQL connections. Use `TrustServerCertificate=true` only for test servers.
 - Restrict who can write to input folders and destination shares. The SHA-256 check detects corruption in transit, not tampering by someone who can write to the destination.
 - Load SQL `Query`/`Command` text and share passwords from trusted configuration or a secrets store, never from message content or user input.
-- Keep `NetworkShareConnection` lifetimes short: Windows makes the connection available to everything running under the same account until it is closed.
+- Keep `NetworkShareConnection` lifetimes short: Windows makes the connection available to everything running under the same account. Access does not end the moment you close it: Windows keeps the sign-in until the share has been idle for a while (about 15 seconds in our tests), and any use of the share in that time extends it.
 - Keep the .NET runtime patched (monthly Patch Tuesday updates).
 
 ## Known limits
