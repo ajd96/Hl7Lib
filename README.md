@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 759 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 816 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -384,16 +384,16 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 
 | Workload | Messages | 1 worker | 4 workers | 16 workers |
 |---|---|---|---|---|
-| Parse + edit in memory | 500 | 25 ms | 19 ms (1.3×) | 10 ms (2.4×) |
-| Parse + edit in memory | 5,000 | 112 ms | 42 ms (2.6×) | 45 ms (2.5×) |
-| Parse + edit + write one file each (local disk) | 500 | 203 ms | 104 ms (2.0×) | 93 ms (2.2×) |
-| Parse + edit + write one file each (local disk) | 5,000 | 1,375 ms | 697 ms (2.0×) | 650 ms (2.1×) |
-| Parse + edit + 2 ms lookup per message (e.g. database) | 500 | 2,000 ms | 499 ms (4.0×) | 127 ms (15.8×) |
+| Parse + edit in memory | 500 | 25 ms | 10 ms (2.6×) | 13 ms (1.8×) |
+| Parse + edit in memory | 5,000 | 164 ms | 67 ms (2.5×) | 68 ms (2.4×) |
+| Parse + edit + write one file each (local disk) | 500 | 631 ms | 131 ms (4.8×) | 104 ms (6.0×) |
+| Parse + edit + write one file each (local disk) | 5,000 | 6,940 ms | 2,143 ms (3.2×) | 2,086 ms (3.3×) |
+| Parse + edit + 2 ms lookup per message (e.g. database) | 500 | 2,021 ms | 511 ms (4.0×) | 127 ms (15.9×) |
 
 **What this means:**
 - **500 messages of plain editing** take well under a second however you run them, so parallelism hardly matters.
-- **Writing files** roughly halves the time. Each file is flushed to disk for safety, and that is the limit.
-- **Slow per-message work** (database lookups, API calls, network shares) is where parallelism really pays off. Speed-up rises almost in line with the number of workers, even beyond the number of cores, because workers spend their time waiting.
+- **Writing files** is about 3 times faster with 4 workers. Each file is flushed to disk for safety, and that is the limit. It depends a lot on the disk.
+- **Slow per-message work** (database lookups, API calls, network shares) is where parallelism really pays off. Speed-up rises almost in line with the number of workers, even beyond the number of cores, because workers spend their time waiting. A folder is read by as many workers too, so many small files on a slow share don't hold up the rest.
 - **Suggested settings:**
   - Start with `Environment.ProcessorCount` for CPU or disk work.
   - Use a higher number when the per-message work waits on another system, but keep it within what that system can handle.

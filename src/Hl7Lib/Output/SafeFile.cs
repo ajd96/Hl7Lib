@@ -52,8 +52,8 @@ internal static class SafeFile
     private const int MaxNumberedNames = 100;
 
     /// <summary>Writes a file safely. Returns the final path, or null when skipped because the file exists.</summary>
-    public static async Task<string?> WriteAsync(string path, OverwritePolicy policy,
-        Func<Stream, CancellationToken, Task> write, CancellationToken ct, FilePermissions? permissions = null)
+    public static async Task<string?> WriteAsync(string path, OverwritePolicy policy, ReadOnlyMemory<byte> content, CancellationToken ct,
+        FilePermissions? permissions = null)
     {
         string fullPath = Path.GetFullPath(path);
         string dir = Path.GetDirectoryName(fullPath)!;
@@ -63,21 +63,30 @@ internal static class SafeFile
         if (policy == OverwritePolicy.Fail && File.Exists(fullPath)) throw AlreadyExists(fullPath);
 
         string temp = TempPathFor(fullPath);
+        string? written = null;
         try
         {
-            var fs = CreateNew(temp, permissions);
+            var fs = CreateNew(temp, permissions, bufferSize: 0);
             await using (fs.ConfigureAwait(false))
             {
-                await write(fs, ct).ConfigureAwait(false);
-                await fs.FlushAsync(ct).ConfigureAwait(false);
+                await WriteAsync(fs, content, ct).ConfigureAwait(false);
                 fs.Flush(flushToDisk: true);
             }
-            return CommitTemp(temp, fullPath, policy);
+            return written = CommitTemp(temp, fullPath, policy);
         }
         finally
         {
-            TryDelete(temp);
+            if (written is null) TryDelete(temp);
         }
+    }
+
+    /// <summary>Writes to a file that has no buffer: a small piece on this thread, see <see cref="Sources.SafeRead.SmallFile"/>.</summary>
+    public static ValueTask WriteAsync(FileStream file, ReadOnlyMemory<byte> content, CancellationToken ct)
+    {
+        if (content.Length > Sources.SafeRead.SmallFile) return file.WriteAsync(content, ct);
+        ct.ThrowIfCancellationRequested();
+        file.Write(content.Span);
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>Renames a finished temp file to its final name, applying the overwrite policy, so that a power cut does not undo it.</summary>
@@ -181,7 +190,8 @@ internal static class SafeFile
     /// <summary>Renames without replacing. Returns false if the target already exists.</summary>
     private static bool TryMoveNoReplace(string source, string target)
     {
-        if (File.Exists(target)) return false;
+        // On Linux the rename itself tells at once. On Windows it does so with an exception, which takes longer than looking first.
+        if (!OperatingSystem.IsLinux() && File.Exists(target)) return false;
         try
         {
             return Move(source, target, overwrite: false);

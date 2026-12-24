@@ -14,6 +14,11 @@ public sealed class Hl7Message
 {
     private readonly List<Hl7Segment> _segments;
 
+    // The index of the segment that GetSegment found last, and its occurrence number (0 for none). Programs often read OBX[1],
+    // OBX[2], OBX[3] and so on in turn; counting from the start each time takes long in a message with thousands of them.
+    // One number, so that it can never be half changed.
+    private long _found;
+
     private Hl7Message(Hl7Encoding encoding, List<Hl7Segment> segments)
     {
         Encoding = encoding;
@@ -149,10 +154,16 @@ public sealed class Hl7Message
     /// <summary>Gets the n-th segment (1-based) with the given name, or null.</summary>
     public Hl7Segment? GetSegment(string name, int occurrence = 1)
     {
-        int seen = 0;
-        foreach (var s in _segments)
+        if (occurrence < 1) return null;
+
+        // Start at the segment found last time when it is on the way to this one.
+        var (index, seen) = ((int)(_found >> 32), (int)_found);
+        if (seen < 1 || seen > occurrence || index >= _segments.Count || _segments[index].Name != name) (index, seen) = (0, 1);
+        for (; index < _segments.Count; index++)
         {
-            if (s.Name == name && ++seen == occurrence) return s;
+            if (_segments[index].Name != name || seen++ < occurrence) continue;
+            _found = ((long)index << 32) | (uint)occurrence;
+            return _segments[index];
         }
         return null;
     }
@@ -174,6 +185,7 @@ public sealed class Hl7Message
             throw new ArgumentOutOfRangeException(nameof(index), "Segments can be inserted from position 1 (after MSH) to the end.");
         var seg = ParseNewSegment(segmentText);
         _segments.Insert(index, seg);
+        _found = 0;
         return seg;
     }
 
@@ -187,6 +199,7 @@ public sealed class Hl7Message
     public bool RemoveSegment(Hl7Segment segment)
     {
         if (ReferenceEquals(segment, Header)) throw new InvalidOperationException("The MSH segment cannot be removed.");
+        _found = 0;
         return _segments.Remove(segment);
     }
 
@@ -194,6 +207,7 @@ public sealed class Hl7Message
     public int RemoveSegments(string name)
     {
         if (name == "MSH") throw new InvalidOperationException("The MSH segment cannot be removed.");
+        _found = 0;
         return _segments.RemoveAll(s => s.Name == name);
     }
 
@@ -201,6 +215,7 @@ public sealed class Hl7Message
     internal void RemoveSegmentsWhere(Predicate<Hl7Segment> match)
     {
         var header = Header;
+        _found = 0;
         _segments.RemoveAll(s => !ReferenceEquals(s, header) && match(s));
     }
 

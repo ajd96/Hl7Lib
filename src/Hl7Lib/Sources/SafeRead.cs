@@ -10,8 +10,13 @@ namespace Hl7Lib.Sources;
 /// </summary>
 internal static class SafeRead
 {
-    private const int BufferSize = 128 * 1024;
+    /// <summary>
+    /// Up to this size a file is read, or written, on the calling thread. That takes a few microseconds, less than handing it to
+    /// another thread and back; opening the file and flushing it to disk happen on the calling thread anyway.
+    /// </summary>
+    public const int SmallFile = 64 * 1024;
 
+    /// <summary>Opens a file without a buffer: read it in large pieces.</summary>
     /// <param name="path">The file.</param>
     /// <param name="root">
     /// When set, the file was found by listing this folder: refuse it if it, or a folder between it and the root, is a link.
@@ -50,21 +55,37 @@ internal static class SafeRead
     }
 
     /// <summary>Reads a whole stream, or returns null if it holds more than <paramref name="maxBytes"/>.</summary>
-    public static async Task<byte[]?> ReadBoundedAsync(Stream stream, long maxBytes, CancellationToken ct)
+    public static async Task<ReadOnlyMemory<byte>?> ReadBoundedAsync(Stream stream, long maxBytes, CancellationToken ct)
     {
-        using var result = new MemoryStream();
-        byte[] buffer = new byte[BufferSize];
-        int read;
-        while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        // The length is only a hint: the file can still change. One byte more, so that the end is found without a larger buffer.
+        long expected = stream.CanSeek ? Math.Clamp(stream.Length - stream.Position, 0, Math.Max(maxBytes, 0)) + 1 : 4096;
+        if (expected > Array.MaxLength) throw new IOException("The file is too large to hold in memory.");
+        byte[] buffer = new byte[expected];
+        int length = 0;
+        while (true)
         {
-            if (result.Length + read > maxBytes) return null;
-            result.Write(buffer, 0, read);
+            if (length == buffer.Length)
+            {
+                if (length == Array.MaxLength) throw new IOException("The file is too large to hold in memory.");
+                Array.Resize(ref buffer, (int)Math.Min(Math.Max(length * 2L, 4096), Array.MaxLength));
+            }
+            int read = await ReadAsync(stream, buffer.AsMemory(length), ct).ConfigureAwait(false);
+            if (read == 0) return buffer.AsMemory(0, length);
+            length += read;
+            if (length > maxBytes) return null;
         }
-        return result.ToArray();
+    }
+
+    /// <summary>Reads from a stream; on Linux, where .NET would use another thread for it, a small file is read on this one.</summary>
+    public static ValueTask<int> ReadAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsLinux() || stream is not FileStream || buffer.Length > SmallFile + 1) return stream.ReadAsync(buffer, ct);
+        ct.ThrowIfCancellationRequested();
+        return new(stream.Read(buffer.Span));
     }
 
     private static FileStream OpenManaged(string path) =>
-        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 0, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
     /// <summary>
     /// A new process holds everything its parent has open until its own program starts, so a finished file can look
@@ -91,7 +112,7 @@ internal static class SafeRead
             // writing it. Other programs take no lock, so ask the kernel about them.
             if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || IsStillBeingWritten(handle))
                 throw new IOException("The file is being used by another process.");
-            return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
+            return new FileStream(handle, FileAccess.Read, bufferSize: 0, isAsync: false);
         }
         catch
         {

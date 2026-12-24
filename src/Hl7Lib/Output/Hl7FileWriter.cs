@@ -15,8 +15,7 @@ public static class Hl7FileWriter
         ArgumentNullException.ThrowIfNull(message);
         options ??= new();
         byte[] bytes = Hl7Charset.Encode(message.ToString(options.SegmentTerminator), options.TextEncoding);
-        return SafeFile.WriteAsync(path, options.OverwritePolicy,
-            (s, ct) => s.WriteAsync(bytes, ct).AsTask(), cancellationToken, options.Permissions);
+        return SafeFile.WriteAsync(path, options.OverwritePolicy, bytes, cancellationToken, options.Permissions);
     }
 
     /// <summary>
@@ -63,9 +62,9 @@ public static class Hl7FileReader
         var stream = Sources.SafeRead.Open(path);
         await using (stream.ConfigureAwait(false))
         {
-            byte[] bytes = await Sources.SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false)
+            var bytes = await Sources.SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false)
                 ?? throw new IOException($"The file is larger than the {maxBytes:N0}-byte limit.");
-            return Hl7Charset.Decode(bytes, encoding);
+            return Hl7Charset.Decode(bytes.Span, encoding);
         }
     }
 }

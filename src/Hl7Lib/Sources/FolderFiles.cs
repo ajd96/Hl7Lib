@@ -30,13 +30,12 @@ internal static partial class FolderFiles
         while (folders.TryPop(out string? folder))
         {
             if (seen is not null && !seen.Add(RealPath(folder))) continue;
-            List<string> files = [], subFolders = [];
+            List<(string Path, bool IsFolder)> entries = [];
             string? error = null;
             try
             {
                 // Linux lists an entry of an NTFS disk again, many times over, when the folder changes meanwhile.
-                files = [.. Entries(folder, pattern, isFolder: false, followSymbolicLinks).Distinct(StringComparer.Ordinal)];
-                if (recursive) subFolders = [.. Entries(folder, "*", isFolder: true, followSymbolicLinks).Distinct(StringComparer.Ordinal)];
+                entries = [.. Entries(folder, pattern, recursive, followSymbolicLinks).DistinctBy(e => e.Path, StringComparer.Ordinal)];
             }
             catch (DirectoryNotFoundException) when (folder != root && HasUnreadableName(folder))
             {
@@ -51,16 +50,20 @@ internal static partial class FolderFiles
                 error = $"The folder could not be read: {ex.GetType().Name}.";
             }
             if (error is not null) yield return (folder, error);
-            foreach (string file in files) yield return (file, null);
-            foreach (string sub in subFolders) folders.Push(sub);
+            foreach (var (path, isFolder) in entries)
+            {
+                if (isFolder) folders.Push(path);
+                else yield return (path, null);
+            }
         }
     }
 
     /// <summary>
-    /// Like <see cref="Directory.EnumerateFiles(string, string, EnumerationOptions)"/>, which cannot tell a link on Windows from
-    /// a file on a volume with Data Deduplication.
+    /// The files that match and, when asked for, every folder: listed together, because on a network share each listing takes
+    /// several requests. <see cref="Directory.EnumerateFiles(string, string, EnumerationOptions)"/> cannot tell a link on Windows
+    /// from a file on a volume with Data Deduplication.
     /// </summary>
-    private static FileSystemEnumerable<string> Entries(string folder, string pattern, bool isFolder, bool followSymbolicLinks)
+    private static FileSystemEnumerable<(string Path, bool IsFolder)> Entries(string folder, string pattern, bool withFolders, bool followSymbolicLinks)
     {
         bool skipLinks = !followSymbolicLinks;
         var options = new EnumerationOptions
@@ -69,11 +72,11 @@ internal static partial class FolderFiles
             // On Linux this needs no further question to the file system for each file.
             AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (skipLinks && OperatingSystem.IsLinux() ? FileAttributes.ReparsePoint : 0),
         };
-        return new(folder, (ref entry) => entry.ToSpecifiedFullPath(), options)
+        return new(folder, (ref entry) => (entry.ToSpecifiedFullPath(), entry.IsDirectory), options)
         {
             // Upper and lower case are the same on Linux too.
-            ShouldIncludePredicate = (ref entry) => entry.IsDirectory == isFolder
-                && FileSystemName.MatchesSimpleExpression(pattern, entry.FileName, ignoreCase: true)
+            ShouldIncludePredicate = (ref entry) =>
+                (entry.IsDirectory ? withFolders : FileSystemName.MatchesSimpleExpression(pattern, entry.FileName, ignoreCase: true))
                 && !(skipLinks && OperatingSystem.IsWindows() && NativeFiles.IsLink(entry.ToFullPath(), entry.Attributes)),
         };
     }

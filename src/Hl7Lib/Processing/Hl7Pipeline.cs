@@ -33,7 +33,12 @@ public sealed class Hl7Pipeline
     public Task<Hl7ProcessingResult> RunAsync(IHl7Source source, Action<Hl7Message> modify, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(modify);
-        return RunAsync(source, (m, _) => { modify(m); return ValueTask.CompletedTask; }, cancellationToken);
+        // It may wait for something, such as a database, without giving its thread back.
+        return RunAsync(source, (m, _) => new ValueTask(BlockingThreads.RunAsync(_options.MaxDegreeOfParallelism, () =>
+        {
+            modify(m);
+            return Task.FromResult(true);
+        })), cancellationToken);
     }
 
     /// <summary>Processes messages with an asynchronous modification (e.g. one that looks values up in a database).</summary>
@@ -130,7 +135,7 @@ public sealed class Hl7Pipeline
                 try
                 {
                     await Parallel.ForEachAsync(
-                        WithIndex(source.ReadAsync(stopCts.Token), stopCts.Token),
+                        WithIndex(Hl7Source.ReadAsync(source, options.MaxDegreeOfParallelism, stopCts.Token), stopCts.Token),
                         new ParallelOptions { MaxDegreeOfParallelism = options.MaxDegreeOfParallelism, CancellationToken = stopCts.Token },
                         async (entry, stopToken) =>
                         {
@@ -319,8 +324,8 @@ public sealed class Hl7Pipeline
                 }
             }
 
-            // 4. Validate after modifying
-            if (_validator is not null && options.Validation.When.HasFlag(ValidationStage.AfterModify))
+            // 4. Validate after modifying; without a modification, the result of step 2 still stands
+            if (_validator is not null && options.Validation.When.HasFlag(ValidationStage.AfterModify) && (modify is not null || validation is null))
             {
                 validation = SafeValidate(message);
                 if (Fails(validation))
@@ -347,7 +352,7 @@ public sealed class Hl7Pipeline
                         fileOptions = fileOptions.WithOverwritePolicy(OverwritePolicy.Rename);
                     }
                     string path = Path.Combine(options.Output.Directory!, baseName + options.Output.FileExtension);
-                    written = await Hl7FileWriter.WriteAsync(message, path, fileOptions, ct).ConfigureAwait(false);
+                    written = await OnBlockingThreadAsync(() => Hl7FileWriter.WriteAsync(message, path, fileOptions, ct)).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!IsCancellation(ex, ct))
                 {
@@ -366,7 +371,7 @@ public sealed class Hl7Pipeline
                     {
                         await _transferGate!.WaitAsync(ct).ConfigureAwait(false);
                         entered = true;
-                        var transfers = await _transfer.SendToAllAsync(written, string.Empty, _destinations!, ct, _audit).ConfigureAwait(false);
+                        var transfers = await OnBlockingThreadAsync(() => _transfer.SendToAllAsync(written, string.Empty, _destinations!, ct, _audit)).ConfigureAwait(false);
                         result = result with { Transfers = transfers };
                         if (NotDelivered(transfers) is var (status, error))
                             return (result with { Status = status, Stage = Hl7ProcessingStage.Transfer, Error = error }, message);
@@ -384,6 +389,8 @@ public sealed class Hl7Pipeline
             }
             return (result, message);
         }
+
+        private Task<T> OnBlockingThreadAsync<T>(Func<Task<T>> work) => BlockingThreads.RunAsync(options.MaxDegreeOfParallelism, work);
 
         private async Task CompleteAsync(Hl7MessageResult result, Hl7Message? message, CancellationTokenSource stopCts, CancellationToken ct)
         {
@@ -553,16 +560,14 @@ public sealed class Hl7Pipeline
                 if (original is not null)
                 {
                     byte[] content = EncodeForQuarantine(original);
-                    written = await SafeFile.WriteAsync(Path.Combine(dir, name + ".hl7"), OverwritePolicy.Rename,
-                        (s, token) => s.WriteAsync(content, token).AsTask(), ct, permissions).ConfigureAwait(false);
+                    written = await OnBlockingThreadAsync(() => SafeFile.WriteAsync(Path.Combine(dir, name + ".hl7"), OverwritePolicy.Rename, content, ct, permissions)).ConfigureAwait(false);
                 }
 
                 // The report lists locations and rule codes only, never field values.
                 string report = $"Source: {Hl7SourceItem.OneLine(item.Id)}{Environment.NewLine}Stage: {result.Stage}{Environment.NewLine}{validation}{Environment.NewLine}";
                 byte[] reportBytes = Encoding.UTF8.GetBytes(report);
                 string reportPath = written is null ? Path.Combine(dir, name + SafeFile.ReportExtension) : Path.ChangeExtension(written, SafeFile.ReportExtension);
-                string? reportWritten = await SafeFile.WriteAsync(reportPath, OverwritePolicy.Rename,
-                    (s, token) => s.WriteAsync(reportBytes, token).AsTask(), ct, permissions).ConfigureAwait(false);
+                string? reportWritten = await OnBlockingThreadAsync(() => SafeFile.WriteAsync(reportPath, OverwritePolicy.Rename, reportBytes, ct, permissions)).ConfigureAwait(false);
 
                 return result with { Status = Hl7MessageStatus.Quarantined, OutputFile = written ?? reportWritten };
             }
@@ -659,7 +664,9 @@ public sealed class Hl7Pipeline
         {
             byte[] bytes = Encoding.Unicode.GetBytes(message.ToString());
             long offset = Interlocked.Add(ref _length, bytes.Length) - bytes.Length; // each worker writes its own part of the file
-            await RandomAccess.WriteAsync(_file.SafeFileHandle, bytes, offset, ct).ConfigureAwait(false);
+            // A small piece goes to the system's own cache at once, sooner than another thread could take it over.
+            if (bytes.Length <= SafeRead.SmallFile) RandomAccess.Write(_file.SafeFileHandle, bytes, offset);
+            else await RandomAccess.WriteAsync(_file.SafeFileHandle, bytes, offset, ct).ConfigureAwait(false);
             return (offset, bytes.Length);
         }
 
@@ -668,7 +675,9 @@ public sealed class Hl7Pipeline
             byte[] bytes = new byte[location.Length];
             for (int done = 0, read; done < bytes.Length; done += read)
             {
-                read = await RandomAccess.ReadAsync(_file.SafeFileHandle, bytes.AsMemory(done), location.Offset + done).ConfigureAwait(false);
+                read = bytes.Length <= SafeRead.SmallFile
+                    ? RandomAccess.Read(_file.SafeFileHandle, bytes.AsSpan(done), location.Offset + done)
+                    : await RandomAccess.ReadAsync(_file.SafeFileHandle, bytes.AsMemory(done), location.Offset + done).ConfigureAwait(false);
                 if (read == 0) throw new EndOfStreamException();
             }
             return Hl7Message.Parse(Encoding.Unicode.GetString(bytes));

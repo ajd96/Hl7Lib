@@ -85,16 +85,46 @@ internal static class NativeFiles
         }
     }
 
+    // ----- Linux: who is it? -----
+
+    private sealed record Account(uint Id, string Name);
+
+    private static Account? s_account;
+
+    /// <summary>
+    /// The name of the account the process runs as. .NET reads the system's list of accounts each time it is asked, which can
+    /// even mean asking a server, so the name is kept for as long as the process has the same account.
+    /// </summary>
+    public static string LinuxAccount()
+    {
+        if (!OperatingSystem.IsLinux()) return Environment.UserName;
+        try
+        {
+            uint id = geteuid();
+            if (s_account is { } known && known.Id == id) return known.Name;
+            string name = Environment.UserName;
+            s_account = new(id, name);
+            return name;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return Environment.UserName; // no C library to ask
+        }
+    }
+
     // ----- Linux: which file is it? -----
 
     /// <summary>What tells a file from every other file, whatever it is called.</summary>
-    private readonly record struct FileStatus(ulong Number, ulong Device);
+    internal readonly record struct FileStatus(ulong Number, ulong Device);
+
+    /// <summary>Linux only: what tells an open file from every other one, or null when that cannot be told.</summary>
+    public static FileStatus? IdentityOf(SafeFileHandle file) => OperatingSystem.IsLinux() ? Status(string.Empty, file) : null;
 
     /// <summary>True when the path no longer leads to the open file: it was deleted, or renamed and perhaps replaced. False when that cannot be told.</summary>
-    public static bool IsNoLongerAt(string path, SafeFileHandle file)
+    public static bool IsNoLongerAt(string path, FileStatus? file)
     {
         if (!OperatingSystem.IsLinux()) return false; // Windows does not allow it while the file is open
-        return Status(string.Empty, file) is { } open && Status(path) is { } now ? now != open : SafeFile.IsGone(path);
+        return file is { } open && Status(path) is { } now ? now != open : SafeFile.IsGone(path);
     }
 
     /// <summary>
@@ -353,15 +383,18 @@ internal static class NativeFiles
     public static bool IsBeingWritten(SafeFileHandle file)
     {
         const int setLease = 1024, setSignal = 10, readLock = 0, unlock = 2, ignoredSignal = 23, eAgain = 11;
-        byte[] info = new byte[512];
-        if (fstatfs(file, info) != 0 || !LeaseFileSystems.Contains((uint)BitConverter.ToUInt64(info))) return false;
-
         // While the lease is held, a program opening the file for writing would send this process SIGIO, which ends it.
         // SIGURG is ignored unless asked for. The lease is given back at once.
         if (fcntl(file, setSignal, ignoredSignal) != 0) return false;
-        if (fcntl(file, setLease, readLock) != 0) return Marshal.GetLastPInvokeError() == eAgain;
-        _ = fcntl(file, setLease, unlock);
-        return false;
+        if (fcntl(file, setLease, readLock) == 0)
+        {
+            _ = fcntl(file, setLease, unlock);
+            return false;
+        }
+        if (Marshal.GetLastPInvokeError() != eAgain) return false;
+        // Asked last: on a network share it takes another request to the server.
+        byte[] info = new byte[512];
+        return fstatfs(file, info) == 0 && LeaseFileSystems.Contains((uint)BitConverter.ToUInt64(info));
     }
 
     /// <summary>
@@ -401,6 +434,9 @@ internal static class NativeFiles
 
     [DllImport("libc", SetLastError = true)]
     private static extern int fsync(SafeFileHandle fd);
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
 
     [DllImport("libc", SetLastError = true)]
     private static extern int statx(int folder, byte[] path, int flags, uint mask, byte[] info);

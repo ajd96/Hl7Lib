@@ -67,16 +67,33 @@ public sealed class Hl7Segment
     public string GetRawValue(int field, int? component = null, int? subComponent = null, int? repetition = null)
     {
         ThrowIfSubComponentWithoutComponent(component, subComponent);
-        if (field < 1) return string.Empty;
-        if (_fields is null)
-        {
-            // Not split yet: read the one value asked for straight from the text. Splitting a field with a huge number
-            // of delimiters just to look at one part would use many times the memory of the message itself.
-            var raw = RawText.Part(_raw.AsSpan(), Encoding.FieldSeparator, field + 1); // part 1 is the segment ID
-            return component is null && repetition is null
-                ? raw.ToString()
-                : Hl7Field.SlicePart(raw, Encoding, repetition ?? 1, component, subComponent).ToString();
-        }
+        return _fields is null
+            ? ReadUnsplit(field, component, subComponent, repetition).ToString()
+            : ReadSplit(field, component, subComponent, repetition);
+    }
+
+    /// <summary>The same as <see cref="GetRawValue"/>, without a copy of the text where that is possible.</summary>
+    internal ReadOnlySpan<char> GetRawSpan(int field, int? component = null, int? subComponent = null, int? repetition = null) =>
+        _fields is null ? ReadUnsplit(field, component, subComponent, repetition) : ReadSplit(field, component, subComponent, repetition);
+
+    /// <summary>
+    /// Reads the one value asked for straight from the text. Splitting a field with a huge number of delimiters just to look
+    /// at one part would use many times the memory of the message itself.
+    /// </summary>
+    private ReadOnlySpan<char> ReadUnsplit(int field, int? component, int? subComponent, int? repetition)
+    {
+        if (field < 1) return default;
+        if (IsHeader && field <= 2 && (component is not null || repetition is not null)) return default; // the delimiters have no parts
+        if (IsHeader && field == 1) return _raw.AsSpan(3, 1);
+        var raw = RawText.Part(_raw, Encoding.FieldSeparator, PartOf(field));
+        return component is null && repetition is null ? raw : Hl7Field.SlicePart(raw, Encoding, repetition ?? 1, component, subComponent);
+    }
+
+    /// <summary>Where a field is in the text: part 1 is the segment ID. In a header, the first separator is a field itself.</summary>
+    private int PartOf(int field) => IsHeader ? field : field + 1;
+
+    private string ReadSplit(int field, int? component, int? subComponent, int? repetition)
+    {
         var f = FieldOrNull(field);
         if (f is null) return string.Empty;
         return component is null && repetition is null ? f.Raw : f.GetRawPart(repetition ?? 1, component, subComponent);
@@ -92,13 +109,13 @@ public sealed class Hl7Segment
     /// True when the value holds something other than delimiters, spaces and the HL7 "delete this value" marker
     /// (<c>""</c>). A field such as <c>^^^</c> has no content.
     /// </summary>
-    internal bool HasContent(int field, int? component = null) => HasContent(GetRawValue(field, component), Encoding);
+    internal bool HasContent(int field, int? component = null) => HasContent(GetRawSpan(field, component), Encoding);
 
-    internal static bool HasContent(string raw, Hl7Encoding e)
+    internal static bool HasContent(ReadOnlySpan<char> raw, Hl7Encoding e)
     {
-        foreach (var range in raw.AsSpan().SplitAny([e.RepetitionSeparator, e.ComponentSeparator, e.SubComponentSeparator]))
+        foreach (var range in raw.SplitAny([e.RepetitionSeparator, e.ComponentSeparator, e.SubComponentSeparator]))
         {
-            var part = raw.AsSpan()[range].Trim();
+            var part = raw[range].Trim();
             if (part.Length > 0 && !IsDeleteMarker(part)) return true;
         }
         return false;
@@ -128,13 +145,12 @@ public sealed class Hl7Segment
             throw new Hl7PathException("A value cannot contain the field separator, line breaks or MLLP framing characters (0x0B, 0x1C). Use SetValue to have them escaped.");
 
         bool wholeField = component is null && repetition is null;
-        char[] forbidden = subComponent is not null && component is not null
-            ? [Encoding.RepetitionSeparator, Encoding.ComponentSeparator, Encoding.SubComponentSeparator]
-            : component is not null
-                ? [Encoding.RepetitionSeparator, Encoding.ComponentSeparator]
-                : wholeField ? [] : [Encoding.RepetitionSeparator];
-        if (forbidden.Length > 0 && raw.IndexOfAny(forbidden) >= 0)
+        ReadOnlySpan<char> delimiters = [Encoding.RepetitionSeparator, Encoding.ComponentSeparator, Encoding.SubComponentSeparator];
+        var forbidden = delimiters[..(subComponent is not null ? 3 : component is not null ? 2 : wholeField ? 0 : 1)];
+        if (raw.AsSpan().IndexOfAny(forbidden) >= 0)
             throw new Hl7PathException("The value contains delimiters that are not valid at this level of the path.");
+
+        if (TrySetInText(field, raw, component, subComponent, repetition)) return;
 
         var f = Field(field);
         if (wholeField)
@@ -151,6 +167,49 @@ public sealed class Hl7Segment
         var comp = rep.Component(c);
         if (subComponent is { } s) comp.SetRawSubComponent(s, raw);
         else comp.Raw = raw;
+    }
+
+    /// <summary>
+    /// Changes a value in a segment that is not split, by replacing that part of the text. Splitting it into fields would take
+    /// many times the memory of the text, for as long as the message is kept.
+    /// </summary>
+    /// <returns>False when the change has to be made in the fields.</returns>
+    private bool TrySetInText(int field, string raw, int? component, int? subComponent, int? repetition)
+    {
+        const int longest = 1000; // for a longer text, copying it for each change can take more time than splitting it once
+        const int highest = 100;
+        if (_fields is not null || _raw!.Length > longest || (IsHeader && field <= 2)
+            || !IsUsual(field) || !IsUsual(repetition) || !IsUsual(component) || !IsUsual(subComponent)) return false;
+
+        // The part to replace, and the delimiters to add in front of the new value when there are not that many parts yet.
+        int start = 0, end = _raw.Length, added = 0;
+        Span<char> missing = stackalloc char[4 * highest];
+        Find(Encoding.FieldSeparator, PartOf(field), missing);
+        if (repetition is not null || component is not null) Find(Encoding.RepetitionSeparator, repetition ?? 1, missing);
+        if (component is { } c) Find(Encoding.ComponentSeparator, c, missing);
+        if (subComponent is { } s) Find(Encoding.SubComponentSeparator, s, missing);
+        _raw = string.Concat(_raw.AsSpan(0, start), missing[..added], raw, _raw.AsSpan(end));
+        return true;
+
+        static bool IsUsual(int? number) => number is null or (>= 1 and < highest);
+
+        void Find(char separator, int number, Span<char> missing)
+        {
+            for (int n = 1; n < number; n++)
+            {
+                int i = _raw.AsSpan(start, end - start).IndexOf(separator);
+                if (i < 0)
+                {
+                    missing.Slice(added, number - n).Fill(separator);
+                    added += number - n;
+                    start = end;
+                    return;
+                }
+                start += i + 1;
+            }
+            int length = _raw.AsSpan(start, end - start).IndexOf(separator);
+            if (length >= 0) end = start + length;
+        }
     }
 
     /// <summary>Removes trailing empty fields, e.g. <c>PID|1||123|||</c> becomes <c>PID|1||123</c>.</summary>
@@ -207,17 +266,37 @@ public sealed class Hl7Segment
         if (_fields is null)
         {
             string[] parts = _raw!.Split(Encoding.FieldSeparator);
-            _fields = new List<Hl7Field>(Math.Max(parts.Length - 1, 4));
-            for (int i = 1; i < parts.Length; i++) _fields.Add(Hl7Field.Parse(parts[i], Encoding));
-            _raw = null;
+            var fields = new List<Hl7Field>(Math.Max(parts.Length, 4));
+            int first = 1;
+            if (IsHeader)
+            {
+                fields.Add(Hl7Field.Literal(Encoding.FieldSeparator.ToString(), Encoding));
+                fields.Add(Hl7Field.Literal(parts[1], Encoding));
+                first = 2;
+            }
+            for (int i = first; i < parts.Length; i++) fields.Add(Hl7Field.Parse(parts[i], Encoding));
+            (_fields, _raw) = (fields, null);
         }
         return _fields;
     }
 
     /// <summary>FHS, BHS, BTS and FTS mark batch files; they never belong inside a message.</summary>
-    internal static bool IsBatchName(string name) => name is "FHS" or "BHS" or "BTS" or "FTS";
+    internal static bool IsBatchName(ReadOnlySpan<char> name) => name is "FHS" or "BHS" or "BTS" or "FTS";
 
     internal static bool IsHeaderName(string name) => name is "MSH" or "FHS" or "BHS";
+
+    // The segments most messages are made of. A new copy of the name for each one would only be work for the garbage collector.
+    private static readonly System.Collections.Frozen.FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> UsualNames =
+        System.Collections.Frozen.FrozenSet.Create(StringComparer.Ordinal,
+            "MSH", "MSA", "EVN", "PID", "PD1", "PV1", "PV2", "NK1", "AL1", "DG1", "PR1", "GT1", "IN1", "IN2", "IN3", "MRG", "ROL", "ORC", "OBR", "OBX",
+            "NTE", "SPM", "TQ1", "TXA", "SCH", "RGS", "AIS", "AIL", "AIP", "AIG", "RXA", "RXO", "RXR", "RXE", "RXD", "FT1", "ACC", "DB1", "ZPI", "ERR")
+        .GetAlternateLookup<ReadOnlySpan<char>>();
+
+    private static string NameOf(string text)
+    {
+        var name = text.AsSpan(0, 3);
+        return UsualNames.TryGetValue(name, out string? usual) ? usual : name.ToString();
+    }
 
     /// <summary>Parses one segment line using the given delimiters.</summary>
     public static Hl7Segment Parse(string text, Hl7Encoding encoding)
@@ -229,30 +308,16 @@ public sealed class Hl7Segment
         if (text.AsSpan().IndexOfAny('\r', '\n') >= 0)
             throw new Hl7ParseException("A single segment cannot contain line breaks.");
 
-        string name = text[..3];
+        string name = NameOf(text);
         // The text is not quoted: when a line break splits free text, "the segment ID" is really message content.
         if (name.Contains(encoding.FieldSeparator) || (text.Length > 3 && text[3] != encoding.FieldSeparator))
             throw new Hl7ParseException("The 3-character segment ID is not followed by the field separator.");
         if (text.AsSpan().Count(encoding.FieldSeparator) > Hl7Path.MaxIndex)
             throw new Hl7ParseException($"The segment has more than {Hl7Path.MaxIndex:N0} fields.");
 
-        var segment = new Hl7Segment(name, encoding);
-        if (!IsHeaderName(name))
-        {
-            segment._raw = text; // fields are split on first use
-            return segment;
-        }
-
-        string[] parts = text.Split(encoding.FieldSeparator);
-        if (parts.Length < 2 || parts[1] != encoding.EncodingCharacters)
+        if (IsHeaderName(name) && (text.Length == 3 || !RawText.Part(text, encoding.FieldSeparator, 2).SequenceEqual(encoding.EncodingCharacters)))
             throw new Hl7ParseException($"{name}-2 does not match the message's encoding characters.");
-        segment._fields = new List<Hl7Field>(parts.Length + 1)
-        {
-            Hl7Field.Literal(encoding.FieldSeparator.ToString(), encoding),
-            Hl7Field.Literal(parts[1], encoding),
-        };
-        for (int i = 2; i < parts.Length; i++) segment._fields.Add(Hl7Field.Parse(parts[i], encoding));
-        return segment;
+        return new Hl7Segment(name, encoding) { _raw = text }; // fields are split on first use
     }
 
     /// <summary>Creates an empty segment with the given name.</summary>
