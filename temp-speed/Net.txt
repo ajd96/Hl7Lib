@@ -1,0 +1,11 @@
+using System.Diagnostics; using Hl7Lib; using Hl7Lib.Transfer;
+string share = Environment.GetEnvironmentVariable("HL7LIB_SHARE_PATH")!, key = Environment.GetEnvironmentVariable("HL7LIB_SHARE_KEY")!, user = Environment.GetEnvironmentVariable("HL7LIB_SHARE_USER")!;
+string Try(string k, out NetworkShareConnection? c) { c = null; try { c = NetworkShareConnection.Connect(share, new(user, k)); return "ok"; } catch (System.ComponentModel.Win32Exception e) { return e.NativeErrorCode.ToString(); } catch (Hl7Exception) { return "1219"; } }
+foreach (string before in new[] { "write", "connect", "nothing" }) { var wrongs = new List<string>(); var firsts = new List<string>(); var until = new List<string>(); int n = before == "write" ? 25 : 12;
+  for (int i = 0; i < n; i++) {
+    if (before != "nothing") { Try(key, out var c); if (c is null) { firsts.Add("before failed"); await Task.Delay(1000); continue; } if (before == "write") { File.WriteAllText($"{share}\\n{i}.txt", "x"); File.Move($"{share}\\n{i}.txt", $"{share}\\m{i}.txt", true); } c.Dispose(); }
+    var sw = Stopwatch.StartNew(); wrongs.Add(Try("not-the-right-one", out var w) + $"/{sw.ElapsedMilliseconds}ms"); w?.Dispose();
+    sw.Restart(); string first = Try(key, out var r); firsts.Add(first); int tries = 1; string last = first; while (r is null && sw.ElapsedMilliseconds < 30000) { await Task.Delay(20); last = Try(key, out r); tries++; }
+    if (first != "ok") until.Add($"{first}: ok after {sw.ElapsedMilliseconds} ms, {tries} tries, last {last}"); r?.Dispose();
+    if (before == "nothing") await Task.Delay(200); }
+  Console.WriteLine($"SPEED net before={before}: wrong password gives {string.Join(", ", wrongs.GroupBy(x => x.Split('/')[0]).Select(g => $"{g.Key} x{g.Count()}"))} (e.g. {string.Join(" ", wrongs.Take(5))}); right password at once gives {string.Join(", ", firsts.GroupBy(x => x).Select(g => $"{g.Key} x{g.Count()}"))}; {string.Join("; ", until)}"); }
