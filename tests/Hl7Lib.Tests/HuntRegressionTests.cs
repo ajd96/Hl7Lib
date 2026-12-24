@@ -1325,6 +1325,7 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("8859/1", "\\XC3\\\\XBC\\", "Ã¼")] // two characters there
     [InlineData("UNICODE UTF-8", "\\X41\\\\X42\\", "AB")]
     [InlineData("UNICODE UTF-8", "A\\X\\BC", "A\\X\\BC")] // no bytes: it means nothing, and stays
+    [InlineData("UNICODE UTF-8", "\\XC3\\\\XBC", "Ã\\XBC")] // the second one is not finished
     public void A_character_can_be_written_with_a_sequence_for_each_byte(string charset, string raw, string text)
     {
         var message = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1||||||{charset}\rPID|1||12345||{raw}^PAT\r");
