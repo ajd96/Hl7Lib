@@ -22,8 +22,10 @@ public sealed class Hl7Field
 
     public IReadOnlyList<Hl7Repetition> Repetitions => _literal is null ? Expand() : [];
 
-    /// <summary>True when the field is empty.</summary>
-    public bool IsEmpty => _literal is null && (_repetitions is null ? _raw!.Length == 0 : _repetitions.TrueForAll(r => r.IsEmpty));
+    /// <summary>True when the field holds nothing, or nothing but delimiters (<c>^^</c>).</summary>
+    public bool IsEmpty => _literal is null && (_repetitions is null
+        ? _raw.AsSpan().IndexOfAnyExcept(Encoding.RepetitionSeparator, Encoding.ComponentSeparator, Encoding.SubComponentSeparator) < 0
+        : _repetitions.TrueForAll(r => r.IsEmpty));
 
     /// <summary>The field as encoded text, including all repetitions and delimiters.</summary>
     public string Raw

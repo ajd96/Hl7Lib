@@ -41,6 +41,22 @@ public sealed class HuntRegressionTests : IDisposable
     // ----- Files never replace each other -----
 
     [Theory]
+    [InlineData("^^")]
+    [InlineData("~")]
+    [InlineData("&")]
+    public void Reading_a_field_does_not_change_whether_it_is_empty(string raw)
+    {
+        var untouched = Hl7Message.Parse($"{Msh}NTE|1||{raw}\r").Segments[1];
+        var read = Hl7Message.Parse($"{Msh}NTE|1||{raw}\r").Segments[1];
+        Assert.NotEmpty(read.Field(3).Repetitions);
+        Assert.True(untouched.Field(3).IsEmpty);
+        untouched.TrimTrailingEmptyFields();
+        read.TrimTrailingEmptyFields();
+        Assert.Equal("NTE|1", untouched.ToString());
+        Assert.Equal("NTE|1", read.ToString());
+    }
+
+    [Theory]
     [InlineData(OverwritePolicy.Rename)]
     [InlineData(OverwritePolicy.Fail)]
     [InlineData(OverwritePolicy.Skip)]

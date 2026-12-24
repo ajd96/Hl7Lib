@@ -60,6 +60,7 @@ public sealed class Hl7Pipeline
         private OrderedAppender? _appender;
         private MessageSpool? _spool;
         private string? _stopReason;
+        private string? _combinedFile; // once it is in place
         private long _processed;
         private long _succeeded;
 
@@ -82,7 +83,7 @@ public sealed class Hl7Pipeline
             catch (Exception ex)
             {
                 // The audit trail always shows how a run ended, even when it ends with an exception.
-                AuditRunCompleted(IsCancellation(ex, ct) ? "Cancelled" : "Failed", null, ex.GetType().Name);
+                AuditRunCompleted(IsCancellation(ex, ct) ? "Cancelled" : "Failed", _combinedFile, ex.GetType().Name);
                 throw;
             }
         }
@@ -188,7 +189,7 @@ public sealed class Hl7Pipeline
             {
                 try
                 {
-                    file = await batch.CompleteAsync(ct).ConfigureAwait(false);
+                    _combinedFile = file = await batch.CompleteAsync(ct).ConfigureAwait(false);
                     if (file is null)
                         outcome = r => r with { Status = Hl7MessageStatus.Skipped, Stage = Hl7ProcessingStage.Output, Error = "A file with the same name already exists." };
                 }
