@@ -12,6 +12,10 @@ namespace Hl7Lib.Output;
 internal static class NativeFiles
 {
     private const int ENOENT = 2, EACCES = 13, EEXIST = 17, ENOTDIR = 20, ELOOP = 40;
+
+    /// <summary>The error code of .NET on Linux when another program has the file open and does not share it (EWOULDBLOCK).</summary>
+    public const int InUse = 11;
+
     private const int CurrentFolder = -100; // AT_FDCWD
     private const int CloseOnExec = 0x80000, NonBlock = 0x800;
 
@@ -42,7 +46,12 @@ internal static class NativeFiles
         try
         {
             // File systems without that kind of rename (NFS) have hard links, which never replace a file either.
-            if (link(from, to) != 0) return Marshal.GetLastPInvokeError() == EEXIST ? false : null;
+            if (link(from, to) != 0)
+            {
+                if (Marshal.GetLastPInvokeError() != EEXIST) return null;
+                // When the server's first answer is lost, the link is asked for again, and is then in its own way.
+                if (Status(source, askServer: true) is not { } file || Status(target, askServer: true) != file) return false;
+            }
             _ = unlink(from);
             return true;
         }
@@ -52,18 +61,62 @@ internal static class NativeFiles
         }
     }
 
-    /// <summary>Makes a rename in this folder survive a power cut. Linux only; does nothing where it is not supported.</summary>
-    public static void FlushFolder(string folder)
+    /// <summary>
+    /// Makes a rename in this folder survive a power cut: until then, only the temporary name may be on the disk. Returns false
+    /// where that is not supported, as on some network shares.
+    /// </summary>
+    public static bool FlushFolder(string folder)
     {
-        if (!OperatingSystem.IsLinux()) return;
+        if (OperatingSystem.IsWindows())
+        {
+            const uint addFile = 2; // the only right that is certain: a file was just added here
+            using var handle = OpenFolder(folder, addFile, ShareAll);
+            return !handle.IsInvalid && FlushFileBuffers(handle);
+        }
+        if (!OperatingSystem.IsLinux()) return false;
         try
         {
             using var handle = new SafeFileHandle(open(Name(folder), CloseOnExec | FolderOnly), ownsHandle: true);
-            if (!handle.IsInvalid) _ = fsync(handle);
+            return !handle.IsInvalid && fsync(handle) == 0;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
-            // Nothing to call.
+            return false; // nothing to call
+        }
+    }
+
+    // ----- Linux: which file is it? -----
+
+    /// <summary>What tells a file from every other file, whatever it is called.</summary>
+    private readonly record struct FileStatus(ulong Number, ulong Device);
+
+    /// <summary>True when the path no longer leads to the open file: it was deleted, or renamed and perhaps replaced. False when that cannot be told.</summary>
+    public static bool IsNoLongerAt(string path, SafeFileHandle file)
+    {
+        if (!OperatingSystem.IsLinux()) return false; // Windows does not allow it while the file is open
+        return Status(string.Empty, file) is { } open && Status(path) is { } now ? now != open : SafeFile.IsGone(path);
+    }
+
+    /// <summary>
+    /// Linux only: a file or, with an empty path, an open file. With <paramref name="askServer"/>, what a network share said a
+    /// moment ago is not used. Null when it cannot tell.
+    /// </summary>
+    private static FileStatus? Status(string path, SafeFileHandle? file = null, bool askServer = false)
+    {
+        const int emptyPath = 0x1000, noFollow = 0x100, forceSync = 0x2000;
+        const uint number = 0x100;
+        byte[] info = new byte[256]; // struct statx, which is the same on every processor
+        int sync = askServer ? forceSync : 0;
+        try
+        {
+            int result = file is null
+                ? statx(CurrentFolder, Name(path), noFollow | sync, number, info)
+                : statx(file, Name(path), emptyPath | sync, number, info);
+            return result != 0 ? null : new(BitConverter.ToUInt64(info, 32), BitConverter.ToUInt64(info, 136));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
         }
     }
 
@@ -165,23 +218,54 @@ internal static class NativeFiles
 
     public static void ThrowIfLink(string path)
     {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Symbolic links are not followed.");
+        if (IsLink(path, File.GetAttributes(path))) throw new IOException("Symbolic links are not followed.");
     }
+
+    /// <summary>
+    /// True for symbolic links and junctions. On Windows, "reparse point" does not always mean a link: files on a volume with
+    /// Data Deduplication and files that OneDrive or Azure File Sync keep in the cloud are marked that way too, and must not be
+    /// passed over as if they were links.
+    /// </summary>
+    public static bool IsLink(string path, FileAttributes attributes)
+    {
+        if ((attributes & FileAttributes.ReparsePoint) == 0) return false;
+        if (!OperatingSystem.IsWindows()) return true;
+        const int attributeTagInfo = 9;
+        const uint standsForAnotherPath = 0x20000000;
+        using var handle = OpenFolder(path, ReadAttributes, ShareAll);
+        // When Windows does not say what it is, treat it as a link.
+        return handle.IsInvalid || !GetFileInformationByHandleEx(handle, attributeTagInfo, out var info, 8) || (info.ReparseTag & standsForAnotherPath) != 0;
+    }
+
+    private const uint ReadAttributes = 0x80, ShareReadWrite = 3, ShareAll = 7;
 
     [SupportedOSPlatform("windows")]
     private static SafeFileHandle HoldFolder(string folder)
     {
-        const uint readAttributes = 0x80, shareReadWrite = 3, openExisting = 3, backupSemantics = 0x02000000, openLink = 0x00200000;
-        string name = Path.GetFullPath(folder);
-        // Without this prefix, Windows refuses paths over 260 characters. .NET adds it itself in its own calls.
-        if (!name.StartsWith(@"\\?\", StringComparison.Ordinal) && !name.StartsWith(@"\\.\", StringComparison.Ordinal))
-            name = name.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + name[2..] : @"\\?\" + name;
-        var handle = CreateFileW(name, readAttributes | 1 /* list */, shareReadWrite, 0, openExisting, backupSemantics | openLink, 0);
+        var handle = OpenFolder(folder, ReadAttributes | 1 /* list */, ShareReadWrite);
         if (!handle.IsInvalid) return handle;
         int error = Marshal.GetLastPInvokeError();
         handle.Dispose();
         throw new IOException($"The folder could not be opened: {Marshal.GetPInvokeErrorMessage(error)}");
+    }
+
+    /// <summary>Opens a folder, or a file or link itself rather than what it leads to. The handle is invalid if that fails.</summary>
+    [SupportedOSPlatform("windows")]
+    private static SafeFileHandle OpenFolder(string path, uint access, uint share)
+    {
+        const uint openExisting = 3, backupSemantics = 0x02000000, openLink = 0x00200000;
+        string name = Path.GetFullPath(path);
+        // Without this prefix, Windows refuses paths over 260 characters. .NET adds it itself in its own calls.
+        if (!name.StartsWith(@"\\?\", StringComparison.Ordinal) && !name.StartsWith(@"\\.\", StringComparison.Ordinal))
+            name = name.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + name[2..] : @"\\?\" + name;
+        return CreateFileW(name, access, share, 0, openExisting, backupSemantics | openLink, 0);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AttributeTag
+    {
+        public uint Attributes;
+        public uint ReparseTag;
     }
 
     // ----- Linux: is somebody writing it? -----
@@ -248,6 +332,12 @@ internal static class NativeFiles
     private static extern int fsync(SafeFileHandle fd);
 
     [DllImport("libc", SetLastError = true)]
+    private static extern int statx(int folder, byte[] path, int flags, uint mask, byte[] info);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int statx(SafeFileHandle fd, byte[] path, int flags, uint mask, byte[] info);
+
+    [DllImport("libc", SetLastError = true)]
     private static extern int fcntl(SafeFileHandle fd, int command, int argument);
 
     [DllImport("libc", SetLastError = true)]
@@ -259,5 +349,15 @@ internal static class NativeFiles
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, nint security, uint creation, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlushFileBuffers(SafeFileHandle file);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out AttributeTag info, int size);
 #pragma warning restore SYSLIB1054, IDE1006, CA5392
 }

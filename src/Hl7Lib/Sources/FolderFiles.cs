@@ -1,4 +1,6 @@
+using System.IO.Enumeration;
 using System.Text.RegularExpressions;
+using Hl7Lib.Output;
 
 namespace Hl7Lib.Sources;
 
@@ -17,12 +19,6 @@ internal static partial class FolderFiles
     /// <exception cref="UnauthorizedAccessException">The folder itself cannot be listed.</exception>
     public static IEnumerable<(string Path, string? Error)> List(string root, string pattern, bool recursive, bool followSymbolicLinks)
     {
-        var options = new EnumerationOptions
-        {
-            MatchCasing = MatchCasing.CaseInsensitive, // same behaviour on Windows and Linux
-            IgnoreInaccessible = false,
-            AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (followSymbolicLinks ? 0 : FileAttributes.ReparsePoint),
-        };
         var folders = new Stack<string>([root]);
         // Links can lead back to a folder above them, or several to one folder: read each folder once.
         var seen = followSymbolicLinks ? new HashSet<string>(StringComparer.Ordinal) : null;
@@ -33,8 +29,8 @@ internal static partial class FolderFiles
             string? error = null;
             try
             {
-                files = [.. Directory.EnumerateFiles(folder, pattern, options)];
-                if (recursive) subFolders = [.. Directory.EnumerateDirectories(folder, "*", options)];
+                files = [.. Entries(folder, pattern, isFolder: false, followSymbolicLinks)];
+                if (recursive) subFolders = [.. Entries(folder, "*", isFolder: true, followSymbolicLinks)];
             }
             catch (DirectoryNotFoundException) when (folder != root && HasUnreadableName(folder))
             {
@@ -52,6 +48,32 @@ internal static partial class FolderFiles
             foreach (string file in files) yield return (file, null);
             foreach (string sub in subFolders) folders.Push(sub);
         }
+    }
+
+    /// <summary>
+    /// Like <see cref="Directory.EnumerateFiles(string, string, EnumerationOptions)"/>, which cannot tell a link on Windows from
+    /// a file on a volume with Data Deduplication.
+    /// </summary>
+    private static FileSystemEnumerable<string> Entries(string folder, string pattern, bool isFolder, bool followSymbolicLinks)
+    {
+        if (Path.IsPathRooted(pattern)) throw new ArgumentException("The search pattern cannot be a full path.", nameof(pattern));
+        // As in .NET, a pattern can start with a sub-folder: in\*.hl7.
+        string subFolder = Path.GetDirectoryName(pattern) ?? string.Empty;
+        if (subFolder.Length > 0) (folder, pattern) = (Path.Join(folder, subFolder), pattern[(subFolder.Length + 1)..]);
+        bool skipLinks = !followSymbolicLinks;
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = false,
+            // On Linux this needs no further question to the file system for each file.
+            AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | (skipLinks && OperatingSystem.IsLinux() ? FileAttributes.ReparsePoint : 0),
+        };
+        return new(folder, (ref entry) => entry.ToSpecifiedFullPath(), options)
+        {
+            // Upper and lower case are the same on Linux too.
+            ShouldIncludePredicate = (ref entry) => entry.IsDirectory == isFolder
+                && FileSystemName.MatchesSimpleExpression(pattern, entry.FileName, ignoreCase: true)
+                && !(skipLinks && OperatingSystem.IsWindows() && NativeFiles.IsLink(entry.ToFullPath(), entry.Attributes)),
+        };
     }
 
     /// <summary>Why a file or folder with such a name cannot be used.</summary>

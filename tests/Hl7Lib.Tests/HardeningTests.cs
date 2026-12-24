@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Hl7Lib.Audit;
 using Hl7Lib.Output;
@@ -324,6 +325,18 @@ public sealed class HardeningTests : IDisposable
     }
 
     [Theory]
+    [InlineData("\"\"", true)]      // "delete the value you have" is valid in every field
+    [InlineData("", true)]
+    [InlineData("\"\"x", false)]
+    public void Value_rules_accept_the_delete_marker(string value, bool valid)
+    {
+        string pid = $"PID|1||{value}||||{value}|{value}";
+        Assert.Equal(valid, Valid(r => r.IsDateTime("PID-7"), pid));
+        Assert.Equal(valid, Valid(r => r.AllowedValues("PID-8", "M", "F"), pid));
+        Assert.Equal(valid, Valid(r => r.Matches("PID-3-1", "^[0-9]+$"), pid));
+    }
+
+    [Theory]
     [InlineData("20260101\n")]
     [InlineData("\u0662\u0660\u0662\u0666")]
     public void Dates_must_be_plain_digits(string value) => Assert.False(Hl7DateTime.IsValid(value));
@@ -551,7 +564,7 @@ public sealed class HardeningTests : IDisposable
     public void An_audit_file_that_cannot_be_opened_does_not_lose_events()
     {
         // A folder with the file's name gives the same error as a file owned by another account.
-        Directory.CreateDirectory(Path.Combine(_dir.Path, $"audit-{AnEvent.Timestamp.UtcDateTime:yyyyMMdd}.jsonl"));
+        Directory.CreateDirectory(Path.Combine(_dir.Path, $"audit-{AnEvent.Timestamp.UtcDateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}.jsonl"));
 
         using (var sink = new JsonLinesAuditSink(_dir.Path)) sink.Write(AnEvent);
 

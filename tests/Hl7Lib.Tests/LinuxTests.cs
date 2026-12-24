@@ -292,6 +292,56 @@ public sealed class LinuxTests : IDisposable
         Assert.All(files, f => Assert.Equal(20, File.ReadAllLines(f).Length));
     }
 
+    [Theory]
+    [InlineData("mv \"$1\" \"$1.old\"", 2, 2)]
+    [InlineData("mv \"$1\" \"$1.old\"; echo other > \"$1\"", 2, 3)]
+    [InlineData("rm \"$1\"", 0, 2)]
+    [InlineData("cp \"$1\" \"$1.old\"; truncate -s 0 \"$1\"", 2, 2)]
+    [InlineData("echo other >> \"$1\"", 0, 5)]
+    [InlineData("printf other >> \"$1\"", 0, 5)]
+    public async Task Audit_log_that_is_rotated_while_it_is_open_loses_nothing(string rotate, int before, int after)
+    {
+        string file;
+        using (var sink = new JsonLinesAuditSink(_dir.Sub("audit")))
+        {
+            sink.Write(Event);
+            sink.Write(Event);
+            file = Assert.Single(_dir.Files("audit"));
+            Assert.Equal(0, (await RunAsync("sh", "-c", rotate, "sh", file)).ExitCode);
+            sink.Write(Event);
+            sink.Write(Event);
+        }
+
+        string[] Lines(string path) => File.Exists(path) ? File.ReadAllLines(path) : [];
+        string[] old = Lines(file + ".old"), current = Lines(file);
+        Assert.Equal((before, after), (old.Length, current.Length));
+        Assert.All(old.Concat(current), line => Assert.True(line == "other" || line == Event.ToJson(), line));
+    }
+
+    [Fact]
+    public void Audit_logs_that_are_rotated_under_several_writers_lose_nothing()
+    {
+        const int writers = 6, events = 1500;
+        string folder = _dir.Sub("audit"), old = _dir.Sub("old");
+        var threads = Enumerable.Range(0, writers).Select(w => new Thread(() =>
+        {
+            using var sink = new JsonLinesAuditSink(folder);
+            for (int i = 0; i < events; i++) sink.Write(Event with { ControlId = $"{w}-{i}" });
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        int rotated = 0;
+        while (threads.Exists(t => t.IsAlive))
+        {
+            foreach (string file in Directory.GetFiles(folder)) File.Move(file, Path.Combine(old, $"{rotated++}.jsonl"));
+        }
+
+        Assert.True(rotated > writers);
+        var lines = _dir.Files("audit").Concat(_dir.Files("old")).SelectMany(File.ReadAllLines).ToList();
+        Assert.Equal(writers * events, lines.Count);
+        Assert.Equal(writers * events, lines.Distinct().Count());
+        Assert.All(lines, line => Assert.EndsWith("}", line, StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Lines_added_between_opening_and_locking_an_audit_log_are_kept()
     {
@@ -546,6 +596,47 @@ public sealed class LinuxTests : IDisposable
         Assert.Equal((2, 2), (sent.Results.Count, sent.FailedCount));
         var cleaned = new Hl7RetentionCleaner(new() { Directory = root, MaxAge = TimeSpan.FromDays(1), Recursive = true }).Run(Ct);
         Assert.Equal((0, 2), (cleaned.DeletedCount, cleaned.FailedCount));
+    }
+
+    [Fact]
+    public async Task A_new_file_that_another_program_opens_at_once_is_still_written()
+    {
+        // Linux creates a file first and locks it after that: a program that watches the folder can get in between.
+        string folder = _dir.Sub("watched");
+        using var stop = new CancellationTokenSource();
+        var watchers = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                foreach (string file in Directory.EnumerateFiles(folder))
+                {
+                    try
+                    {
+                        using var held = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
+                    }
+                    catch (IOException)
+                    {
+                        // Gone or in use.
+                    }
+                }
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+        try
+        {
+            for (int i = 0; i < 10_000; i++)
+            {
+                string path = Path.Combine(folder, $"{i}.tmp");
+                using (var file = SafeFile.CreateNew(path, FilePermissions.Default)) file.WriteByte(1);
+                Assert.Equal(1, new FileInfo(path).Length);
+                File.Delete(path);
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await Task.WhenAll(watchers);
+        }
     }
 }
 

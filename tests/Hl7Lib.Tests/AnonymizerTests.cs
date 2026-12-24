@@ -1,3 +1,4 @@
+using System.Globalization;
 using Hl7Lib.Anonymization;
 using Hl7Lib.Output;
 using Hl7Lib.Processing;
@@ -101,13 +102,13 @@ public sealed class AnonymizerTests
 
         int shift = anonymizer.GetDateShiftDays("12345");
         Assert.InRange(Math.Abs(shift), 1, 365);
-        Assert.Equal(new DateOnly(2026, 12, 16).AddDays(shift).ToString("yyyyMMdd") + "080000", m["OBR-7"]);
-        Assert.Equal(new DateOnly(2026, 12, 16).AddDays(shift).ToString("yyyyMMdd") + "090000", m["OBX-14"]);
+        Assert.Equal(new DateOnly(2026, 12, 16).AddDays(shift).ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "080000", m["OBR-7"]);
+        Assert.Equal(new DateOnly(2026, 12, 16).AddDays(shift).ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "090000", m["OBX-14"]);
         Assert.EndsWith("101500", m["MSH-7"]);
     }
 
     private static int DaysMoved(string real, string output) =>
-        DateOnly.ParseExact(output[..8], "yyyyMMdd").DayNumber - DateOnly.ParseExact(real, "yyyyMMdd").DayNumber;
+        DateOnly.ParseExact(output[..8], "yyyyMMdd", CultureInfo.InvariantCulture).DayNumber - DateOnly.ParseExact(real, "yyyyMMdd", CultureInfo.InvariantCulture).DayNumber;
 
     [Fact]
     public void Knowing_when_a_message_was_sent_does_not_reveal_other_dates()
@@ -300,7 +301,7 @@ public sealed class AnonymizerTests
         // Two patients in one message: each one's dates move by their own offset.
         var m = Hl7Message.Parse(anonymizer.Anonymize(
             "MSH|^~\\&|A|B|C|D|2026||ORU^R01|1|P|2.5.1\rPID|1||P1||||19800101\rOBX|1|DT|A||20260101\rPID|2||P2||||19800101\rOBX|1|DT|A||20260101\r"));
-        string Moved(int year, string id) => new DateOnly(year, 1, 1).AddDays(anonymizer.GetDateShiftDays(id)).ToString("yyyyMMdd");
+        string Moved(int year, string id) => new DateOnly(year, 1, 1).AddDays(anonymizer.GetDateShiftDays(id)).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
         Assert.NotEqual(m["PID[1]-7"], m["PID[2]-7"]);
         Assert.Equal([Moved(2026, "P1"), Moved(2026, "P2")], [m["OBX[1]-5"], m["OBX[2]-5"]]);
     }

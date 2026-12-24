@@ -29,11 +29,23 @@ public sealed class Hl7FileWriteOptions
     /// <summary>Default: <see cref="OverwritePolicy.Rename"/>, so existing files are never replaced.</summary>
     public OverwritePolicy OverwritePolicy { get; set; } = OverwritePolicy.Rename;
 
-    /// <summary>Segment terminator. The HL7 standard uses a carriage return; some tools expect <c>"\r\n"</c>.</summary>
-    public string SegmentTerminator { get; set; } = Hl7Parser.SegmentTerminator;
+    /// <summary>Segment terminator: line breaks. The HL7 standard uses a carriage return; some tools expect <c>"\r\n"</c>.</summary>
+    /// <exception cref="ArgumentException">It is empty or has other characters: every segment would become part of the first.</exception>
+    public string SegmentTerminator
+    {
+        get;
+        set => field = !string.IsNullOrEmpty(value) && value.AsSpan().IndexOfAnyExcept('\r', '\n') < 0
+            ? value : throw new ArgumentException("The segment terminator must be one or more line breaks.", nameof(value));
+    } = Hl7Parser.SegmentTerminator;
 
     /// <summary>Text written between messages in a multi-message file without batch headers. Default: nothing.</summary>
-    public string MessageSeparator { get; set; } = string.Empty;
+    /// <exception cref="ArgumentException">It does not end in a line break: the next message would become part of the one before it.</exception>
+    public string MessageSeparator
+    {
+        get;
+        set => field = value is "" or [.., '\r' or '\n' or Hl7Parser.MllpStart]
+            ? value : throw new ArgumentException("The message separator must end in a line break.", nameof(value));
+    } = string.Empty;
 
     /// <summary>Linux permissions for new files and folders. Default: 0640 files, 0750 folders.</summary>
     public FilePermissions Permissions { get; set; } = FilePermissions.Default;
@@ -109,7 +121,7 @@ public sealed class FileNamingStrategy
     public static FileNamingStrategy ByControlId { get; } = new((m, item, i) =>
         m.ControlId is { Length: > 0 } id ? id : SourceName(item, i));
 
-    /// <summary>The input file's name (or source ID), e.g. <c>adt_001</c>, or <c>batch_2</c> for the 2nd message of <c>batch.hl7</c>.</summary>
+    /// <summary>The input file's name (or source ID, such as a database key), e.g. <c>adt_001</c>, or <c>batch_2</c> for the 2nd message of <c>batch.hl7</c>.</summary>
     public static FileNamingStrategy BySourceName { get; } = new((_, item, i) => SourceName(item, i));
 
     /// <summary>Message type, local timestamp and position, e.g. <c>ADT_A01_20261217_142501123_000042</c>.</summary>
@@ -127,12 +139,18 @@ public sealed class FileNamingStrategy
 
     private static string SourceName(Hl7SourceItem item, long index)
     {
-        string id = item.Id;
-        int hash = id.LastIndexOf('#');
-        string part = hash >= 0 ? id[(hash + 1)..] : string.Empty;
-        string baseName = Path.GetFileNameWithoutExtension(hash >= 0 ? id[..hash] : id);
-        if (string.IsNullOrEmpty(baseName)) baseName = $"message_{index + 1:D6}";
-        return part.Length > 0 ? $"{baseName}_{part}" : baseName;
+        // The number of a message, as in batch.hl7#2. The rest of the name can hold a # too.
+        string name = item.Id, part = string.Empty;
+        string? file = Path.GetFileName(item.SourcePath);
+        int hash = name.LastIndexOf('#');
+        if (hash >= 0 && name != file && name.AsSpan(hash + 1).IndexOfAnyExceptInRange('0', '9') < 0)
+            (name, part) = (name[..hash], name[(hash + 1)..]);
+
+        // Only a file name has an extension: without this check, the database keys 10.1 and 10.2 would both become 10.
+        if (name == file) name = Path.GetFileNameWithoutExtension(name);
+        else if (name.EndsWith(".hl7", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
+        if (name.Length == 0) name = $"message_{index + 1:D6}";
+        return part.Length > 0 ? $"{name}_{part}" : name;
     }
 
     private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)

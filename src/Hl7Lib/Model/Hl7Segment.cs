@@ -99,10 +99,13 @@ public sealed class Hl7Segment
         foreach (var range in raw.AsSpan().SplitAny([e.RepetitionSeparator, e.ComponentSeparator, e.SubComponentSeparator]))
         {
             var part = raw.AsSpan()[range].Trim();
-            if (part.Length > 0 && !part.SequenceEqual("\"\"")) return true;
+            if (part.Length > 0 && !IsDeleteMarker(part)) return true;
         }
         return false;
     }
+
+    /// <summary>True for <c>""</c>, which tells the receiver to delete the value it has.</summary>
+    internal static bool IsDeleteMarker(ReadOnlySpan<char> raw) => raw.Trim().SequenceEqual("\"\"");
 
     /// <summary>
     /// Sets a field or one of its parts to plain text; delimiters and line breaks in the text are escaped.

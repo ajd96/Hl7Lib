@@ -48,6 +48,20 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.SkipWhen(ConnectionString is null, "Set HL7LIB_SQL_CONNECTION to run SQL Server integration tests.");
 
     [Fact]
+    public void Settings_that_can_never_work_are_refused_at_the_start()
+    {
+        Action<SqlWriteBackOptions>[] mistakes = [o => o.CommandTimeoutSeconds = -1, o => o.StatusText = null!, o => o.ConnectionString = "Server=db;Sever=db", o => o.Command = " "];
+        Assert.All(mistakes, mistake =>
+        {
+            var options = new SqlWriteBackOptions { ConnectionString = "Server=db", Command = "UPDATE t SET s = @status WHERE id = @id" };
+            _ = new SqlServerWriteBack(options);
+            mistake(options);
+            Assert.ThrowsAny<ArgumentException>(() => new SqlServerWriteBack(options));
+        });
+        Assert.ThrowsAny<ArgumentException>(() => new SqlServerSource(new() { ConnectionString = "Server=db", Query = "SELECT 1", CommandTimeoutSeconds = -1 }));
+    }
+
+    [Fact]
     public async Task Reads_rows_processes_them_in_parallel_and_writes_back()
     {
         RequireDatabase();
@@ -104,6 +118,25 @@ public sealed class SqlServerTests : IAsyncLifetime
 
         Assert.Null(Assert.Single(result.Messages).HandlerError);
         Assert.Equal("Processed", await ScalarAsync($"SELECT Status FROM {_table}"));
+    }
+
+    [Fact]
+    public async Task Decimal_keys_longer_than_those_of_dotnet_find_their_row_again()
+    {
+        RequireDatabase();
+        await ExecuteAsync($"ALTER TABLE {_table} ADD LongKey decimal(38, 10) NULL");
+        await InsertAsync(Adt(1));
+        await InsertAsync(Adt(2));
+        await ExecuteAsync($"UPDATE {_table} SET LongKey = CASE MessageText WHEN @first THEN 1234567890123456789012345678.0000000001 ELSE -1234567890123456789012345678.0000000001 END", ("@first", Adt(1)));
+        var options = new Hl7ProcessingOptions();
+        options.ResultHandlers.Add(new SqlServerWriteBack(new() { ConnectionString = ConnectionString!, Command = $"UPDATE {_table} SET Status = @status WHERE LongKey = CONVERT(decimal(38, 10), @id)" }));
+
+        var result = await new Hl7Pipeline(options).RunAsync(
+            Hl7Source.FromSqlServer(new() { ConnectionString = ConnectionString!, Query = $"SELECT LongKey, MessageText FROM {_table} ORDER BY MessageId", IdColumn = "LongKey", ReadAllRowsFirst = true }), Ct);
+
+        Assert.Equal(["1234567890123456789012345678.0000000001", "-1234567890123456789012345678.0000000001"], result.Messages.Select(m => m.SourceId));
+        Assert.Equal(0, result.HandlerErrorCount);
+        Assert.Equal("2", (await QueryAsync($"SELECT Status, COUNT(*) FROM {_table} GROUP BY Status"))["Processed"]);
     }
 
     [Fact]

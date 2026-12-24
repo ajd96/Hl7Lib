@@ -28,11 +28,14 @@ public static class Hl7FileWriter
         ArgumentNullException.ThrowIfNull(messages);
         options ??= new();
         string full = Path.GetFullPath(path);
-        await using var writer = new BatchFileWriter(full, options, envelope);
-        await writer.StartAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var m in messages)
-            await writer.AppendAsync(m.ToString(options.SegmentTerminator), cancellationToken).ConfigureAwait(false);
-        return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+        var writer = new BatchFileWriter(full, options, envelope);
+        await using (writer.ConfigureAwait(false))
+        {
+            await writer.StartAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var m in messages)
+                await writer.AppendAsync(m.ToString(options.SegmentTerminator), cancellationToken).ConfigureAwait(false);
+            return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 }
 
@@ -96,7 +99,7 @@ internal sealed class BatchFileWriter : IAsyncDisposable
         if (_options.OverwritePolicy == OverwritePolicy.Fail && File.Exists(_finalPath))
             throw new IOException($"The file '{Path.GetFileName(_finalPath)}' already exists.");
 
-        _stream = new FileStream(_tempPath, SafeFile.NewFileOptions(_options.Permissions));
+        _stream = SafeFile.CreateNew(_tempPath, _options.Permissions);
 
         if (_envelope is not null)
         {

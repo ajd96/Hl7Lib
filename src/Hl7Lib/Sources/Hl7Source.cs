@@ -24,7 +24,7 @@ public sealed record Hl7SourceItem(string Id, string? RawText, Hl7Message? Messa
         : string.Concat(text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' ? '_' : c));
 
     /// <summary>For logs: leaves out the message, which holds patient data.</summary>
-    public override string ToString() => $"Hl7SourceItem {{ Id = {OneLine(Id)}, SourcePath = {OneLine(SourcePath)}, ReadError = {ReadError} }}";
+    public override string ToString() => OneLine($"Hl7SourceItem {{ Id = {Id}, SourcePath = {SourcePath}, ReadError = {ReadError} }}")!;
 }
 
 /// <summary>Somewhere messages come from: memory, a stream, a folder, a database...</summary>

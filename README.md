@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 592 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 668 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -82,8 +82,9 @@ of materials) per package to `artifacts/sbom/`. It runs locally.
 
 To test on Windows without a Windows computer, start the **Windows tests** workflow by hand from the repository's
 Actions tab. It runs the release check on Windows Server 2025 and 2022 and on Windows 11 (ARM), with SQL Server LocalDB
-and a test share. The **Linux ARM tests** workflow does the same on Linux ARM, with other distributions too. Both use
-GitHub's standard machines (free while the repository is public). Nothing else runs on GitHub.
+and a test share, and on the servers with deduplicated files. The **Linux ARM tests** workflow does the same on Linux
+ARM, with other distributions too. Both use GitHub's standard machines (free while the repository is public). Nothing
+else runs on GitHub.
 
 To test on other Linux distributions, in containers (needs Docker):
 
@@ -186,6 +187,7 @@ ValidationResult result = rules.Validate(msg);
 - A path that names a segment number (`OBX[1]-11`) checks that one only; `OBX-11` checks them all.
 - If you set a custom `Validation.Validator` as well as a `RuleSet`, both run.
 - `RequireField` needs real content: `^^^`, spaces and the HL7 delete marker `""` count as missing, and so does a message without the segment. For optional segments, use `RequireField("OBX-11", onlyIfSegmentPresent: true)`.
+- The other field rules check a value only where there is one: an empty field and the delete marker `""` pass them. Add `RequireField` if there must be a value.
 - A path that names a component but no repetition (`PID-3-1`) checks every repetition. `RequireField` is satisfied if one of them has a value.
 
 Each issue has a severity, a location (e.g. `OBX[2]-11`) and a rule code. Issue text never includes field values, so reports and logs don't expose patient data.
@@ -214,7 +216,7 @@ ISO 8859-1 to 8859-9 and 8859-15, GB 18030, Big5, KS X 1001 and Windows-1252. Wi
 - Conversions are strict. Text that doesn't fit is reported as a failed message; characters are never replaced with `?` or `�`, which would corrupt names.
 - Japanese text using ISO 2022 escape sequences (`ISO IR87`) is reported as failed unless you pass the encoding, e.g. `iso-2022-jp`, for reading and as `TextEncoding` for writing. A message holding such sequences fails to write without `TextEncoding`, because the file could not be read back. An ESC character in a value you set is written as `\X1B\`, and reads back like that.
 - If a sender uses Latin-1 but leaves MSH-18 empty, pass the encoding: `Hl7Source.FromFolder(path, encoding: Encoding.Latin1)`.
-- To convert messages, set MSH-18 in your change, e.g. `msg["MSH-18"] = "UNICODE UTF-8"`. Output follows it.
+- To convert messages, set MSH-18 in your change, e.g. `msg["MSH-18"] = "UNICODE UTF-8"`. Output follows it, also for characters that the message writes as bytes (`\XFC\`).
 
 ## Processing many messages (the pipeline)
 
@@ -250,7 +252,7 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 
 **Input sources:**
 - From memory: `FromString`, `FromStrings`, `FromMessages` (already-parsed messages, modified in place), `FromAsyncStrings`, `FromStream`.
-- From disk: `FromFile`, `FromFolder`. Folder sources skip hidden files and symbolic links (pass `followSymbolicLinks: true` to follow links).
+- From disk: `FromFile`, `FromFolder`. Folder sources skip hidden files and symbolic links (pass `followSymbolicLinks: true` to follow links). Files that Windows stores in a special way (Data Deduplication, OneDrive, Azure File Sync) are read like any other.
 - Inputs larger than 100 MB (`Hl7Source.DefaultMaxInputBytes`, adjustable per source) and unreadable files are reported as failed items rather than read, and the run carries on.
 - Each input can hold up to 250,000 messages, and each message up to 99,999 segments and 1 million delimiters.
 - A message that can't be read (an invalid byte for its character set, or stray lines outside any message) fails on its own; the other messages in the same file are still processed. `Hl7FileReader` is stricter: it throws if any part of the file can't be read.
@@ -263,7 +265,7 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 
 **Output modes:**
 - `FilePerMessage`: one `.hl7` file for each message.
-- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind. Messages are reported (results, handlers such as SQL write-back, audit) only once the file is complete and transferred; if that fails, they are all reported as failed. With result handlers and `RetainMessages = false`, processed messages wait in a private temporary file beside the output, not in memory.
+- `SingleFile`: one combined file, optionally wrapped in FHS/BHS batch segments. Messages are written in input order even in parallel runs. If a run stops early, no partial file is left behind, and a run without a good message writes no file, unless you use the envelope. Messages are reported (results, handlers such as SQL write-back, audit) only once the file is complete and transferred; if that fails, they are all reported as failed. With result handlers and `RetainMessages = false`, processed messages wait in a private temporary file beside the output, not in memory.
 - `None`: no files are written. Processed messages come back in `result.SucceededMessages`.
 
 **Results:**
@@ -298,6 +300,8 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
 **What it supports:**
 - Local folders, Windows UNC shares (`\\server\share\...`), and shares mounted on Linux (`/mnt/...`).
 - Each copy is written as a `.tmp` file and renamed when complete. In-progress `.tmp` files are ignored as sources.
+- A file is reported as delivered only when it, and its name, are on the disk, so a power cut right after that does not undo it. A network share or disk that keeps writes in its own memory can still lose them.
+- If a share renames or deletes a file but its answer gets lost, the library checks what happened instead of delivering the file twice.
 - Sub-folders are recreated at the destination. A destination inside the source folder is left out of what is sent.
 - Files that are still being written: as for folder sources above, with `MinFileAge`. This matters most with `Move`.
 - A sub-folder that can't be read is reported as failed. `AllSucceeded` is false if anything failed or was skipped.
@@ -346,6 +350,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 - Rows are streamed one at a time, so large tables don't fill memory.
 - Queries take parameters only; never build the SQL text from user input.
 - Line endings stored in the database (often `\n` or `\r\n`) are converted to `\r`.
+- Store messages in `nvarchar` columns, or `varbinary`. In a `varchar` column without a UTF-8 collation, SQL Server replaces characters that the column can't hold (`Ż` becomes `Z` or `?`) without an error.
 
 - Two workers running the same `SELECT` will process the same rows. If that can happen, claim rows as you read them:
 
@@ -421,6 +426,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source);
 
 - Each file has one writer, also on a mounted network share. If several processes share the folder, the others write `audit-20261217_2.jsonl`, `_3` and so on, and so does an account that may not write to the first one's file. Collect `audit-*.jsonl`.
 - To read a log while it is being written: on Windows, open it with `FileShare.ReadWrite`. On Linux, use tools such as `tail` or a log shipper; .NET programs there can't open it until the writer closes it.
+- Log rotation is safe: on Linux a log that is moved, deleted or emptied while in use is started again; Windows does not allow that until the writer closes it.
 - Every run ends with `RunCompleted`, with the outcome `Completed`, `Stopped`, `Cancelled` or `Failed`.
 - A failing sink never stops processing. Check `AuditFailures` and alert on it.
 - To send events to your logging system instead, use `new CallbackAuditSink(e => logger.LogInformation("{Audit}", e.ToJson()))`.
@@ -516,11 +522,13 @@ A security review covered dependencies, the .NET runtime patch level, Microsoft'
 | SQL injection | Queries and updates take parameters only |
 | Patient data readable by other local accounts | New files `0640`, folders `0750` on Linux |
 | Half-written or swapped files | Exclusive creation, temp file, then a rename that the operating system refuses if the name is taken, also when two programs write at the same moment. Exception: a few Linux file systems and shares that offer neither such a rename nor hard links |
-| Losing the only copy of a file | Move deletes a source only after every destination has received it; success is reported only when the file is in place |
+| Losing the only copy of a file | Move deletes a source only after every destination has received it; success is reported only when the file is in place and written to the disk |
+| Two patients' messages read as one | A message starts at each `MSH` after an MLLP framing character, also when its sender leaves out the line break between messages |
 | Corrupted names from the wrong character set | Strict conversion using MSH-18; text that does not fit fails the message |
 | A bad message, a buggy rule or a slow pattern stopping a whole batch | Each is reported as a failed message; a pattern rule gets 1 second per message, and patterns run on .NET's linear-time engine where it supports them |
 | Memory exhaustion | 100 MB input limit; limits on messages, segments and delimiters; values are read without splitting the whole message; at most 25 problems (and the first of each kind) are listed per message; single-file runs stay within a small window of the oldest unfinished message |
 | Files pulled in through planted symbolic links | Links skipped in folder sources and folder transfers by default, and not followed even if a folder is swapped for one meanwhile, also when the retention clean-up deletes; named pipes and devices are refused |
+| False lines in logs through line breaks in file names | `ToString()` of results, source items and stop reasons is always one line; audit events are JSON |
 | Patient data in error text | Library messages never include field values; exception text from your code is kept out of `Error` and `@error`; `ToString()` of a result or source item leaves the message out |
 | Repeated message IDs overwriting each other | Within a run, a repeated file name gets a random suffix, whatever the overwrite policy |
 | Control characters from `\Xhh\` escapes (NUL, ESC...) | Left encoded; only CR, LF, tab and the two MLLP framing characters are decoded |

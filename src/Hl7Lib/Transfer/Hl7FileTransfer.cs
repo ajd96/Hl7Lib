@@ -171,8 +171,11 @@ public sealed class Hl7FileTransfer
                 // Opening it again fails if a program has opened it for writing since.
                 await Sources.SafeRead.Open(file, sourceRoot).DisposeAsync().ConfigureAwait(false);
                 // A folder on the way may have been swapped for a link since the copy: never delete through it.
-                if (sourceRoot is null) File.Delete(file);
-                else NativeFiles.DeleteBeneath(sourceRoot, file);
+                SafeFile.Delete(file, () =>
+                {
+                    if (sourceRoot is null) File.Delete(file);
+                    else NativeFiles.DeleteBeneath(sourceRoot, file);
+                });
                 audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Deleted", File = file });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -269,8 +272,6 @@ public sealed class FileSystemDestination : ITransferDestination
                 {
                     return new(sourceFile, Name, TransferStatus.Failed, target, attempts, "A file with the same name already exists.");
                 }
-                // The source is about to be deleted, so the new name must survive a power cut.
-                if (final is not null && _options.Mode == TransferMode.Move) NativeFiles.FlushFolder(dir);
                 return final is null
                     ? new(sourceFile, Name, TransferStatus.Skipped, target, attempts, "A file with the same name already exists.")
                     : new(sourceFile, Name, TransferStatus.Succeeded, final, attempts, Sha256: hash);
@@ -329,7 +330,7 @@ public sealed class FileSystemDestination : ITransferDestination
         var input = Sources.SafeRead.Open(source, sourceRoot);
         await using (input.ConfigureAwait(false))
         {
-            var output = new FileStream(temp, SafeFile.NewFileOptions(permissions, BufferSize));
+            var output = SafeFile.CreateNew(temp, permissions, BufferSize);
             await using (output.ConfigureAwait(false))
             {
                 byte[] buffer = new byte[BufferSize];

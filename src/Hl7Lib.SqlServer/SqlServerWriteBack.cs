@@ -65,6 +65,10 @@ public sealed partial class SqlServerWriteBack : IHl7ResultHandler
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ConnectionString);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Command);
+        // Found now rather than after the first files have been written and sent.
+        ArgumentOutOfRangeException.ThrowIfNegative(options.CommandTimeoutSeconds);
+        ArgumentNullException.ThrowIfNull(options.StatusText);
+        _ = new SqlConnectionStringBuilder(options.ConnectionString);
         _options = options;
         _usedParameters = ParameterRegex().Matches(options.Command).Select(m => m.Groups[1].Value)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -95,7 +99,7 @@ public sealed partial class SqlServerWriteBack : IHl7ResultHandler
 
                 int rows = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 if (rows == 0 && _options.RequireRowChange)
-                    throw new InvalidOperationException($"The write-back for '{result.SourceId}' changed no rows. Check the WHERE clause.");
+                    throw new InvalidOperationException($"The write-back for '{Hl7SourceItem.OneLine(result.SourceId)}' changed no rows. Check the WHERE clause.");
             }
         }
     }

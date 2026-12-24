@@ -58,19 +58,16 @@ public static class Hl7Charset
         // character in any supported character set, so finding lines before decoding is safe.
         var text = new StringBuilder(bytes.Length);
         string charset = string.Empty;
-        int chunkStart = 0, lineStart = 0;
-        while (lineStart < bytes.Length)
+        int chunkStart = 0;
+        for (int lineStart = 0, used; lineStart < bytes.Length; lineStart += used)
         {
-            int length = bytes[lineStart..].IndexOfAny((byte)'\r', (byte)'\n');
-            var line = length < 0 ? bytes[lineStart..] : bytes.Slice(lineStart, length);
-            var header = line.TrimStart((byte)Hl7Parser.MllpStart);
-            if (header.StartsWith("MSH"u8))
+            var line = Hl7Parser.FirstLine(bytes[lineStart..], out used);
+            if (line.StartsWith("MSH"u8))
             {
                 text.Append(DecodeChunk(bytes[chunkStart..lineStart], charset));
                 chunkStart = lineStart;
-                charset = DeclaredIn(header);
+                charset = DeclaredIn(line);
             }
-            lineStart += line.Length + 1;
         }
         return text.Append(DecodeChunk(bytes[chunkStart..], charset)).ToString();
     }
@@ -103,25 +100,22 @@ public static class Hl7Charset
         var pieces = new List<(string? Text, string? Error)>();
         var good = new StringBuilder();
         string charset = string.Empty;
-        int chunkStart = 0, lineStart = 0, count = 0;
-        while (lineStart < bytes.Length)
+        int chunkStart = 0, count = 0;
+        for (int lineStart = 0, used; lineStart < bytes.Length; lineStart += used)
         {
-            int length = bytes[lineStart..].IndexOfAny((byte)'\r', (byte)'\n');
-            var line = length < 0 ? bytes[lineStart..] : bytes.Slice(lineStart, length);
-            var header = line.TrimStart((byte)Hl7Parser.MllpStart);
-            bool message = header.StartsWith("MSH"u8);
+            var line = Hl7Parser.FirstLine(bytes[lineStart..], out used);
+            bool message = line.StartsWith("MSH"u8);
             // Batch segments are pieces of their own, so a bad one does not take the message before it with it.
-            if (message || header.StartsWith("FHS"u8) || header.StartsWith("BHS"u8) || header.StartsWith("BTS"u8) || header.StartsWith("FTS"u8))
+            if (message || line.StartsWith("FHS"u8) || line.StartsWith("BHS"u8) || line.StartsWith("BTS"u8) || line.StartsWith("FTS"u8))
             {
                 if (!AddChunk(bytes[chunkStart..lineStart])) return [(null, wholeError)];
                 chunkStart = lineStart;
                 if (message)
                 {
-                    charset = DeclaredIn(header);
+                    charset = DeclaredIn(line);
                     count++;
                 }
             }
-            lineStart += line.Length + 1;
         }
         if (!AddChunk(bytes[chunkStart..])) return [(null, wholeError)];
         if (good.Length > 0) pieces.Add((good.ToString(), null));
