@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install .NET 11
         if: matrix.os == 'windows-11-arm'
@@ -72,8 +73,20 @@ jobs:
       - name: Measure
         run: |
           $t = $env:RUNNER_TEMP
+          git worktree add "$t\sec" 21e70b2
+          foreach ($v in @(@('sec', "$t\sec"), @('new', "$PWD"))) { dotnet build -c Release "$($v[1])\tests\Hl7Lib.Tests" -o "$t\tests-$($v[0])" | Select-Object -Last 3 }
           dotnet build -c Release src\Hl7Lib\Hl7Lib.csproj | Select-Object -Last 3
           $p = New-Item -ItemType Directory "$t\src-net"
           Copy-Item temp-speed\Net.txt "$p\Program.cs"; Copy-Item temp-speed\speed.xml "$p\speed.csproj"
           dotnet build -c Release "$p\speed.csproj" "-p:Lib=$PWD" -o "$t\net" | Select-Object -Last 3
-          dotnet "$t\net\speed.dll"
+          $names = 'A_second_account_on_the_same_server_gets_a_clear_error', 'Copies_to_the_share_as_the_given_account', 'A_wrong_password_fails_once_and_is_not_repeated_in_the_error', 'Moves_from_the_share_and_back_while_connected'
+          $only = $names | ForEach-Object { '-method'; "Hl7Lib.Tests.WindowsShareTests.$_" }
+          $end = (Get-Date).AddMinutes(9)
+          while ((Get-Date) -lt $end) {
+            foreach ($v in 'sec', 'new') {
+              $out = dotnet "$t\tests-$v\Hl7Lib.Tests.dll" @only -noColor 2>&1 | Out-String
+              $sum = ($out | Select-String 'Total: \d+, Errors: \d+, Failed: \d+').Matches[0].Value
+              "SPEED tests $v $sum" + $(if ($sum -notmatch 'Failed: 0') { ' ' + (($out -split "`n" | Select-String 'FAIL|1219|Error|Exception' | Select-Object -First 4) -join ' | ') })
+            }
+            dotnet "$t\net\speed.dll"
+          }
