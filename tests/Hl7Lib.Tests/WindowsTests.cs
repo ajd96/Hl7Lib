@@ -500,6 +500,19 @@ public sealed class WindowsShareTests : IDisposable
     }
 
     [Fact]
+    public async Task A_folder_is_sent_to_the_share_as_the_given_account()
+    {
+        // Windows allows one account per server name: if the library looked at the share before it signs in, that would be as the
+        // account running the tests, and signing in would fail. No other test uses this name.
+        MakeFile();
+        var destination = new TransferDestination($@"{ShareOn("127.0.0.2")}\{_name}", User());
+        var report = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(_dir.Sub("in"), [destination], cancellationToken: Ct);
+
+        Assert.True(report.AllSucceeded, report.Results[0].Error);
+        Assert.Equal(TestData.AdtA01, await File.ReadAllTextAsync(Path.Combine(Folder, _name, "a.hl7"), Ct));
+    }
+
+    [Fact]
     public async Task Moves_from_the_share_and_back_while_connected()
     {
         string local = Path.Combine(Directory.CreateDirectory(Path.Combine(Folder, _name)).FullName, "a.hl7");
