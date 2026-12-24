@@ -90,6 +90,9 @@ internal static class NativeFiles
     /// <summary>What tells a file from every other file, whatever it is called.</summary>
     private readonly record struct FileStatus(ulong Number, ulong Device);
 
+    /// <summary>Linux only: something that is equal for two paths only if they lead to the same file. Null when that cannot be told.</summary>
+    public static object? Identity(string path, bool askServer = false) => OperatingSystem.IsLinux() ? Status(path, askServer: askServer) : null;
+
     /// <summary>True when the path no longer leads to the open file: it was deleted, or renamed and perhaps replaced. False when that cannot be told.</summary>
     public static bool IsNoLongerAt(string path, SafeFileHandle file)
     {

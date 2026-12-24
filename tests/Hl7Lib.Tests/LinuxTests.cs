@@ -805,6 +805,33 @@ public sealed class LinuxShareTests : IDisposable
     }
 
     [Fact]
+    public async Task A_rename_on_the_share_counts_as_done_when_only_the_answer_got_lost()
+    {
+        Directory.CreateDirectory(OnShare);
+        for (int i = 0; i < 5; i++)
+        {
+            string temp = Path.Combine(OnShare, $"{i}.hl7.12345678.tmp"), target = Path.Combine(OnShare, $"{i}.hl7");
+            await using (var file = SafeFile.CreateNew(temp, null))
+            {
+                await file.WriteAsync("content"u8.ToArray(), Ct);
+                file.Flush(flushToDisk: true);
+            }
+            Assert.True(SafeFile.Confirm(temp, target, () =>
+            {
+                File.Move(temp, target);
+                throw new IOException("The network name is no longer available.");
+            }));
+
+            await File.WriteAllTextAsync(temp, "another", Ct); // as long as the first
+            Assert.Throws<IOException>(() => SafeFile.Confirm(temp, target, () =>
+            {
+                File.Delete(temp);
+                throw new IOException("The network name is no longer available.");
+            }));
+        }
+    }
+
+    [Fact]
     public async Task A_disk_that_changes_while_it_is_listed_gives_each_file_once()
     {
         Directory.CreateDirectory(OnShare);

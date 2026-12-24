@@ -238,6 +238,7 @@ internal static class SafeFile
     {
         var file = new FileInfo(temp);
         var (exists, length, written) = file.Exists ? (true, file.Length, file.LastWriteTimeUtc) : default;
+        object? identity = NativeFiles.Identity(temp);
         try
         {
             return rename() || IsDone();
@@ -247,9 +248,10 @@ internal static class SafeFile
             return true;
         }
 
-        // The target could also be an older file, but a rename keeps the size and date.
-        bool IsDone() => exists && IsGone(temp)
-            && new FileInfo(target) is { Exists: true } now && now.Length == length && now.LastWriteTimeUtc == written;
+        // The target could also be an older file, but a rename keeps the size, and the date or the file's number. (On an SMB share,
+        // Linux gives a new file a date of its own, and the server's date later.)
+        bool IsDone() => exists && IsGone(temp) && new FileInfo(target) is { Exists: true } now && now.Length == length
+            && (now.LastWriteTimeUtc == written || (identity is not null && identity.Equals(NativeFiles.Identity(target, askServer: true))));
     }
 
     /// <summary>Deletes a file. An error does not count when the file is gone: on a network share only the answer can get lost.</summary>
