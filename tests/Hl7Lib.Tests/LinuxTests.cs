@@ -136,6 +136,35 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task Half_a_message_is_never_read_or_sent_when_the_file_is_written_again()
+    {
+        // The sender starts when the file has just been opened here, when nobody was writing it.
+        string first = "MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1\r", rest = "PID|1||12345\rZZZ|END\r", path = Write("in", "a.hl7", first + rest);
+        using var sender = Process.Start(new ProcessStartInfo("sh", ["-c", "while :; do { printf %s \"$2\"; sleep 0.001; printf %s \"$3\"; } > \"$1\"; sleep 0.001; done", "sh", path, first, rest]))!;
+        try
+        {
+            var read = new List<string>();
+            var transfer = new Hl7FileTransfer(new() { OverwritePolicy = OverwritePolicy.Overwrite, RetryCount = 8, RetryDelay = TimeSpan.FromMilliseconds(1) });
+            for (var time = Stopwatch.StartNew(); time.Elapsed.TotalSeconds < 3;)
+            {
+                var run = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in")), Ct);
+                // The error of a file that is always in use is fine, and the content of half a file is not.
+                Assert.All(run.Messages, m => Assert.True(m.Succeeded || m.Error!.StartsWith("The file could not be read", StringComparison.Ordinal), m.Error));
+                read.AddRange(run.SucceededMessages.Select(m => m.ToString()));
+                var sent = await transfer.TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+                if (sent.AllSucceeded) read.Add(await File.ReadAllTextAsync(Path.Combine(_dir.Sub("out"), "a.hl7"), Ct));
+            }
+            Assert.NotEmpty(read);
+            Assert.All(read, text => Assert.Equal(first + rest, text));
+        }
+        finally
+        {
+            sender.Kill(entireProcessTree: true);
+            await sender.WaitForExitAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task Files_in_a_folder_that_only_lists_names_fail_alone()
     {
         Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may read every folder.");

@@ -147,13 +147,9 @@ public static class Hl7Source
         string? readError = null;
         try
         {
-            var stream = SafeRead.Open(path, root);
-            await using (stream.ConfigureAwait(false))
-            {
-                byte[]? bytes = stream.Length > maxBytes ? null : await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
-                if (bytes is null) readError = $"The file is larger than the {maxBytes:N0}-byte limit.";
-                else parts = DecodeAndSplit(bytes, encoding);
-            }
+            byte[]? bytes = await SafeRead.ReadFileAsync(path, root, maxBytes, ct).ConfigureAwait(false);
+            if (bytes is null) readError = $"The file is larger than the {maxBytes:N0}-byte limit.";
+            else parts = DecodeAndSplit(bytes, encoding);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

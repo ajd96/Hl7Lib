@@ -348,11 +348,10 @@ public sealed class FileSystemDestination : ITransferDestination
     private static async Task<(string Hash, (long Length, DateTime Date) Copied)> CopyWithHashAsync(string source, string? sourceRoot, string temp, FilePermissions permissions, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var input = Sources.SafeRead.Open(source, sourceRoot);
-        (long Length, DateTime Date) copied;
+        var input = Sources.SafeRead.Open(source, sourceRoot, out var date);
+        (long Length, DateTime Date) copied = (0, date);
         await using (input.ConfigureAwait(false))
         {
-            copied = (0, Hl7FileTransfer.Fingerprint(input).Date);
             var output = SafeFile.CreateNew(temp, permissions, BufferSize);
             await using (output.ConfigureAwait(false))
             {
@@ -364,6 +363,7 @@ public sealed class FileSystemDestination : ITransferDestination
                     hash.AppendData(buffer, 0, read);
                     await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                 }
+                if (Sources.SafeRead.HasChanged(input, copied.Length, copied.Date)) throw new IOException("The file was changed while it was being copied.");
                 await output.FlushAsync(ct).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
             }
