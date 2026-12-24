@@ -1175,6 +1175,7 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("BTS|mmol/L|3.5||||F")]
     [InlineData("FTS|||F")]
     [InlineData("BHS|||F")]
+    [InlineData("BHS|x^2")]
     public async Task A_line_of_text_that_starts_like_a_batch_never_ends_the_message(string line)
     {
         // A line break that was not escaped makes the message unreadable. It used to end there, reported as a success without its last segments.
@@ -1241,6 +1242,10 @@ public sealed class HuntRegressionTests : IDisposable
             Assert.All(names, n => Assert.Contains(n, (string[])["", "MÜLLER"]));
             Assert.Equal(files.Count(f => f.Length != Msh.Length), names.Count(n => n.Length > 0));
         }
+
+        // Each file keeps its own character set.
+        byte[] first = Encoding.Latin1.GetBytes((Msh + "PID|1||12345||MÜLLER^ANN\r").Replace("|2.5.1", "|2.5.1||||||8859/1", StringComparison.Ordinal));
+        Assert.Equal(["MÜLLER", "MÜLLER"], Hl7Parser.ParseMany(Hl7Charset.Decode([.. first, .. bytes])).Select(m => m["PID-5-1"]));
     }
 
     [Theory]
@@ -1272,8 +1277,11 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("MSH")]
     public void A_name_after_the_line_break_of_a_word_processor_is_text(string name)
     {
-        string text = $"{Msh}OBX|1|TX|N||According to the\v{name}\rPV1|1|I\r";
-        Assert.Equal(["MSH,OBX,PV1"], Hl7Parser.ParseMany(text).Select(m => string.Join(',', m.Segments.Select(s => s.Name))));
+        foreach (string end in (string[])["\r", "\n", "\v\r", "\x1C\r", "\vend\r"])
+        {
+            string text = $"{Msh}OBX|1|TX|N||According to the\v{name}{end}PV1|1|I\r";
+            Assert.Equal(["MSH,OBX,PV1"], Hl7Parser.ParseMany(text).Select(m => string.Join(',', m.Segments.Select(s => s.Name))));
+        }
     }
 
     [Theory]
