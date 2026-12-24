@@ -1272,6 +1272,26 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Equal(["MSH,OBX,PV1"], Hl7Parser.ParseMany(text).Select(m => string.Join(',', m.Segments.Select(s => s.Name))));
     }
 
+    [Theory]
+    [InlineData("FHS|^~\\&|A\rBHS|^~\\&|A\rBTS|0\rFTS|1\r", null)]
+    [InlineData("BHS|^~\\&|A\rBTS\r", null)]
+    [InlineData("BHS|^~\\&|A\rBTS|2\r", "says the batch holds 2")]
+    [InlineData("BHS|^~\\&|A\r", "batch file")] // cut off
+    [InlineData("", "empty")]
+    public async Task A_batch_without_messages_is_not_an_error(string text, string? error)
+    {
+        foreach (var source in (IHl7Source[])[Hl7Source.FromString(text), Hl7Source.FromStream(new MemoryStream(Encoding.UTF8.GetBytes(text))), Hl7Source.FromFile(Write("in", "a.hl7", text))])
+        {
+            var result = await Run(source);
+            Assert.Equal(error is null ? 0 : 1, result.Messages.Count);
+            if (error is not null) Assert.Contains(error, result.Messages[0].Error, StringComparison.Ordinal);
+        }
+        // What this library writes itself when there is nothing to put in the envelope.
+        string path = Path.Combine(_dir.Path, "none.hl7");
+        await Hl7FileWriter.WriteManyAsync([], path, envelope: new BatchEnvelopeOptions(), cancellationToken: Ct);
+        Assert.Empty((await Run(Hl7Source.FromFile(path))).Messages);
+    }
+
     // ----- Fourth search: characters -----
 
     [Theory]

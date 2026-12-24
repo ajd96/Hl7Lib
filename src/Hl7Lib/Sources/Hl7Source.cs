@@ -221,13 +221,16 @@ public static class Hl7Source
         return parts;
     }
 
-    private static bool HoldsNoMessages(string text)
+    /// <summary>True when there are only batch segments. An empty batch that is <paramref name="complete"/> has its trailer too.</summary>
+    private static bool HoldsNoMessages(string text, bool complete = false)
     {
+        string? last = null;
         foreach (var line in new Hl7Parser.LineEnumerator(text))
         {
-            if (Hl7Parser.BoundaryName(line) is null or "MSH") return false;
+            last = Hl7Parser.BoundaryName(line);
+            if (last is null or "MSH") return false;
         }
-        return true;
+        return !complete || last is "BTS" or "FTS";
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>
@@ -237,14 +240,15 @@ public static class Hl7Source
 
     /// <summary>
     /// Splits text into messages. Segments that belong to no message become an item of their own, and text with too many
-    /// messages is returned whole, so the pipeline reports a failed message rather than stopping the run.
+    /// messages is returned whole, so the pipeline reports a failed message rather than stopping the run. A batch that was sent
+    /// without messages gives nothing.
     /// </summary>
     internal static List<string> SplitOrRaw(string text)
     {
         try
         {
             var parts = Hl7BatchSplitter.Split(text, keepStrayText: true);
-            return parts.Count == 0 ? [text] : parts;
+            return parts.Count == 0 && !HoldsNoMessages(text, complete: true) ? [text] : parts;
         }
         catch (Hl7ParseException)
         {
