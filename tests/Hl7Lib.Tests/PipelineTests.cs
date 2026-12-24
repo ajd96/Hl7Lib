@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Hl7Lib.Output;
 using Hl7Lib.Processing;
 using Hl7Lib.Sources;
