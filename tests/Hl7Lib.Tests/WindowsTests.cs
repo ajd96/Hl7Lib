@@ -441,6 +441,7 @@ public sealed class WindowsTests : IDisposable
 /// Signs in to a real Windows share. Needs a share on this computer that only the test account may use, described by HL7LIB_SHARE_PATH
 /// (<c>\\localhost\share</c>), HL7LIB_SHARE_FOLDER (the same folder as a local path), HL7LIB_SHARE_USER,
 /// HL7LIB_SHARE_OTHER_USER (a second account, which may not use the share) and HL7LIB_SHARE_KEY (the password of both).
+/// HL7LIB_SHARE_OPEN_PATH is a share of the same folder that the account running the tests may use as well.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class WindowsShareTests : IDisposable
@@ -504,9 +505,11 @@ public sealed class WindowsShareTests : IDisposable
     {
         // Windows allows one account per server name: if the library looked at the share before it signs in, that would be as the
         // account running the tests, and signing in would fail. No other test uses this name.
+        string? open = Environment.GetEnvironmentVariable("HL7LIB_SHARE_OPEN_PATH");
+        Assert.SkipWhen(open is null, "Set HL7LIB_SHARE_OPEN_PATH to run this test.");
         MakeFile();
         string address = System.Net.Dns.GetHostAddresses(Environment.MachineName, System.Net.Sockets.AddressFamily.InterNetwork)[0].ToString();
-        var destination = new TransferDestination($@"{ShareOn(address)}\{_name}", User());
+        var destination = new TransferDestination($@"\\{address}\{open!.Split('\\')[^1]}\{_name}", User());
         var report = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(_dir.Sub("in"), [destination], cancellationToken: Ct);
 
         Assert.True(report.AllSucceeded, report.Results[0].Error);
