@@ -166,7 +166,8 @@ public static class Hl7Parser
     /// <c>MSH</c> for a line that starts a message; <c>FHS</c>, <c>BHS</c>, <c>BTS</c> or <c>FTS</c> for one that belongs to a
     /// batch file; otherwise null. The three letters alone do not decide it. Free text can hold line breaks that its sender did
     /// not escape, and a line of it can start with "BTS guideline" or "MSH level": if that ended the message, the rest of the text
-    /// would be lost, and the message would look complete.
+    /// would be lost, and the message would look complete. A header with a damaged start is still one if it has the usual
+    /// delimiters, so that it does not take the message before it along.
     /// </summary>
     /// <param name="line">The line, or everything from the start of it.</param>
     internal static string? BoundaryName<T>(ReadOnlySpan<T> line)
@@ -185,17 +186,26 @@ public static class Hl7Parser
         if (name is null || IsEnd(line, 3) || At(line, 3) == '|') return name;
 
         // Another field separator, or text. A header goes on with its other delimiters, a trailer with a number.
-        if (!CanBeDelimiter(line, 3)) return null;
         int next = 4;
         if (name is "BTS" or "FTS")
         {
+            if (!CanBeDelimiter(line, 3)) return null;
             while (next < line.Length && char.IsAsciiDigit(At(line, next))) next++;
             return IsEnd(line, next) || line[next] == line[3] ? name : null;
         }
         while (next < 8 && next < line.Length && CanBeDelimiter(line, next)) next++;
-        return next == 8 ? name : null;
+        return (next == 8 && CanBeDelimiter(line, 3)) || HasUsualDelimiters(line[3..Math.Min(line.Length, 12)]) ? name : null;
 
         static bool IsEnd(ReadOnlySpan<T> line, int index) => index >= line.Length || At(line, index) is '\r' or '\n' or MllpStart or MllpEnd;
+
+        static bool HasUsualDelimiters(ReadOnlySpan<T> start)
+        {
+            for (int i = 0; i + 4 <= start.Length && !IsEnd(start, i); i++)
+            {
+                if ((At(start, i), At(start, i + 1), At(start, i + 2), At(start, i + 3)) is ('^', '~', '\\', '&')) return true;
+            }
+            return false;
+        }
 
         // In bytes, whatever is not ASCII may be part of any character.
         static bool CanBeDelimiter(ReadOnlySpan<T> line, int index) =>

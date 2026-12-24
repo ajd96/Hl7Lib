@@ -237,6 +237,16 @@ internal static class NativeFiles
         return handle.IsInvalid || !GetFileInformationByHandleEx(handle, attributeTagInfo, out var info, 8) || (info.ReparseTag & standsForAnotherPath) != 0;
     }
 
+    /// <summary>Windows only: true when another program has the file open and does not let it be renamed, replaced or deleted.</summary>
+    [SupportedOSPlatform("windows")]
+    public static bool IsHeldOpen(string path)
+    {
+        const uint delete = 0x10000;
+        const int sharingViolation = 32;
+        using var handle = OpenFolder(path, delete, ShareAll);
+        return handle.IsInvalid && Marshal.GetLastPInvokeError() == sharingViolation;
+    }
+
     private const uint ReadAttributes = 0x80, ShareReadWrite = 3, ShareAll = 7;
 
     [SupportedOSPlatform("windows")]

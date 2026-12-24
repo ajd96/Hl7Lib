@@ -1183,6 +1183,23 @@ public sealed class HuntRegressionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("MSH^~\\&|")]
+    [InlineData("MSH ^~\\&|")]
+    [InlineData("MSHI^~\\&|")]
+    [InlineData("MSH\x14^~\\&|")]
+    [InlineData("MSH||^~\\&|")]
+    public async Task A_message_with_a_damaged_header_fails_alone(string start)
+    {
+        string text = Msh + Pid + start + (Msh + Pid)["MSH|^~\\&|".Length..] + Msh.Replace("M1", "M3", StringComparison.Ordinal);
+        foreach (var source in (IHl7Source[])[Hl7Source.FromString(text), Hl7Source.FromStream(new MemoryStream(Encoding.UTF8.GetBytes(text)))])
+        {
+            var result = await Run(source);
+            Assert.Equal([Hl7MessageStatus.Succeeded, Hl7MessageStatus.Invalid, Hl7MessageStatus.Succeeded], result.Messages.Select(m => m.Status));
+            Assert.Equal(["M1", "M3"], result.SucceededMessages.Select(m => m.ControlId));
+        }
+    }
+
+    [Theory]
     [InlineData("BTS|1\r")]
     [InlineData("BTS\r")]
     [InlineData("BTS")]

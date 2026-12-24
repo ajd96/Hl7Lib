@@ -182,11 +182,11 @@ public sealed class Hl7FileTransfer
                 // Opening it again fails if a program has opened it for writing since.
                 await Sources.SafeRead.Open(file, sourceRoot).DisposeAsync().ConfigureAwait(false);
                 // A folder on the way may have been swapped for a link since the copy: never delete through it.
-                SafeFile.Delete(file, () =>
+                SafeFile.Delete(file, () => SafeFile.WhenFree(() =>
                 {
                     if (sourceRoot is null) File.Delete(file);
                     else NativeFiles.DeleteBeneath(sourceRoot, file);
-                });
+                }, file));
                 audit?.Write(new Hl7AuditEvent { Type = Hl7AuditEventType.SourceFileDeleted, Outcome = "Deleted", File = file });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
