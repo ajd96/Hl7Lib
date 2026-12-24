@@ -61,7 +61,7 @@ public sealed class Hl7FileTransfer
         string realRoot = WithSeparator(Sources.FolderFiles.RealPath(root));
         // A share with an account of its own must not be looked at before signing in: Windows would sign in with the account this
         // program runs as, and then refuse the other one (error 1219).
-        var delivered = targets.Select(d => WithSeparator(Sources.FolderFiles.RealPath(d.Path)))
+        var delivered = targets.Select(d => WithSeparator(d.Credential is null ? Sources.FolderFiles.RealPath(d.Path) : Path.GetFullPath(d.Path)))
             .Where(d => !realRoot.StartsWith(d, PathComparison) && (_options.FollowSymbolicLinks || d.StartsWith(realRoot, PathComparison))).ToList();
         var realFolders = new Dictionary<string, string>(StringComparer.Ordinal);
         bool IsDelivered(string file)
