@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 823 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 828 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -398,6 +398,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
   - Start with `Environment.ProcessorCount` for CPU or disk work.
   - Use a higher number when the per-message work waits on another system, but keep it within what that system can handle.
   - Use `Transfer.MaxConcurrentTransfers` to protect network shares.
+  - On Windows, small files are flushed one after the other where a flush takes less than a millisecond, because Windows is much slower when several arrive at once. On a disk that takes longer, and on most shares, the workers flush at the same time.
   - On a share mounted on Linux, more workers help little when all files go to one folder, because Linux creates and renames the files in a folder one at a time. Spread them over sub-folders if that is too slow.
 
 Your numbers will differ; run the benchmark on the target server. The full BenchmarkDotNet suite runs without `--quick`.

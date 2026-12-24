@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using Hl7Lib.Transfer;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hl7Lib.Output;
@@ -70,10 +72,17 @@ internal static class NativeFiles
         if (OperatingSystem.IsWindows())
         {
             const uint addFile = 2; // the only right that is certain: a file was just added here
+            const int notSupported = 1;
+            string? share = NetworkPaths.GetShareRoot(folder);
+            if (share is not null && SharesWithoutFolderFlush.ContainsKey(share)) return false;
             using var handle = Open(folder, addFile, ShareAll);
-            bool done = false;
-            if (!handle.IsInvalid) FlushTurns.Flush(folder, () => done = FlushFileBuffers(handle));
-            return done;
+            if (handle.IsInvalid) return false;
+            return FlushTurns.Flush(folder, () =>
+            {
+                if (FlushFileBuffers(handle)) return true;
+                if (Marshal.GetLastPInvokeError() == notSupported && share is not null) SharesWithoutFolderFlush.TryAdd(share, true);
+                return false;
+            });
         }
         if (!OperatingSystem.IsLinux()) return false;
         try
@@ -86,6 +95,12 @@ internal static class NativeFiles
             return false; // nothing to call
         }
     }
+
+    /// <summary>
+    /// Shares for which Windows said that it cannot flush their folders; it says so for every SMB share. Opening the folder first
+    /// would take a request to the server for every file that is written.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, bool> SharesWithoutFolderFlush = new(StringComparer.OrdinalIgnoreCase);
 
     // ----- Linux: who is it? -----
 

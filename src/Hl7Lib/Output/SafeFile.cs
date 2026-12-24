@@ -93,8 +93,14 @@ internal static class SafeFile
     public static void FlushToDisk(FileStream file, long length)
     {
         // A large file takes long on any disk, and small ones should not wait for it.
-        if (length > Sources.SafeRead.SmallFile) file.Flush(flushToDisk: true);
-        else FlushTurns.Flush(file.Name, () => file.Flush(flushToDisk: true));
+        if (length > Sources.SafeRead.SmallFile) Flush();
+        else FlushTurns.Flush(file.Name, Flush);
+
+        bool Flush()
+        {
+            file.Flush(flushToDisk: true);
+            return true;
+        }
     }
 
     /// <summary>Renames a finished temp file to its final name, applying the overwrite policy, so that a power cut does not undo it.</summary>

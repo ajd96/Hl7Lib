@@ -32,14 +32,12 @@ internal sealed class FlushTurns(TimeProvider clock)
 
     /// <summary>Flushes a small file, or a folder. Only on Windows does it wait for its turn.</summary>
     /// <param name="path">The full path of the file or folder.</param>
-    /// <param name="flush">What to do.</param>
-    public static void Flush(string path, Action flush)
-    {
-        if (OperatingSystem.IsWindows()) Disks.GetOrAdd(Path.GetPathRoot(path) ?? string.Empty, _ => new(TimeProvider.System)).Flush(flush);
-        else flush();
-    }
+    /// <param name="flush">What to do. Its result is false when it could not be done, which says nothing about the disk.</param>
+    public static bool Flush(string path, Func<bool> flush) => OperatingSystem.IsWindows()
+        ? Disks.GetOrAdd(Path.GetPathRoot(path) ?? string.Empty, _ => new(TimeProvider.System)).Flush(flush)
+        : flush();
 
-    internal void Flush(Action flush)
+    internal bool Flush(Func<bool> flush)
     {
         if (!IsSlow && _turn.TryEnter(LongestWait))
         {
@@ -48,14 +46,14 @@ internal sealed class FlushTurns(TimeProvider clock)
                 if (!IsSlow) // still, after waiting
                 {
                     long started = clock.GetTimestamp();
-                    flush();
+                    if (!flush()) return false;
                     _slowOnes = clock.GetElapsedTime(started) > Quick ? _slowOnes + 1 : 0;
                     if (_slowOnes == SlowInARow)
                     {
                         _slowOnes = 0;
                         Volatile.Write(ref _slowUntil, (clock.GetElapsedTime(_start) + TryAgainAfter).Ticks);
                     }
-                    return;
+                    return true;
                 }
             }
             finally
@@ -63,6 +61,6 @@ internal sealed class FlushTurns(TimeProvider clock)
                 _turn.Exit();
             }
         }
-        flush();
+        return flush();
     }
 }

@@ -629,6 +629,17 @@ public sealed class WindowsShareTests : IDisposable
     }
 
     [Fact]
+    public void Folders_of_a_share_cannot_be_flushed_but_others_still_can()
+    {
+        using var connection = NetworkShareConnection.Connect(Share!, User());
+        for (int i = 0; i < 2; i++) // the second time it is known
+        {
+            Assert.False(NativeFiles.FlushFolder(Share!));
+            Assert.True(NativeFiles.FlushFolder(_dir.Sub("out")));
+        }
+    }
+
+    [Fact]
     public async Task Copies_to_the_share_as_the_given_account()
     {
         var result = await new Hl7FileTransfer().TransferFileAsync(MakeFile(), new TransferDestination($@"{Share}\{_name}", User()), Ct);

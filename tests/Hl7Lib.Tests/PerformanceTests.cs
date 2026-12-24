@@ -40,6 +40,7 @@ public sealed partial class PerformanceTests : IDisposable
                     most = Math.Max(most, Interlocked.Increment(ref now));
                     done++; // no two at the same time, so none gets lost
                     Interlocked.Decrement(ref now);
+                    return true;
                 });
             }
         }, Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
@@ -51,17 +52,23 @@ public sealed partial class PerformanceTests : IDisposable
     {
         var clock = new ManualClock();
         var turns = new FlushTurns(clock) { LongestWait = TimeSpan.FromMinutes(1) };
-        void Slow() => clock.Advance(FlushTurns.Quick * 2);
+        bool Slow()
+        {
+            clock.Advance(FlushTurns.Quick * 2);
+            return true;
+        }
         for (int i = 0; i < FlushTurns.SlowInARow - 1; i++) turns.Flush(Slow);
-        turns.Flush(() => { }); // a quick one in between: the disk was only busy
+        turns.Flush(() => true); // a quick one in between: the disk was only busy
         for (int i = 0; i < FlushTurns.SlowInARow - 1; i++) turns.Flush(Slow);
+        Assert.False(turns.Flush(() => false)); // quick only because it failed, as a folder on a share does: that does not count
         Assert.False(turns.IsSlow);
         turns.Flush(Slow);
         Assert.True(turns.IsSlow);
 
         using var both = new Barrier(2);
-        void Meet() => Assert.True(both.SignalAndWait(TimeSpan.FromSeconds(30), Ct));
-        await Task.WhenAll(Task.Run(() => turns.Flush(Meet), Ct), Task.Run(() => turns.Flush(Meet), Ct));
+        bool Meet() => both.SignalAndWait(TimeSpan.FromSeconds(30), Ct);
+        bool[] met = await Task.WhenAll(Task.Run(() => turns.Flush(Meet), Ct), Task.Run(() => turns.Flush(Meet), Ct));
+        Assert.DoesNotContain(false, met);
 
         clock.Advance(FlushTurns.TryAgainAfter);
         Assert.False(turns.IsSlow);
@@ -77,15 +84,13 @@ public sealed partial class PerformanceTests : IDisposable
         var hanging = Task.Run(() => turns.Flush(() =>
         {
             started.Set();
-            goOn.Wait(TimeSpan.FromSeconds(30), Ct);
+            return goOn.Wait(TimeSpan.FromSeconds(30), Ct);
         }), Ct);
         started.Wait(Ct);
-        bool done = false;
-        turns.Flush(() => done = true);
-        Assert.True(done);
+        Assert.True(turns.Flush(() => true));
         Assert.False(hanging.IsCompleted);
         goOn.Set();
-        await hanging;
+        Assert.True(await hanging);
     }
 
     private sealed class ManualClock : TimeProvider

@@ -56,10 +56,9 @@ jobs:
           $t = $env:RUNNER_TEMP
           $folder = (New-Item -ItemType Directory "$t\share").FullName
           New-SmbShare -Name hl7speed -Path $folder -FullAccess $env:USERNAME | Out-Null
-          foreach ($where in "$t\m3", '\\localhost\hl7speed\m3') { & "$t\micro3\micro3.exe" $where }
-          foreach ($where in "$t\work", 'C:\work', '\\localhost\hl7speed') {
-            $env:SLOW_DIR = $where
-            foreach ($round in 1..3) { foreach ($w in 'write 400 1 4 16', 'copy 400 1 4 16', 'quar 400 4') { foreach ($v in 'old', 'new') {
-              "SPEED $where $w $v " + (& "$t\speed-$v\speed.exe" @($w -split ' ') 2>&1 | Out-String).Trim()
-            } } }
-          }
+          $env:SLOW_DIR = '\\localhost\hl7speed'
+          foreach ($round in 1..4) { foreach ($w in 'write 300 1 4 16', 'copy 300 1 4 16', 'quar 300 4') { foreach ($v in 'old', 'new') {
+            "SPEED $w $v " + (& "$t\speed-$v\speed.exe" @($w -split ' ') 2>&1 | Out-String).Trim()
+          } } }
+          $env:SLOW_DIR = "$t\work"
+          foreach ($v in 'old', 'new', 'old', 'new') { "SPEED local write 2000 $v " + (& "$t\speed-$v\speed.exe" write 2000 1 4 16 2>&1 | Out-String).Trim() }
