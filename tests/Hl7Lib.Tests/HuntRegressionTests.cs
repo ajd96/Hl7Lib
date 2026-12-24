@@ -1292,6 +1292,17 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Empty((await Run(Hl7Source.FromFile(path))).Messages);
     }
 
+    [Fact]
+    public void A_long_line_with_many_framing_characters_is_split_quickly()
+    {
+        // It starts like a trailer and turns out not to be one only at its end. Looking again at each framing character took minutes.
+        string text = "BTS|1|" + new string('a', 400_000) + "|1|1|1|" + string.Concat(Enumerable.Repeat("\u000Bx", 200_000));
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        Hl7BatchSplitter.Split(text, keepStrayText: true);
+        Hl7Charset.Decode(Encoding.ASCII.GetBytes(text));
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(10), $"It took {time.Elapsed}.");
+    }
+
     // ----- Fourth search: characters -----
 
     [Theory]

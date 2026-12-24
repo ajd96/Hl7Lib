@@ -132,6 +132,7 @@ public static class Hl7Parser
         used = text.Length;
         if (first < 0) return default;
         first += ByteOrderMarkLength(text[first..]);
+        bool isBatch = BoundaryName(text[first..]) is not (null or "MSH"); // once: a trailer is read up to its end for this
         for (int from = first; text[from..].IndexOfAny([cr, lf, start, end]) is >= 0 and var i;)
         {
             stop = from + i;
@@ -147,7 +148,7 @@ public static class Hl7Parser
             // A single start character is also the line break of some word processors: a name with nothing after it is text then.
             bool isText = after == 1 && text[stop] == start && next.Length >= 3 && (next.Length == 3 || next[3] == cr || next[3] == lf || next[3] == start || next[3] == end);
             // A batch segment is not kept, so what follows its framing must not be taken for a part of it.
-            if ((BoundaryName(next) is not null && !isText) || BoundaryName(text[first..]) is not (null or "MSH"))
+            if (isBatch || (BoundaryName(next) is not null && !isText))
             {
                 used = stop;
                 break;
@@ -155,7 +156,7 @@ public static class Hl7Parser
             stop = text.Length;
         }
         var line = text[first..stop];
-        if (BoundaryName(line) is not (null or "MSH") && MessageIn(line) is > 0 and var at)
+        if (isBatch && MessageIn(line) is > 0 and var at)
         {
             used = first + at;
             line = line[..at];
