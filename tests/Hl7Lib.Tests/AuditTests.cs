@@ -132,7 +132,9 @@ public sealed class AuditTests : IDisposable
         Assert.Equal(1, quarantined.QuarantinedCount);
         Assert.Equal(1, failed.FailedCount);
 
-        string all = string.Join("\n", sink.Events.Select(e => e.ToJson()));
+        // Without what differs each time (the date, the run and the name of the test's folder), which can hold the same digits by chance.
+        string all = string.Join("\n", sink.Events.Select(e => (e with { Timestamp = default, RunId = null }).ToJson()))
+            .Replace(Path.GetFileName(_dir.Path), string.Empty, StringComparison.Ordinal);
         foreach (string phi in new[] { "DOE", "JANE", "12345", "67890", "19800101", "MAIN ST", "LS1 1AA", "boom" })
             Assert.DoesNotContain(phi, all, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("MSG00001", all); // the control ID is recorded, so the message can be traced
