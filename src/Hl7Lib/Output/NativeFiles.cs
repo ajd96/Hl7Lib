@@ -271,8 +271,9 @@ internal static class NativeFiles
     // ----- Linux: is somebody writing it? -----
 
     // Local file systems only. Network ones refuse a lease for reasons of their own, which would look like a writer.
-    // ext2-4, XFS, Btrfs, tmpfs, overlayfs, ZFS, F2FS
-    private static readonly HashSet<uint> LeaseFileSystems = [0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x794C7630, 0x2FC12FC1, 0xF2F52010];
+    // ext2-4, XFS, Btrfs, tmpfs, overlayfs, ZFS, F2FS, Bcachefs, NTFS, exFAT, FAT, and those that a program provides (FUSE), such as NTFS-3G
+    private static readonly HashSet<uint> LeaseFileSystems =
+        [0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x794C7630, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E, 0x7366746E, 0x2011BAB0, 0x4D44, 0x65735546];
 
     /// <summary>
     /// Linux only: true if any program has the file open for writing. The kernel grants a "read lease" only when nobody has.

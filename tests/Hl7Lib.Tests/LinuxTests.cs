@@ -666,8 +666,9 @@ public sealed class LinuxTests : IDisposable
 }
 
 /// <summary>
-/// Uses a real SMB share that Linux has mounted (<c>mount -t cifs</c>). HL7LIB_MOUNT_PATH is a mount whose account may write, HL7LIB_MOUNT_FOLDER
-/// is the shared folder itself on this computer, and HL7LIB_MOUNT_READONLY_PATH is a mount of it whose account may only read.
+/// Uses a real SMB share or NFS export that Linux has mounted (<c>mount -t cifs</c> or <c>nfs</c>). HL7LIB_MOUNT_PATH is a mount whose account
+/// may write, HL7LIB_MOUNT_FOLDER is the shared folder itself on this computer, and HL7LIB_MOUNT_READONLY_PATH is a mount of it whose
+/// account may only read. The tests of a disk need the first only, and matter most on an NTFS one (<c>mount -t ntfs3</c>).
 /// </summary>
 [SupportedOSPlatform("linux")]
 public sealed class LinuxShareTests : IDisposable
@@ -746,6 +747,56 @@ public sealed class LinuxShareTests : IDisposable
         var report = new Hl7RetentionCleaner(new() { Directory = OnShare, MaxAge = TimeSpan.FromDays(1), Recursive = true, DeleteEmptyFolders = true }).Run(Ct);
         Assert.Equal((1, 0), (report.DeletedCount, report.FailedCount));
         Assert.False(Directory.Exists(Path.Combine(OnShare, "sub")));
+    }
+
+    [Fact]
+    public async Task A_disk_that_changes_while_it_is_listed_gives_each_file_once()
+    {
+        Directory.CreateDirectory(OnShare);
+        for (int i = 0; i < 200; i++) await File.WriteAllTextAsync(Path.Combine(OnShare, $"m{i:D3}-{new string('x', i % 60)}.hl7"), TestData.Adt(i), Ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var other = Task.Run(() =>
+        {
+            for (int n = 0; !stop.IsCancellationRequested; n++)
+            {
+                string file = Path.Combine(OnShare, $"{n * 7919 % 676}.txt");
+                File.WriteAllText(file, "x");
+                File.Move(file, file + ".done", overwrite: true);
+            }
+        }, Ct);
+        try
+        {
+            for (int run = 0; run < 5; run++)
+            {
+                var files = FolderFiles.List(OnShare, "*.hl7", recursive: true, followSymbolicLinks: false).ToList();
+                Assert.Equal((200, 200), (files.Count, files.Distinct().Count()));
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await other;
+            Directory.Delete(OnShare, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_program_that_is_still_writing_is_noticed_on_a_disk()
+    {
+        Directory.CreateDirectory(OnShare);
+        string path = Path.Combine(OnShare, "a.hl7");
+        await File.WriteAllTextAsync(path, TestData.AdtA01, Ct);
+        string type = (await File.ReadAllLinesAsync("/proc/mounts", Ct)).Select(l => l.Split(' ')).Where(l => path.StartsWith(l[1], StringComparison.Ordinal)).MaxBy(l => l[1].Length)![2];
+        Assert.SkipWhen(type is "cifs" or "smb3" or "nfs" or "nfs4", "Linux cannot tell on a network share.");
+        SafeRead.Open(path).Dispose();
+        using (var writer = Process.Start(new ProcessStartInfo("sh", ["-c", "exec 3>>\"$1\"; echo; read x", "sh", path]) { RedirectStandardInput = true, RedirectStandardOutput = true })!)
+        {
+            await writer.StandardOutput.ReadLineAsync(Ct);
+            Assert.Throws<IOException>(() => SafeRead.Open(path).Dispose());
+            writer.StandardInput.Close();
+            await writer.WaitForExitAsync(Ct);
+        }
+        SafeRead.Open(path).Dispose();
     }
 
     [Fact]

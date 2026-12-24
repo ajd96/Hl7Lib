@@ -34,8 +34,9 @@ internal static partial class FolderFiles
             string? error = null;
             try
             {
-                files = [.. Entries(folder, pattern, isFolder: false, followSymbolicLinks)];
-                if (recursive) subFolders = [.. Entries(folder, "*", isFolder: true, followSymbolicLinks)];
+                // Linux lists an entry of an NTFS disk again, many times over, when the folder changes meanwhile.
+                files = [.. Entries(folder, pattern, isFolder: false, followSymbolicLinks).Distinct(StringComparer.Ordinal)];
+                if (recursive) subFolders = [.. Entries(folder, "*", isFolder: true, followSymbolicLinks).Distinct(StringComparer.Ordinal)];
             }
             catch (DirectoryNotFoundException) when (folder != root && HasUnreadableName(folder))
             {

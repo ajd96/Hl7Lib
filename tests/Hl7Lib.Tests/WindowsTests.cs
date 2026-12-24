@@ -212,6 +212,69 @@ public sealed class WindowsTests : IDisposable
         Assert.Equal("old", await File.ReadAllTextAsync(target, Ct));
     }
 
+    // Virus scanners, backups and the search index open files for a moment, often new ones, and Windows does not rename, replace or delete them then.
+
+    [Fact]
+    public async Task A_program_that_looks_at_each_new_file_does_not_make_messages_fail()
+    {
+        string output = _dir.Sub("out");
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        int looked = 0;
+        var scanner = Task.Run(() =>
+        {
+            var seen = new HashSet<string>();
+            while (!stop.IsCancellationRequested)
+            {
+                foreach (string file in Directory.GetFiles(output, "*.tmp").Where(f => !seen.Contains(f)))
+                {
+                    try
+                    {
+                        using var open = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        seen.Add(file);
+                        looked++;
+                        Thread.Sleep(20);
+                    }
+                    catch (IOException)
+                    {
+                        // Still being written, or gone.
+                    }
+                }
+            }
+        }, Ct);
+
+        var options = new Hl7ProcessingOptions { Output = new() { Mode = OutputMode.FilePerMessage, Directory = output } };
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromStrings(Enumerable.Range(0, 300).Select(i => TestData.Adt(i))), Ct);
+        var sent = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(output, [_dir.Sub("out2")], cancellationToken: Ct);
+        await stop.CancelAsync();
+        await scanner;
+
+        Assert.True(looked > 0);
+        Assert.Equal([], result.Messages.Where(m => m.Status != Hl7MessageStatus.Succeeded).Select(m => m.Error));
+        Assert.Equal((300, 0), (_dir.Files("out", "*.hl7").Length, _dir.Files("out", "*.tmp").Length));
+        Assert.True(sent.AllSucceeded);
+    }
+
+    [Theory]
+    [InlineData(TransferMode.Move)] // the source is open
+    [InlineData(TransferMode.Copy)] // the file to replace is open
+    public async Task A_file_that_is_open_for_a_moment_is_waited_for(TransferMode mode)
+    {
+        string source = Write("in", "a.hl7", "new"), target = Write("out", "a.hl7", "old");
+        var reader = new FileStream(mode == TransferMode.Move ? source : target, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var close = Task.Run(async () =>
+        {
+            await Task.Delay(300, Ct);
+            await reader.DisposeAsync();
+        }, Ct);
+
+        var result = await new Hl7FileTransfer(new() { Mode = mode, OverwritePolicy = OverwritePolicy.Overwrite, RetryCount = 0 }).TransferFileAsync(source, _dir.Sub("out"), Ct);
+        await close;
+
+        Assert.Equal((TransferStatus.Succeeded, null), (result.Status, result.Error));
+        Assert.Equal("new", await File.ReadAllTextAsync(target, Ct));
+        Assert.Equal(mode == TransferMode.Copy, File.Exists(source));
+    }
+
     [Fact]
     public async Task A_locked_input_file_fails_alone()
     {
