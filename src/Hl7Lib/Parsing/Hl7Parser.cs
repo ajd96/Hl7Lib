@@ -143,7 +143,11 @@ public static class Hl7Parser
             int after = text[stop..].IndexOfAnyExcept(start, end);
             if (after < 0) break;
             from = stop + after;
-            if (BoundaryName(text[(from + ByteOrderMarkLength(text[from..]))..]) is not null)
+            var next = text[(from + ByteOrderMarkLength(text[from..]))..];
+            // A single start character is also the line break of some word processors: a name with nothing after it is text then.
+            bool isText = after == 1 && text[stop] == start && next.Length >= 3 && (next.Length == 3 || next[3] == cr || next[3] == lf || next[3] == start || next[3] == end);
+            // A batch segment is not kept, so what follows its framing must not be taken for a part of it.
+            if ((BoundaryName(next) is not null && !isText) || BoundaryName(text[first..]) is not (null or "MSH"))
             {
                 used = stop;
                 break;
@@ -151,7 +155,39 @@ public static class Hl7Parser
             stop = text.Length;
         }
         var line = text[first..stop];
+        if (BoundaryName(line) is not (null or "MSH") && MessageIn(line) is > 0 and var at)
+        {
+            used = first + at;
+            line = line[..at];
+        }
         return line[..(line.LastIndexOfAnyExcept(start, end) + 1)];
+    }
+
+    /// <summary>Where a message starts in a batch segment that lost the line break after it, or -1. The message would be left out with the segment.</summary>
+    private static int MessageIn<T>(ReadOnlySpan<T> line)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>
+    {
+        for (int i = 3; i < line.Length; i++)
+        {
+            if (StartsMessage(line, i)) return i;
+        }
+        return -1;
+    }
+
+    private static bool StartsMessage<T>(ReadOnlySpan<T> line, int at)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T> =>
+        at + 8 <= line.Length && (At(line, at), At(line, at + 1), At(line, at + 2), At(line, at + 3)) is ('M', 'S', 'H', '|')
+        && HasUsualDelimiters(line[(at + 4)..(at + 8)]);
+
+    /// <summary>True if the text has <c>^~\&amp;</c> in it, which almost every header starts with.</summary>
+    private static bool HasUsualDelimiters<T>(ReadOnlySpan<T> text)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>
+    {
+        for (int i = 0; i + 4 <= text.Length; i++)
+        {
+            if ((At(text, i), At(text, i + 1), At(text, i + 2), At(text, i + 3)) is ('^', '~', '\\', '&')) return true;
+        }
+        return false;
     }
 
     /// <summary>The length of a byte-order mark at the start of a text or of bytes in UTF-8; 0 when there is none.</summary>
@@ -183,28 +219,34 @@ public static class Hl7Parser
             ('F', 'T', 'S') => "FTS",
             _ => null,
         };
-        if (name is null || IsEnd(line, 3) || At(line, 3) == '|') return name;
-
-        // Another field separator, or text. A header goes on with its other delimiters, a trailer with a number.
-        int next = 4;
-        if (name is "BTS" or "FTS")
+        if (name is null || IsEnd(line, 3)) return name;
+        if (name is "BTS" or "FTS") return IsTrailer(line, name == "BTS" ? 3 : 2) ? name : null;
+        if (At(line, 3) == '|')
         {
-            if (!CanBeDelimiter(line, 3)) return null;
-            while (next < line.Length && char.IsAsciiDigit(At(line, next))) next++;
-            return IsEnd(line, next) || line[next] == line[3] ? name : null;
+            // An MSH segment that is no header after all fails as a message of its own. The others are left out, so they must be right.
+            return name == "MSH" || IsEnd(line, 4) || (At(line, 4) != '|' && CanBeDelimiter(line, 4)) ? name : null;
         }
+        // Another field separator, or text: a header goes on with its other delimiters.
+        int next = 3;
         while (next < 8 && next < line.Length && CanBeDelimiter(line, next)) next++;
-        return (next == 8 && CanBeDelimiter(line, 3)) || HasUsualDelimiters(line[3..Math.Min(line.Length, 12)]) ? name : null;
+        return next == 8 || HasUsualDelimiters(line[3..Math.Min(line.Length, 9)]) ? name : null;
 
         static bool IsEnd(ReadOnlySpan<T> line, int index) => index >= line.Length || At(line, index) is '\r' or '\n' or MllpStart or MllpEnd;
 
-        static bool HasUsualDelimiters(ReadOnlySpan<T> start)
+        // A trailer has a number, a comment and, in a batch, totals. "BTS|||F" is the last line of a text and the rest of its segment,
+        // and "BTS." the end of a sentence.
+        static bool IsTrailer(ReadOnlySpan<T> line, int fields)
         {
-            for (int i = 0; i + 4 <= start.Length && !IsEnd(start, i); i++)
+            char separator = At(line, 3);
+            if (!CanBeDelimiter(line, 3) || ".,:;-/()?'\"+=_".Contains(separator)) return false;
+            for (int i = 4, field = 1; !IsEnd(line, i) && !StartsMessage(line, i); i++)
             {
-                if ((At(start, i), At(start, i + 1), At(start, i + 2), At(start, i + 3)) is ('^', '~', '\\', '&')) return true;
+                char c = At(line, i);
+                if (c == separator) field++;
+                else if (c != ' ' && field > fields) return false;
+                else if (c != ' ' && !char.IsAsciiDigit(c) && ((field == 1 && separator != '|') || (field == 3 && !".~^&+-".Contains(c)))) return false;
             }
-            return false;
+            return true;
         }
 
         // In bytes, whatever is not ASCII may be part of any character.

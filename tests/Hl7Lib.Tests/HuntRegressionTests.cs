@@ -1165,6 +1165,13 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("MSH level normal")]
     [InlineData("BTSX|1")]
     [InlineData("BTS 2")]
+    [InlineData("BTS.")]
+    [InlineData("BTS-1")]
+    [InlineData("FTS (2)")]
+    [InlineData("BTS|||F")]
+    [InlineData("BTS|mmol/L|3.5||||F")]
+    [InlineData("FTS|||F")]
+    [InlineData("BHS|||F")]
     public async Task A_line_of_text_that_starts_like_a_batch_never_ends_the_message(string line)
     {
         // A line break that was not escaped makes the message unreadable. It used to end there, reported as a success without its last segments.
@@ -1173,7 +1180,7 @@ public sealed class HuntRegressionTests : IDisposable
         {
             var message = Assert.Single((await Run(source)).Messages);
             Assert.Equal(Hl7MessageStatus.Invalid, message.Status);
-            Assert.Contains("Segment 3", message.Error, StringComparison.Ordinal);
+            Assert.Matches("Segment 3|batch file segments", message.Error);
         }
 
         // Some systems write a line break in text as a vertical tab, which is also the first character of an MLLP frame.
@@ -1204,6 +1211,8 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("BTS\r")]
     [InlineData("BTS")]
     [InlineData("BTS|1\rFTS|1\r")]
+    [InlineData("BTS|1|a comment|500~12.5\rFTS| 1 |another\r")]
+    [InlineData("BTS||a comment\rFTS||another\r")]
     [InlineData("\x1C\r")]
     public void Real_batch_segments_still_end_a_message(string end)
     {
@@ -1228,6 +1237,39 @@ public sealed class HuntRegressionTests : IDisposable
             Assert.All(names, n => Assert.Contains(n, (string[])["", "MÜLLER"]));
             Assert.Equal(files.Count(f => f.Length != Msh.Length), names.Count(n => n.Length > 0));
         }
+    }
+
+    [Theory]
+    [InlineData("FTS|1\x1C\x0BPID|1||12345\r")]
+    [InlineData("BTS|1\x0BPID|1||12345\r")]
+    [InlineData("BHS|^~\\&|A\x1CPID|1||12345\r")]
+    public async Task What_follows_a_batch_segment_without_a_line_break_is_not_lost(string end)
+    {
+        var result = await Run(Hl7Source.FromString(Msh + end));
+        Assert.Equal([Hl7MessageStatus.Succeeded, Hl7MessageStatus.Invalid], result.Messages.Select(m => m.Status));
+        Assert.Throws<Hl7ParseException>(() => Hl7Parser.ParseMany(Msh + end));
+    }
+
+    [Theory]
+    [InlineData("BHS|^~\\&|A")]
+    [InlineData("BHS|^~\\&")]
+    [InlineData("BTS|1")]
+    [InlineData("BTS|")]
+    [InlineData("FTS|1|some text")]
+    public async Task A_message_joined_to_a_batch_segment_is_not_lost(string segment)
+    {
+        string text = Msh + segment + (Msh + Pid).Replace("M1", "M2", StringComparison.Ordinal);
+        foreach (var source in (IHl7Source[])[Hl7Source.FromString(text), Hl7Source.FromStream(new MemoryStream(Encoding.UTF8.GetBytes(text)))])
+            Assert.Equal(["M1", "M2"], (await Run(source)).SucceededMessages.Select(m => m.ControlId));
+    }
+
+    [Theory]
+    [InlineData("BTS")]
+    [InlineData("MSH")]
+    public void A_name_after_the_line_break_of_a_word_processor_is_text(string name)
+    {
+        string text = $"{Msh}OBX|1|TX|N||According to the\v{name}\rPV1|1|I\r";
+        Assert.Equal(["MSH,OBX,PV1"], Hl7Parser.ParseMany(text).Select(m => string.Join(',', m.Segments.Select(s => s.Name))));
     }
 
     // ----- Fourth search: characters -----
