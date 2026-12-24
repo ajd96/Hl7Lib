@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using Hl7Lib.Anonymization;
 using Hl7Lib.Audit;
@@ -304,7 +305,7 @@ public sealed class HuntRegressionTests : IDisposable
     public void A_relatives_date_of_birth_does_not_reveal_the_patients()
     {
         const string text = Msh + "PID|1||{0}||F^P||20150604\rGT1|1||F^Q|||||19800101\rIN1|1|||||||||||||||||20150604\r";
-        static int Moved(string from, string to) => DateOnly.ParseExact(to, "yyyyMMdd").DayNumber - DateOnly.ParseExact(from, "yyyyMMdd").DayNumber;
+        static int Moved(string from, string to) => DateOnly.ParseExact(to, "yyyyMMdd", CultureInfo.InvariantCulture).DayNumber - DateOnly.ParseExact(from, "yyyyMMdd", CultureInfo.InvariantCulture).DayNumber;
         var anonymizer = new Hl7Anonymizer(new() { Key = new byte[32] });
         int same = 0;
         for (int i = 0; i < 40; i++)
@@ -429,7 +430,7 @@ public sealed class HuntRegressionTests : IDisposable
         var issues = result.Messages[0].Validation!.Issues;
         Assert.InRange(issues.Count, 25, 30);
         Assert.Contains(issues, i => i is { Code: "REQUIRED", Location: "MSH-10" }); // still there, though it was found after the limit
-        Assert.Equal("4,975 more problem(s) are not listed.", issues[^1].Description);
+        Assert.Equal($"{4975:N0} more problem(s) are not listed.", issues[^1].Description);
         Assert.True(new FileInfo(_dir.Files("q", "*.errors.txt").Single()).Length < 5_000);
     }
 
@@ -835,6 +836,16 @@ public sealed class HuntRegressionTests : IDisposable
             messages.Select(m => $"{m.ControlId} {m["PID-5-1"]} {string.Join(',', m.Segments.Select(s => s.Name))}"));
     }
 
+    [Fact]
+    public void Framed_batch_segments_without_a_line_break_between_them_stay_apart()
+    {
+        string message = (Msh + Pid).TrimEnd('\r');
+        string text = $"\x0B" + $"FHS|^~\\&|A\x1C\x0B" + $"BHS|^~\\&|A\x1C\x0B{message}\x1C\x0B{message}\x1C\x0B" + "BTS|2\x1C\x0B" + "FTS|1\x1C\r";
+        Assert.Equal(["FICTIONAL^PAT", "FICTIONAL^PAT"], Hl7Parser.ParseMany(text).Select(m => m["PID-5"]));
+        Assert.Throws<Hl7ParseException>(() => Hl7Parser.ParseMany(text.Replace("BTS|2", "BTS|3")));
+        Assert.Throws<Hl7ParseException>(() => Hl7Message.Parse(message + "\x1C\x0B" + message));
+    }
+
     [Theory]
     [InlineData("\x1C\x0B")]
     [InlineData("\x1C\r\x0B")]
@@ -983,5 +994,54 @@ public sealed class HuntRegressionTests : IDisposable
     {
         var result = await Run(Hl7Source.FromStrings([Msh, Msh.Replace("M1", "M2")]), o => o.Validation.Validator = new CarelessValidator());
         Assert.Equal((2, 1), (result.Total, result.SucceededCount));
+    }
+
+    // ----- Third search, second round -----
+
+    private sealed class BusyThread : SynchronizationContext
+    {
+        public int Posts;
+
+        // Like the thread of a window that is waiting for the result: work given to it is never done.
+        public override void Post(SendOrPostCallback d, object? state) => Interlocked.Increment(ref Posts);
+    }
+
+    [Fact]
+    public async Task Waiting_for_a_result_on_the_thread_of_a_window_does_not_hang()
+    {
+        static IEnumerable<Hl7Message> Failing()
+        {
+            yield return Hl7Message.Parse(Msh);
+            throw new InvalidDataException("The caller's own list fails.");
+        }
+        string folder = _dir.Sub("out");
+        Task[] tasks;
+        var context = new BusyThread();
+        var before = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        try
+        {
+            tasks =
+            [
+                Hl7FileWriter.WriteManyAsync(Failing(), Path.Combine(folder, "a.hl7"), envelope: new(), cancellationToken: Ct),
+                Hl7FileWriter.WriteManyAsync([Hl7Message.Parse(Msh)], Path.Combine(folder, "b.hl7"), envelope: new(), cancellationToken: Ct),
+                Hl7FileWriter.WriteAsync(Hl7Message.Parse(Msh), Path.Combine(folder, "c.hl7"), cancellationToken: Ct),
+                Hl7FileReader.ReadAsync(Write("in", "d.hl7"), cancellationToken: Ct),
+                Run(Hl7Source.FromFolder(_dir.Sub("in")), o =>
+                {
+                    o.Output = new() { Mode = OutputMode.SingleFile, Directory = _dir.Sub("all") };
+                    o.Transfer.Destinations.Add(_dir.Sub("sent"));
+                }),
+                new Hl7FileTransfer().TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("copy")], cancellationToken: Ct),
+            ];
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(before);
+        }
+        await Assert.ThrowsAsync<InvalidDataException>(() => tasks[0].WaitAsync(TimeSpan.FromSeconds(30), Ct));
+        await Task.WhenAll(tasks).ContinueWith(_ => { }, Ct, TaskContinuationOptions.None, TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.All(tasks[1..], t => Assert.True(t.IsCompletedSuccessfully));
+        Assert.Equal(0, context.Posts);
     }
 }

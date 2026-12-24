@@ -69,7 +69,7 @@ public sealed class PipelineTests : IDisposable
 
         var written = await Hl7FileReader.ReadSingleAsync(files[0], cancellationToken: Ct);
         Assert.Equal("CHANGED", written["PID-5-1"]);
-        Assert.DoesNotContain("\n", await File.ReadAllTextAsync(files[0], Ct));
+        Assert.DoesNotContain('\n', await File.ReadAllTextAsync(files[0], Ct));
     }
 
     [Theory]

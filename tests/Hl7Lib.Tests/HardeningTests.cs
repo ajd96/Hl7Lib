@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Hl7Lib.Audit;
 using Hl7Lib.Output;
@@ -551,7 +552,7 @@ public sealed class HardeningTests : IDisposable
     public void An_audit_file_that_cannot_be_opened_does_not_lose_events()
     {
         // A folder with the file's name gives the same error as a file owned by another account.
-        Directory.CreateDirectory(Path.Combine(_dir.Path, $"audit-{AnEvent.Timestamp.UtcDateTime:yyyyMMdd}.jsonl"));
+        Directory.CreateDirectory(Path.Combine(_dir.Path, $"audit-{AnEvent.Timestamp.UtcDateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}.jsonl"));
 
         using (var sink = new JsonLinesAuditSink(_dir.Path)) sink.Write(AnEvent);
 

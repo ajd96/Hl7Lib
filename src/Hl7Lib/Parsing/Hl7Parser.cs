@@ -140,7 +140,7 @@ public static class Hl7Parser
             int after = text[stop..].IndexOfAnyExcept(start, end);
             if (after < 0) break;
             from = stop + after;
-            if (StartsMessage(text[from..]))
+            if (StartsMessageOrBatch(text[from..]))
             {
                 used = stop;
                 break;
@@ -151,10 +151,9 @@ public static class Hl7Parser
         return line[..(line.LastIndexOfAnyExcept(start, end) + 1)];
     }
 
-    /// <summary>True for MSH, FHS and BHS.</summary>
-    private static bool StartsMessage<T>(ReadOnlySpan<T> line)
+    private static bool StartsMessageOrBatch<T>(ReadOnlySpan<T> line)
         where T : unmanaged, System.Numerics.IBinaryInteger<T> =>
-        line.Length >= 3 && (At(line, 0), At(line, 1), At(line, 2)) is ('M', 'S', 'H') or ('F', 'H', 'S') or ('B', 'H', 'S');
+        line.Length >= 3 && (At(line, 0), At(line, 1), At(line, 2)) is ('M', 'S', 'H') or ('F' or 'B', 'H' or 'T', 'S');
 
     private static char At<T>(ReadOnlySpan<T> line, int index)
         where T : unmanaged, System.Numerics.IBinaryInteger<T> => (char)ushort.CreateTruncating(line[index]);

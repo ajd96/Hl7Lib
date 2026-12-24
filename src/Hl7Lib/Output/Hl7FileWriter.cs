@@ -28,11 +28,14 @@ public static class Hl7FileWriter
         ArgumentNullException.ThrowIfNull(messages);
         options ??= new();
         string full = Path.GetFullPath(path);
-        await using var writer = new BatchFileWriter(full, options, envelope);
-        await writer.StartAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var m in messages)
-            await writer.AppendAsync(m.ToString(options.SegmentTerminator), cancellationToken).ConfigureAwait(false);
-        return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+        var writer = new BatchFileWriter(full, options, envelope);
+        await using (writer.ConfigureAwait(false))
+        {
+            await writer.StartAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var m in messages)
+                await writer.AppendAsync(m.ToString(options.SegmentTerminator), cancellationToken).ConfigureAwait(false);
+            return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 }
 
