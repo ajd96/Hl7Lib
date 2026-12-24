@@ -97,6 +97,32 @@ jobs:
           HL7LIB_SHARE_KEY=$key
           "@ >> $env:GITHUB_ENV
 
+      # Such files carry the same mark as links, but must be read like any other. Windows 11 does not have this feature.
+      - name: Create a volume with Data Deduplication
+        if: matrix.os != 'windows-11-arm'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-WindowsFeature FS-Data-Deduplication | Format-List Success, RestartNeeded
+          Set-Content "$env:RUNNER_TEMP\disk.txt" @"
+          create vdisk file="$env:RUNNER_TEMP\dedup.vhdx" maximum=4000 type=expandable
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick
+          assign letter=V
+          "@
+          diskpart /s "$env:RUNNER_TEMP\disk.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'The volume was not made.' }
+          Enable-DedupVolume V: | Out-Null
+          Set-DedupVolume V: -MinimumFileAgeDays 0
+          New-Item -ItemType Directory V:\in | Out-Null
+          $note = 'OBX|1|TX|NOTE||' + ('Fictional text. ' * 10000) + "`r"
+          1..5 | ForEach-Object { [IO.File]::WriteAllText("V:\in\$_.hl7", "MSH|^~\&|A|B|C|D|20260101||ORU^R01|M$_|P|2.5.1`rPID|1||12345`r$note") }
+          Start-DedupJob -Volume V: -Type Optimization -Wait | Format-List State
+          fsutil reparsepoint query V:\in\1.hl7
+          if (-not ((Get-Item V:\in\1.hl7 -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'The files were not deduplicated.' }
+          Add-Content $env:GITHUB_ENV 'HL7LIB_DEDUP_PATH=V:\in' -Encoding ascii
+
       - name: Release check, including all tests
         run: |
           & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File build/release-check.ps1

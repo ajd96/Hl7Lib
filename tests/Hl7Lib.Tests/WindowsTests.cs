@@ -308,6 +308,25 @@ public sealed class WindowsTests : IDisposable
         Assert.Equal([link], _dir.Files("in"));
     }
 
+    [Fact]
+    public async Task Files_on_a_volume_with_data_deduplication_are_read_and_cleaned_up()
+    {
+        string? folder = Environment.GetEnvironmentVariable("HL7LIB_DEDUP_PATH");
+        Assert.SkipWhen(folder is null, "Set HL7LIB_DEDUP_PATH to a folder with deduplicated messages.");
+        string[] files = Directory.GetFiles(folder!, "*.hl7");
+        Assert.NotEmpty(files);
+        Assert.All(files, f => Assert.True(File.GetAttributes(f).HasFlag(FileAttributes.ReparsePoint)));
+
+        var read = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(folder!), Ct);
+        Assert.Equal((files.Length, files.Length), (read.Total, read.SucceededCount));
+        var sent = await new Hl7FileTransfer().TransferFolderAsync(folder!, [_dir.Sub("out")], cancellationToken: Ct);
+        Assert.Equal(files.Length, sent.SucceededCount);
+
+        // Not deleted, so that the test can run again.
+        var report = new Hl7RetentionCleaner(new() { Directory = folder!, MaxAge = TimeSpan.FromDays(30), DryRun = true, TimeProvider = new Later() }).Run(Ct);
+        Assert.Equal((files.Length, 0), (report.Items.Count, report.FailedCount));
+    }
+
     private sealed class Later : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddDays(90);

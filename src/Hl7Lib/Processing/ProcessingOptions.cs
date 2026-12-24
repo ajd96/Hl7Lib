@@ -133,6 +133,19 @@ public sealed class Hl7ProcessingOptions
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxDegreeOfParallelism, 1);
+        // Checked here so that the run does not end halfway, with files written that are not reported.
+        foreach (var (value, name) in new (object?, string)[]
+        {
+            (Validation, nameof(Validation)), (Transfer, nameof(Transfer)), (Output, nameof(Output)), (Output?.File, "Output.File"),
+            (Output?.FileNaming, "Output.FileNaming"), (Output?.FileExtension, "Output.FileExtension"),
+            (Output?.SingleFileName, "Output.SingleFileName"), (Output?.BatchEnvelope, "Output.BatchEnvelope"),
+        })
+        {
+            if (value is null) throw new InvalidOperationException($"{name} cannot be null.");
+        }
+        if (ResultHandlers.Contains(null!)) throw new InvalidOperationException("ResultHandlers cannot contain null.");
+        if (FileNamingStrategy.Sanitize("x" + Output!.FileExtension) != "x" + Output.FileExtension)
+            throw new InvalidOperationException("Output.FileExtension has characters that a file name cannot have.");
         if (Output.Mode != OutputMode.None && string.IsNullOrWhiteSpace(Output.Directory))
             throw new InvalidOperationException("Output.Directory is required when Output.Mode writes files.");
         if (Validation.OnFailure == FailureAction.Quarantine && string.IsNullOrWhiteSpace(Validation.QuarantineDirectory))

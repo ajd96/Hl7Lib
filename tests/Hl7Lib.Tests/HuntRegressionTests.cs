@@ -1044,4 +1044,30 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.All(tasks[1..], t => Assert.True(t.IsCompletedSuccessfully));
         Assert.Equal(0, context.Posts);
     }
+
+    // ----- Third search, third round -----
+
+    [Fact]
+    public void Settings_that_would_end_a_run_halfway_are_refused_at_the_start()
+    {
+        Action<Hl7ProcessingOptions>[] mistakes =
+        [
+            o => o.ResultHandlers.Add(null!),
+            o => o.Output = null!,
+            o => o.Output.File = null!,
+            o => o.Output.FileNaming = null!,
+            o => o.Output.SingleFileName = null!,
+            o => o.Output.FileExtension = "/../x.hl7",
+            o => o.Output.FileExtension = ".hl7:hidden",
+            o => o.Validation = null!,
+            o => o.Transfer = null!,
+        ];
+        Assert.All(mistakes, mistake =>
+        {
+            var options = new Hl7ProcessingOptions { Output = { Mode = OutputMode.FilePerMessage, Directory = _dir.Sub("out") } };
+            _ = new Hl7Pipeline(options);
+            mistake(options);
+            Assert.Throws<InvalidOperationException>(() => new Hl7Pipeline(options));
+        });
+    }
 }
