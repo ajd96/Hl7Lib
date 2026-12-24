@@ -35,10 +35,10 @@ internal static class SafeRead
             if (!stream.CanSeek || stream.SafeFileHandle.Type != FileHandleType.RegularFile) throw new IOException("Not a regular file.");
             if (root is not null)
             {
-                // Windows does not allow an open file, or a folder above it, to be replaced, so checking again after opening
-                // is enough there. On Linux the file was reached without following links.
                 NativeFiles.ThrowIfLink(path);
                 NativeFiles.ThrowIfLinkBetween(root, path);
+                // The folders may have been links only while the file was opened. On Linux it was reached without following any.
+                if (OperatingSystem.IsWindows()) NativeFiles.ThrowIfElsewhere(root, path, stream.SafeFileHandle);
             }
             return stream;
         }
