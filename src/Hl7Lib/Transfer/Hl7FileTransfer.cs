@@ -177,10 +177,13 @@ public sealed class Hl7FileTransfer
         {
             try
             {
-                if (Fingerprint(file) != before)
-                    throw new IOException("it changed while it was being copied.");
                 // Opening it again fails if a program has opened it for writing since.
-                await Sources.SafeRead.Open(file, sourceRoot).DisposeAsync().ConfigureAwait(false);
+                (long, DateTime) now;
+                var source = Sources.SafeRead.Open(file, sourceRoot);
+                await using (source.ConfigureAwait(false)) now = Fingerprint(source);
+                // Compared with the file as each destination got it. It may have been finished only after "before" was read.
+                if (list.Exists(r => r.Copied is { } copied ? copied != now : Fingerprint(file) != before))
+                    throw new IOException("it changed while it was being copied.");
                 // A folder on the way may have been swapped for a link since the copy: never delete through it.
                 SafeFile.Delete(file, () => SafeFile.WhenFree(() =>
                 {
@@ -203,6 +206,8 @@ public sealed class Hl7FileTransfer
         var info = new FileInfo(file);
         return info.Exists ? (info.Length, info.LastWriteTimeUtc) : default;
     }
+
+    internal static (long Length, DateTime Date) Fingerprint(FileStream file) => (file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle));
 }
 
 /// <summary>Delivers files to a local folder, a Windows UNC share, or a share mounted on Linux.</summary>
@@ -258,7 +263,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 }
 
                 temp = SafeFile.TempPathFor(target);
-                var (hash, written) = await CopyWithHashAsync(sourceFile, SourceRoot, temp, _options.Permissions, cancellationToken).ConfigureAwait(false);
+                var (hash, copied) = await CopyWithHashAsync(sourceFile, SourceRoot, temp, _options.Permissions, cancellationToken).ConfigureAwait(false);
 
                 // The temp file has a random name, so if it can also be seen in the source file's folder, they are the same
                 // folder (however the two paths are written). Moving a file onto itself would end by deleting it.
@@ -271,7 +276,7 @@ public sealed class FileSystemDestination : ITransferDestination
                     if (!string.Equals(hash, copyHash, StringComparison.Ordinal))
                         throw new IOException("The copy's SHA-256 checksum does not match the source.");
                 }
-                if (_options.PreserveTimestamps) File.SetLastWriteTimeUtc(temp, written);
+                if (_options.PreserveTimestamps) File.SetLastWriteTimeUtc(temp, copied.Date);
 
                 string? final;
                 try
@@ -284,7 +289,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 }
                 return final is null
                     ? new(sourceFile, Name, TransferStatus.Skipped, target, attempts, "A file with the same name already exists.")
-                    : new(sourceFile, Name, TransferStatus.Succeeded, final, attempts, Sha256: hash);
+                    : new(sourceFile, Name, TransferStatus.Succeeded, final, attempts, Sha256: hash) { Copied = copied };
             }
             catch (OperationCanceledException)
             {
@@ -335,17 +340,17 @@ public sealed class FileSystemDestination : ITransferDestination
     }
 
     /// <summary>
-    /// Copies a file. Returns its hash and its date, taken from the file that was copied: by its name it could be another one by
+    /// Copies a file. Returns its hash, and its length and date, taken from the file that was copied: by its name it could be another one by
     /// now, or none, and .NET dates a missing file in 1601, so the clean-up would delete the copy as very old.
     /// </summary>
-    private static async Task<(string Hash, DateTime LastWriteUtc)> CopyWithHashAsync(string source, string? sourceRoot, string temp, FilePermissions permissions, CancellationToken ct)
+    private static async Task<(string Hash, (long Length, DateTime Date) Copied)> CopyWithHashAsync(string source, string? sourceRoot, string temp, FilePermissions permissions, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var input = Sources.SafeRead.Open(source, sourceRoot);
-        DateTime lastWrite;
+        (long Length, DateTime Date) copied;
         await using (input.ConfigureAwait(false))
         {
-            lastWrite = File.GetLastWriteTimeUtc(input.SafeFileHandle);
+            copied = (0, Hl7FileTransfer.Fingerprint(input).Date);
             var output = SafeFile.CreateNew(temp, permissions, BufferSize);
             await using (output.ConfigureAwait(false))
             {
@@ -353,6 +358,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 int read;
                 while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
                 {
+                    copied.Length += read;
                     hash.AppendData(buffer, 0, read);
                     await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                 }
@@ -360,7 +366,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 output.Flush(flushToDisk: true);
             }
         }
-        return (Convert.ToHexString(hash.GetHashAndReset()), lastWrite);
+        return (Convert.ToHexString(hash.GetHashAndReset()), copied);
     }
 
     private static async Task<string> HashFileAsync(string path, CancellationToken ct)

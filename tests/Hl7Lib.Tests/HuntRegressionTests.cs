@@ -1422,6 +1422,61 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Equal([ahead, wrong], _dir.Files("out"));
     }
 
+    // ----- Fourth search: transfers -----
+
+    [Fact]
+    public async Task A_file_that_is_finished_while_the_transfer_waits_for_it_is_moved()
+    {
+        string path = Write("in", "slow.hl7", string.Empty);
+        Task<TransferReport> transfer;
+        using (var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            writer.Write(Encoding.ASCII.GetBytes(Msh[..20]));
+            writer.Flush();
+            transfer = new Hl7FileTransfer(new() { Mode = TransferMode.Move, RetryCount = 20, RetryDelay = TimeSpan.FromMilliseconds(100) })
+                .TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+            await Task.Delay(300, Ct);
+            writer.Write(Encoding.ASCII.GetBytes(Msh[20..]));
+        }
+
+        var result = Assert.Single((await transfer).Results);
+        Assert.Equal((TransferStatus.Succeeded, null), (result.Status, result.Error));
+        // It used to stay behind, so that each later run failed: the destination has a file with that name.
+        Assert.False(File.Exists(path));
+        Assert.Equal(Msh, await File.ReadAllTextAsync(Path.Combine(_dir.Path, "out", "slow.hl7"), Ct));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_file_that_changes_after_a_destination_received_it_is_kept(bool sameLength)
+    {
+        string path = Write("in", "x.hl7");
+        var transfer = new Hl7FileTransfer(new() { Mode = TransferMode.Move });
+        using var second = new ChangingDestination(() => File.WriteAllText(path, sameLength ? Msh.Replace("M1", "M2", StringComparison.Ordinal) : Msh + "NTE|1\r"));
+        using var first = new FileSystemDestination(_dir.Sub("out"));
+
+        var results = (await transfer.TransferFilesAsync([path], [first, second], Ct)).Results;
+        Assert.All(results, r => Assert.Contains("it changed while it was being copied", r.Error, StringComparison.Ordinal));
+        Assert.True(File.Exists(path));
+    }
+
+    private sealed class ChangingDestination(Action change) : ITransferDestination
+    {
+        public string Name => "changing";
+
+        public Task<TransferResult> SendAsync(string sourceFile, string relativeFolder, CancellationToken cancellationToken)
+        {
+            Thread.Sleep(20); // file dates are not finer than the system's clock tick
+            change();
+            return Task.FromResult(new TransferResult(sourceFile, Name, TransferStatus.Succeeded));
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
     // ----- Fourth search: folders -----
 
     [Fact]

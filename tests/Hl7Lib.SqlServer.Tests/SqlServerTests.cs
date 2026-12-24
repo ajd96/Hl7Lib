@@ -176,6 +176,35 @@ public sealed class SqlServerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Long_float_keys_find_their_own_row()
+    {
+        RequireDatabase();
+        // SQL Server reads .NET's shortest text for the first two as the number next to it.
+        double[] keys = [97287391758533400d, -9.99855756759576E+17, 0.1, 1d / 3, 2.5E-9, 0, 123456];
+        await ExecuteAsync($"ALTER TABLE {_table} ADD FloatKey float NULL");
+        foreach (double key in keys)
+            await ExecuteAsync($"INSERT INTO {_table} (MessageText, FloatKey) VALUES (@m, @k)", ("@m", Adt(1)), ("@k", key));
+
+        var options = new Hl7ProcessingOptions();
+        options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
+        {
+            ConnectionString = ConnectionString!,
+            Command = $"UPDATE {_table} SET Status = @status WHERE FloatKey = @id",
+        }));
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            Query = $"SELECT FloatKey, MessageText FROM {_table}",
+            IdColumn = "FloatKey",
+        }), Ct);
+
+        Assert.All(result.Messages, m => Assert.Null(m.HandlerError));
+        Assert.Equal(keys.Length, result.SucceededCount);
+        Assert.Contains("0.1", result.Messages.Select(m => m.SourceId)); // short numbers stay short
+        Assert.Contains("123456", result.Messages.Select(m => m.SourceId));
+    }
+
+    [Fact]
     public async Task Stopping_early_does_not_fetch_the_rows_that_are_left()
     {
         RequireDatabase();

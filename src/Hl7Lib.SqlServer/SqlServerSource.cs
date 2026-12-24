@@ -214,8 +214,20 @@ public sealed partial class SqlServerSource : IHl7Source
         DateTime date when sqlType is "datetime" or "smalldatetime" => date.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture),
         byte[] bytes => "0x" + Convert.ToHexString(bytes),
         DateTime or DateTimeOffset => ((IFormattable)value).ToString("O", CultureInfo.InvariantCulture),
+        double number => FormatFloat(number),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
     };
+
+    /// <summary>
+    /// A float key. SQL Server doesn't always read back .NET's shortest text for a number: about 1 in 200 with 16 digits, and some
+    /// with an exponent, come out as the number next to it. It does with all 17 digits.
+    /// </summary>
+    private static string FormatFloat(double value)
+    {
+        string text = value.ToString("G15", CultureInfo.InvariantCulture);
+        return !text.Contains('E', StringComparison.Ordinal) && double.Parse(text, CultureInfo.InvariantCulture).Equals(value)
+            ? text : value.ToString("G17", CultureInfo.InvariantCulture);
+    }
 
     /// <summary>Reads the message column; the text is null when it could not be read.</summary>
     private async Task<(string? Text, string? Error)> ReadMessageAsync(SqlDataReader reader, int ordinal, bool binary, CancellationToken ct)
