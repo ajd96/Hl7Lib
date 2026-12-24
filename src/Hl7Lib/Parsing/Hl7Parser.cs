@@ -235,19 +235,21 @@ public static class Hl7Parser
         static bool IsEnd(ReadOnlySpan<T> line, int index) => index >= line.Length || At(line, index) is '\r' or '\n' or MllpStart or MllpEnd;
 
         // A trailer has a number, a comment and, in a batch, totals. "BTS|||F" is the last line of a text and the rest of its segment,
-        // and "BTS." the end of a sentence.
+        // and "BTS." the end of a sentence. With another separator than |, which hardly any sender uses, it must have the number.
         static bool IsTrailer(ReadOnlySpan<T> line, int fields)
         {
             char separator = At(line, 3);
             if (!CanBeDelimiter(line, 3) || ".,:;-/()?'\"+=_".Contains(separator)) return false;
+            bool hasNumber = false;
             for (int i = 4, field = 1; !IsEnd(line, i) && !StartsMessage(line, i); i++)
             {
                 char c = At(line, i);
                 if (c == separator) field++;
-                else if (c != ' ' && field > fields) return false;
+                else if (c == '|' || (c != ' ' && field > fields)) return false;
                 else if (c != ' ' && !char.IsAsciiDigit(c) && ((field == 1 && separator != '|') || (field == 3 && !".~^&+-".Contains(c)))) return false;
+                else if (field == 1 && char.IsAsciiDigit(c)) hasNumber = true;
             }
-            return true;
+            return hasNumber || separator == '|';
         }
 
         // In bytes, whatever is not ASCII may be part of any character.

@@ -1167,6 +1167,9 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("BTS 2")]
     [InlineData("BTS.")]
     [InlineData("BTS-1")]
+    [InlineData("BTS*")]
+    [InlineData("FTS^^|see above")]
+    [InlineData("BTS#1#|N||according to")]
     [InlineData("FTS (2)")]
     [InlineData("BTS|||F")]
     [InlineData("BTS|mmol/L|3.5||||F")]
@@ -1217,7 +1220,8 @@ public sealed class HuntRegressionTests : IDisposable
     public void Real_batch_segments_still_end_a_message(string end)
     {
         Assert.Equal(["M1"], Hl7Parser.ParseMany($"BHS|^~\\&|A\r{Msh}{end}").Select(m => m.ControlId));
-        // Another field separator than the usual one.
+        // Another field separator than the usual one. A trailer must then have its number, or it is taken for text.
+        if (end.Contains("BTS||", StringComparison.Ordinal)) return;
         string other = $"BHS|^~\\&|A\r{Msh}{end}".Replace('|', '#');
         Assert.Equal(["M1"], Hl7Parser.ParseMany(other).Select(m => m.ControlId));
     }
