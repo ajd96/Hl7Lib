@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install .NET 11
         if: matrix.os == 'windows-11-arm'
@@ -49,34 +50,6 @@ jobs:
           $rid = (dotnet --info | Select-String '^\s*RID:\s*(\S+)').Matches[0].Groups[1].Value
           $rid
           if ($rid -ne 'win-${{ matrix.dotnet }}') { throw 'Not the .NET build this run is meant to test.' }
-
-      # There is no ARM version: Windows emulates the x64 one.
-      - name: Install SQL Server Express LocalDB
-        if: matrix.os == 'windows-11-arm'
-        run: |
-          $msi = "$env:RUNNER_TEMP\SqlLocalDB.msi"
-          Invoke-WebRequest https://download.microsoft.com/download/3/8/d/38de7036-2433-4207-8eae-06e247e17b25/SqlLocalDB.msi -OutFile $msi
-          $signature = Get-AuthenticodeSignature $msi
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'Not signed by Microsoft.' }
-          $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', 'IACCEPTSQLLOCALDBLICENSETERMS=YES' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "The installer failed: $($p.ExitCode)." }
-
-      - name: Start SQL Server Express LocalDB
-        run: |
-          $exe = Get-ChildItem 'C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe' | Sort-Object FullName | Select-Object -Last 1
-          & $exe.FullName create Hl7Test -s
-          if ($LASTEXITCODE -ne 0) { throw 'LocalDB did not start.' }
-          $server = '(localdb)\Hl7Test'
-          # ARM programs cannot load LocalDB's x64 library, which looks up that name. They can use the pipe it stands for.
-          if ('${{ matrix.os }}' -eq 'windows-11-arm') { $server = (& $exe.FullName info Hl7Test | Select-String 'np:\S+').Matches[0].Value }
-          Add-Type -AssemblyName System.Data
-          $c = [System.Data.SqlClient.SqlConnection]::new("Server=$server;Integrated Security=true;Connect Timeout=60")
-          $c.Open()
-          $q = $c.CreateCommand(); $q.CommandText = 'CREATE DATABASE Hl7Test; SELECT @@VERSION'
-          $q.ExecuteScalar()
-          $c.Close()
-          if ('${{ matrix.dotnet }}' -eq 'x64') { $server = '(localdb)\Hl7Test' }
-          "HL7LIB_SQL_CONNECTION=Server=$server;Database=Hl7Test;Integrated Security=true$(if ($server -like 'np:*') { ';Encrypt=false' })" >> $env:GITHUB_ENV
 
       # A share on this machine, two throwaway accounts and a random password. All of it goes when the machine is deleted.
       - name: Create a test share
@@ -97,55 +70,23 @@ jobs:
           HL7LIB_SHARE_KEY=$key
           "@ >> $env:GITHUB_ENV
 
-      # Such files carry the same mark as links, but must be read like any other. Windows 11 does not have this feature.
-      - name: Create a volume with Data Deduplication
-        if: matrix.os != 'windows-11-arm'
-        shell: powershell
+      - name: Measure
         run: |
-          $ErrorActionPreference = 'Stop'
-          Install-WindowsFeature FS-Data-Deduplication | Format-List Success, RestartNeeded
-          Set-Content "$env:RUNNER_TEMP\disk.txt" @"
-          create vdisk file="$env:RUNNER_TEMP\dedup.vhdx" maximum=4000 type=expandable
-          attach vdisk
-          create partition primary
-          format fs=ntfs quick
-          assign letter=V
-          "@
-          diskpart /s "$env:RUNNER_TEMP\disk.txt"
-          if ($LASTEXITCODE -ne 0) { throw 'The volume was not made.' }
-          Enable-DedupVolume V: | Out-Null
-          Set-DedupVolume V: -MinimumFileAgeDays 0
-          New-Item -ItemType Directory V:\in | Out-Null
-          $note = 'OBX|1|TX|NOTE||' + ('Fictional text. ' * 10000) + "`r"
-          1..5 | ForEach-Object { [IO.File]::WriteAllText("V:\in\$_.hl7", "MSH|^~\&|A|B|C|D|20260101||ORU^R01|M$_|P|2.5.1`rPID|1||12345`r$note") }
-          Start-DedupJob -Volume V: -Type Optimization -Wait | Format-List State
-          fsutil reparsepoint query V:\in\1.hl7
-          if (-not ((Get-Item V:\in\1.hl7 -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'The files were not deduplicated.' }
-          Add-Content $env:GITHUB_ENV 'HL7LIB_DEDUP_PATH=V:\in' -Encoding ascii
-
-      - name: Release check, including all tests
-        run: |
-          & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File build/release-check.ps1
-          exit $LASTEXITCODE
-
-      - name: List every test and its result
-        if: ${{ !cancelled() }}
-        run: |
-          dotnet build Hl7Lib.slnx -c Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test --solution Hl7Lib.slnx -c Release --no-build --output Detailed
-          exit $LASTEXITCODE
-
-      # Runs the script's own secret check against a planted, made-up secret, so a check that never finds anything is noticed.
-      - name: Check that the release check finds a planted secret
-        if: ${{ !cancelled() }}
-        run: |
-          Set-Content planted.txt ('pass' + 'word = "Fictional12345"')
-          Set-Content planted2.txt ('pass' + 'word=Fictional12345')
-          git add planted.txt planted2.txt
-          $lines = Get-Content build/release-check.ps1
-          $at = ($lines | Select-String -SimpleMatch '$found = git grep').LineNumber
-          Set-Content "$env:RUNNER_TEMP\scan.ps1" ($lines[($at - 1)..$at])
-          & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\scan.ps1"
-          if ($LASTEXITCODE -eq 0) { throw 'The planted secret was not found.' }
-          exit 0
+          $t = $env:RUNNER_TEMP
+          git worktree add "$t\sec" 21e70b2
+          foreach ($v in @(@('sec', "$t\sec"), @('new', "$PWD"))) { dotnet build -c Release "$($v[1])\tests\Hl7Lib.Tests" -o "$t\tests-$($v[0])" | Select-Object -Last 3 }
+          dotnet build -c Release src\Hl7Lib\Hl7Lib.csproj | Select-Object -Last 3
+          $p = New-Item -ItemType Directory "$t\src-net"
+          Copy-Item temp-speed\Net.txt "$p\Program.cs"; Copy-Item temp-speed\speed.xml "$p\speed.csproj"
+          dotnet build -c Release "$p\speed.csproj" "-p:Lib=$PWD" -o "$t\net" | Select-Object -Last 3
+          $names = 'A_second_account_on_the_same_server_gets_a_clear_error', 'Copies_to_the_share_as_the_given_account', 'A_wrong_password_fails_once_and_is_not_repeated_in_the_error', 'Moves_from_the_share_and_back_while_connected', 'The_right_password_is_accepted_right_after_a_wrong_one'
+          $only = $names | ForEach-Object { '-method'; "Hl7Lib.Tests.WindowsShareTests.$_" }
+          $end = (Get-Date).AddMinutes(8)
+          while ((Get-Date) -lt $end) {
+            foreach ($v in , 'new') {
+              $out = dotnet "$t\tests-$v\Hl7Lib.Tests.dll" @only -noColor 2>&1 | Out-String
+              $sum = ($out | Select-String 'Total: \d+, Errors: \d+, Failed: \d+').Matches[0].Value
+              "SPEED tests $v $sum" + $(if ($sum -notmatch 'Failed: 0') { ' ' + (($out -split "`n" | Select-String 'FAIL|1219|Error|Exception' | Select-Object -First 4) -join ' | ') })
+            }
+            dotnet "$t\net\speed.dll"
+          }

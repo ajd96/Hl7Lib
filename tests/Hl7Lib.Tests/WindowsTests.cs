@@ -706,6 +706,19 @@ public sealed class WindowsShareTests : IDisposable
     }
 
     [Fact]
+    public void The_right_password_is_accepted_right_after_a_wrong_one()
+    {
+        // On Windows 11 it was refused about one time in five, as if it were for a second account.
+        for (int i = 0; i < 3; i++)
+        {
+            NetworkShareConnection.Connect(Share!, User()).Dispose();
+            Assert.ThrowsAny<Exception>(() => NetworkShareConnection.Connect(Share!, User("not-the-right-one")));
+            using var connection = NetworkShareConnection.Connect(Share!, User());
+            Assert.True(Directory.Exists(Share));
+        }
+    }
+
+    [Fact]
     public async Task An_account_without_rights_to_the_share_cannot_write_to_it()
     {
         // Windows accepts the sign-in and refuses the first use of the share.
