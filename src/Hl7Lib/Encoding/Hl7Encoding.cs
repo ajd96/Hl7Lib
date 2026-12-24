@@ -219,7 +219,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         var declared = _charset.Length == 0 ? null : Hl7Charset.FromName(_charset);
         try
         {
-            text = (declared ?? StrictUtf8).GetString(bytes);
+            text = Hl7Charset.GetStringStrict(declared ?? StrictUtf8, bytes);
         }
         catch (DecoderFallbackException)
         {

@@ -79,7 +79,6 @@ internal sealed class BatchFileWriter : IAsyncDisposable
     private readonly BatchEnvelopeOptions? _envelope;
     private FileStream? _stream;
     private int _count;
-    private bool _completed;
 
     public BatchFileWriter(string finalPath, Hl7FileWriteOptions options, BatchEnvelopeOptions? envelope)
     {
@@ -135,7 +134,6 @@ internal sealed class BatchFileWriter : IAsyncDisposable
         _stream.Flush(flushToDisk: true);
         await _stream.DisposeAsync().ConfigureAwait(false);
         _stream = null;
-        _completed = true;
         return SafeFile.CommitTemp(_tempPath, _finalPath, _options.OverwritePolicy);
     }
 
@@ -168,6 +166,6 @@ internal sealed class BatchFileWriter : IAsyncDisposable
         {
             // It is still trying to write what did not fit on a full disk. The file is not wanted, so delete it all the same.
         }
-        if (!_completed || File.Exists(_tempPath)) SafeFile.TryDelete(_tempPath);
+        SafeFile.TryDelete(_tempPath);
     }
 }

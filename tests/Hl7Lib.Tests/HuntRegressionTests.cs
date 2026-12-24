@@ -41,6 +41,22 @@ public sealed class HuntRegressionTests : IDisposable
     // ----- Files never replace each other -----
 
     [Theory]
+    [InlineData("^^")]
+    [InlineData("~")]
+    [InlineData("&")]
+    public void Reading_a_field_does_not_change_whether_it_is_empty(string raw)
+    {
+        var untouched = Hl7Message.Parse($"{Msh}NTE|1||{raw}\r").Segments[1];
+        var read = Hl7Message.Parse($"{Msh}NTE|1||{raw}\r").Segments[1];
+        Assert.NotEmpty(read.Field(3).Repetitions);
+        Assert.True(untouched.Field(3).IsEmpty);
+        untouched.TrimTrailingEmptyFields();
+        read.TrimTrailingEmptyFields();
+        Assert.Equal("NTE|1", untouched.ToString());
+        Assert.Equal("NTE|1", read.ToString());
+    }
+
+    [Theory]
     [InlineData(OverwritePolicy.Rename)]
     [InlineData(OverwritePolicy.Fail)]
     [InlineData(OverwritePolicy.Skip)]
@@ -74,6 +90,38 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Equal(policy == OverwritePolicy.Rename ? writers * names : names, reported.Count);
         Assert.All(reported, r => Assert.Equal(r.Text, File.ReadAllText(r.Path)));
         Assert.Equal(reported.Count, Directory.GetFiles(folder).Length);
+    }
+
+    [Theory]
+    [InlineData("8859/3", "A5")]
+    [InlineData("8859/6", "A1")]
+    [InlineData("8859/7", "AE")]
+    [InlineData("8859/8", "A1")]
+    [InlineData("KS X 1001", "FF")]
+    [InlineData("BIG-5", "FF")]
+    public void Bytes_that_a_character_set_does_not_define_are_an_error(string charset, string hex)
+    {
+        byte[] bytes = [.. Encoding.ASCII.GetBytes($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5.1||||||{charset}\rNTE|1||"), .. Convert.FromHexString(hex), (byte)'\r'];
+        Assert.Throws<Hl7ParseException>(() => Hl7Charset.Decode(bytes));
+
+        var message = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5.1||||||{charset}\rNTE|1||\\X{hex}\\\r");
+        Assert.Equal($"\\X{hex}\\", message["NTE-3"]);
+    }
+
+    [Fact]
+    public void The_Greek_euro_sign_and_quotes_are_read_and_written()
+    {
+        byte[] bytes = [.. Encoding.ASCII.GetBytes("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5.1||||||8859/7\rNTE|1||"), 0xA1, 0xE1, 0xA2, 0xA4, 0xA5, 0xAA, (byte)'\r'];
+        string text = Hl7Charset.Decode(bytes);
+        Assert.EndsWith("\u2018\u03B1\u2019\u20AC\u20AF\u037A\r", text, StringComparison.Ordinal);
+        Assert.Equal(bytes, Hl7Charset.Encode(text));
+    }
+
+    [Fact]
+    public void User_defined_Big5_characters_are_kept()
+    {
+        byte[] bytes = [.. Encoding.ASCII.GetBytes("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5.1||||||BIG-5\rNTE|1||"), 0xFA, 0x40, 0x81, 0x40, 0xFE, 0xFE, (byte)'\r'];
+        Assert.Equal(bytes, Hl7Charset.Encode(Hl7Charset.Decode(bytes)));
     }
 
     [Fact]

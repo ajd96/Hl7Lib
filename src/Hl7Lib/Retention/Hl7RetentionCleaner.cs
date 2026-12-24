@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Enumeration;
 using System.Text.RegularExpressions;
 using Hl7Lib.Audit;
@@ -164,13 +165,13 @@ public sealed class Hl7RetentionCleaner
                 else if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                 else (written, length) = (info.LastWriteTimeUtc, info.Length);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
-                continue; // deleted or changed while we looked: nothing to do
+                continue; // deleted while we looked: nothing to do
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                error = "Access to the file is denied, so its age is not known."; // it may have expired
+                error = $"The age of the file could not be read: {ex.GetType().Name}."; // it may have expired
             }
             if (written >= limit) continue;
 
@@ -199,7 +200,7 @@ public sealed class Hl7RetentionCleaner
                 Outcome = error is not null ? "Failed" : _options.DryRun ? "DryRun" : "Deleted",
                 File = file,
                 Detail = error is null
-                    ? $"lastWriteUtc={written:O}; ageDays={(now - written).TotalDays:F1}"
+                    ? $"lastWriteUtc={written:O}; ageDays={(now - written).TotalDays.ToString("F1", CultureInfo.InvariantCulture)}"
                     : error,
                 Counts = new Dictionary<string, long> { ["bytes"] = length },
             });

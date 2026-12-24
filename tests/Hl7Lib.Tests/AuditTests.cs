@@ -28,6 +28,52 @@ public sealed class AuditTests : IDisposable
         public void Write(Hl7AuditEvent auditEvent) => throw new IOException("audit disk full");
     }
 
+    private sealed class CancellingHandler(CancellationTokenSource stop) : IHl7ResultHandler
+    {
+        public ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken)
+        {
+            stop.Cancel();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task A_run_cancelled_after_the_combined_file_was_written_names_that_file()
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var sink = new ListSink();
+        var options = new Hl7ProcessingOptions { Audit = sink };
+        options.Output.Mode = OutputMode.SingleFile;
+        options.Output.Directory = _dir.Sub("out");
+        options.ResultHandlers.Add(new CancellingHandler(stop));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new Hl7Pipeline(options).RunAsync(
+            Hl7Source.FromString("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5.1\r"), stop.Token));
+
+        var ended = sink.Events.Single(e => e.Type == Hl7AuditEventType.RunCompleted);
+        Assert.Equal(("Cancelled", _dir.Files("out").Single()), (ended.Outcome, ended.File));
+    }
+
+    [Fact]
+    public void Clean_up_events_look_the_same_in_every_culture()
+    {
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        string file = Path.Combine(_dir.Path, "old.hl7");
+        File.WriteAllText(file, "x");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-5));
+        var sink = new ListSink();
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE") { NumberFormat = { NumberDecimalSeparator = "," } };
+            new Hl7Lib.Retention.Hl7RetentionCleaner(new() { Directory = _dir.Path, MaxAge = TimeSpan.FromDays(1), Audit = sink }).Run(Ct);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+        Assert.EndsWith("ageDays=5.0", sink.Events.Single(e => e.File == file).Detail, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Pipeline_records_start_each_message_transfers_and_summary()
     {
