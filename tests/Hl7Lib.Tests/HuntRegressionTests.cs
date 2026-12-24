@@ -1149,8 +1149,9 @@ public sealed class HuntRegressionTests : IDisposable
                     RecurseSubdirectories = recursive,
                     AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
                 };
-                Assert.Equal(Directory.EnumerateFiles(root, pattern, options).Order(StringComparer.Ordinal),
-                    FolderFiles.List(root, pattern, recursive, followSymbolicLinks: false).Select(f => f.Path).Order(StringComparer.Ordinal));
+                // Full paths: on Windows, .NET leaves a / from the pattern in the path.
+                Assert.Equal(Directory.EnumerateFiles(root, pattern, options).Select(Path.GetFullPath).Order(StringComparer.Ordinal),
+                    FolderFiles.List(root, pattern, recursive, followSymbolicLinks: false).Select(f => Path.GetFullPath(f.Path)).Order(StringComparer.Ordinal));
             }
         }
     }
