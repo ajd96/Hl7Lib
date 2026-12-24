@@ -119,6 +119,22 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task A_file_that_is_let_go_soon_is_waited_for()
+    {
+        // On a busy computer, a new process holds a finished file for longer than a moment.
+        string path = Write("in", "a.hl7", "content");
+        for (int i = 0; i < 5; i++)
+        {
+            var held = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            var release = Task.Run(async () => { await Task.Delay(100, Ct); held.Dispose(); }, Ct);
+            await SafeRead.Open(path).DisposeAsync();
+            await release;
+        }
+        using var longer = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        Assert.Throws<IOException>(() => SafeRead.Open(path));
+    }
+
+    [Fact]
     public async Task Files_in_a_folder_that_only_lists_names_fail_alone()
     {
         Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may read every folder.");

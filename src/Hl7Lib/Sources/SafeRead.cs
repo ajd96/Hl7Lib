@@ -68,14 +68,15 @@ internal static class SafeRead
 
     /// <summary>
     /// A new process holds everything its parent has open until its own program starts, so a finished file can look
-    /// unfinished for a moment after any program is started. Look again before refusing it.
+    /// unfinished for a moment after any program is started; on a busy computer, for a tenth of a second. Look again, for up to
+    /// about a third of a second, before refusing it.
     /// </summary>
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     private static bool IsStillBeingWritten(SafeFileHandle handle)
     {
         for (int look = 0; look < 6; look++)
         {
-            if (look > 0) Thread.Sleep(10);
+            if (look > 0) Thread.Sleep(5 << look);
             if (!NativeFiles.IsBeingWritten(handle)) return false;
         }
         return true;
