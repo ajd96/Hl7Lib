@@ -144,6 +144,28 @@ public sealed class LinuxTests : IDisposable
         Assert.Throws<IOException>(() => SafeRead.Open(path));
     }
 
+    [Theory]
+    [InlineData("true", false)]
+    [InlineData("printf more >> \"$1\"", true)]
+    [InlineData("printf CONTENT > \"$1\"", true)] // as long as before
+    public async Task A_change_after_a_file_was_opened_is_noticed(string change, bool noticed)
+    {
+        string path = Write("in", "a.hl7", "content");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-5));
+        await using var file = SafeRead.Open(path, null, out var date);
+        var read = await SafeRead.ReadBoundedAsync(file, 100, Ct);
+        await RunAsync("sh", "-c", change, "sh", path);
+        Assert.Equal(noticed, SafeRead.HasChanged(file, read!.Value.Length, date));
+    }
+
+    [Fact]
+    public async Task A_file_as_large_as_the_limit_is_read()
+    {
+        string path = Write("in", "a.hl7", "content");
+        Assert.Equal(7, (await SafeRead.ReadFileAsync(path, null, 7, Ct))?.Length);
+        Assert.Null(await SafeRead.ReadFileAsync(path, null, 6, Ct));
+    }
+
     [Fact]
     public async Task Half_a_message_is_never_read_or_sent_when_the_file_is_written_again()
     {
