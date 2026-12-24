@@ -267,7 +267,7 @@ public sealed class MessageTypeRules : IHl7Validator
                 foreach (string raw in RawValues(seg, p))
                 {
                     string value = seg.Plain(raw);
-                    if (value.Length == 0) continue;
+                    if (value.Length == 0 || Hl7Segment.IsDeleteMarker(raw)) continue; // no value
                     long start = Stopwatch.GetTimestamp();
                     bool valid = isValid(value);
                     checking += Stopwatch.GetTimestamp() - start;

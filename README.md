@@ -187,6 +187,7 @@ ValidationResult result = rules.Validate(msg);
 - A path that names a segment number (`OBX[1]-11`) checks that one only; `OBX-11` checks them all.
 - If you set a custom `Validation.Validator` as well as a `RuleSet`, both run.
 - `RequireField` needs real content: `^^^`, spaces and the HL7 delete marker `""` count as missing, and so does a message without the segment. For optional segments, use `RequireField("OBX-11", onlyIfSegmentPresent: true)`.
+- The other field rules check a value only where there is one: an empty field and the delete marker `""` pass them. Add `RequireField` if there must be a value.
 - A path that names a component but no repetition (`PID-3-1`) checks every repetition. `RequireField` is satisfied if one of them has a value.
 
 Each issue has a severity, a location (e.g. `OBX[2]-11`) and a rule code. Issue text never includes field values, so reports and logs don't expose patient data.

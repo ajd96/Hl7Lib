@@ -325,6 +325,18 @@ public sealed class HardeningTests : IDisposable
     }
 
     [Theory]
+    [InlineData("\"\"", true)]      // "delete the value you have" is valid in every field
+    [InlineData("", true)]
+    [InlineData("\"\"x", false)]
+    public void Value_rules_accept_the_delete_marker(string value, bool valid)
+    {
+        string pid = $"PID|1||{value}||||{value}|{value}";
+        Assert.Equal(valid, Valid(r => r.IsDateTime("PID-7"), pid));
+        Assert.Equal(valid, Valid(r => r.AllowedValues("PID-8", "M", "F"), pid));
+        Assert.Equal(valid, Valid(r => r.Matches("PID-3-1", "^[0-9]+$"), pid));
+    }
+
+    [Theory]
     [InlineData("20260101\n")]
     [InlineData("\u0662\u0660\u0662\u0666")]
     public void Dates_must_be_plain_digits(string value) => Assert.False(Hl7DateTime.IsValid(value));
