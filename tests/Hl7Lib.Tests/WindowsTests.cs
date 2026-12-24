@@ -515,9 +515,9 @@ public sealed class WindowsTests : IDisposable
     [Fact]
     public async Task Paths_longer_than_260_characters_work()
     {
-        string folder = Path.Combine([_dir.Path, .. Enumerable.Repeat(new string('d', 60), 5)]);
+        string folder = Path.Combine([_dir.Path, .. Enumerable.Repeat(new string('d', 60), 9)]);
         string? written = await Hl7FileWriter.WriteAsync(Hl7Message.Parse(TestData.AdtA01), Path.Combine(folder, "a.hl7"), cancellationToken: Ct);
-        Assert.True(written!.Length > 260);
+        Assert.True(written!.Length > 512);
 
         var result = await new Hl7FileTransfer().TransferFileAsync(written, Path.Combine(folder, "copy"), Ct);
         Assert.True(result.Succeeded, result.Error);
