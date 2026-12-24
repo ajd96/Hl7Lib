@@ -62,7 +62,7 @@ internal static class SafeRead
     public static bool HasChanged(FileStream file, long bytesRead, DateTime date)
     {
         if (!OperatingSystem.IsLinux()) return false;
-        if (file.Length != bytesRead || File.GetLastWriteTimeUtc(file.SafeFileHandle) != date) return true;
+        if (file.Length > bytesRead || File.GetLastWriteTimeUtc(file.SafeFileHandle) != date) return true;
         try
         {
             return NativeFiles.IsBeingWritten(file.SafeFileHandle);
@@ -112,14 +112,15 @@ internal static class SafeRead
     /// about a third of a second, before refusing it.
     /// </summary>
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
-    private static bool IsStillBeingWritten(SafeFileHandle handle)
+    private static bool IsStillBeingWritten(SafeFileHandle handle, out DateTime date)
     {
-        for (int look = 0; look < 6; look++)
+        for (int look = 0; ; look++)
         {
-            if (look > 0) Thread.Sleep(5 << look);
+            date = File.GetLastWriteTimeUtc(handle); // before asking, so that no change after that is missed
             if (!NativeFiles.IsBeingWritten(handle)) return false;
+            if (look == 5) return true;
+            Thread.Sleep(10 << look);
         }
-        return true;
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
@@ -128,10 +129,9 @@ internal static class SafeRead
         SafeFileHandle handle = root is null ? NativeFiles.OpenRead(path) : NativeFiles.OpenReadBeneath(root, path);
         try
         {
-            date = File.GetLastWriteTimeUtc(handle); // before asking about writers, so that no change after that is missed
             // The first is the check .NET makes when it opens a file for shared reading: fail if a .NET program is still
             // writing it. Other programs take no lock, so ask the kernel about them.
-            if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || IsStillBeingWritten(handle))
+            if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || IsStillBeingWritten(handle, out date))
                 throw new IOException("The file is being used by another process.");
             return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
         }

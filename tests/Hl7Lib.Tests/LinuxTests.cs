@@ -119,7 +119,7 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
-    public void A_file_that_is_let_go_soon_is_waited_for()
+    public async Task A_file_that_is_let_go_soon_is_waited_for()
     {
         // On a busy computer, a new process holds a finished file for longer than a moment.
         string path = Write("in", "a.hl7", "content");
@@ -128,9 +128,18 @@ public sealed class LinuxTests : IDisposable
             var held = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
             var release = new Thread(() => { Thread.Sleep(80); held.Dispose(); });
             release.Start();
-            SafeRead.Open(path).Dispose();
+            await SafeRead.Open(path).DisposeAsync();
             release.Join();
         }
+        // What is written until then counts as it is, not as a change afterwards.
+        var last = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        var sender = new Thread(() => { Thread.Sleep(50); RandomAccess.Write(last, "content that is longer"u8, 0); last.Dispose(); });
+        sender.Start();
+        var sent = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFileAsync(path, _dir.Sub("out"), Ct);
+        sender.Join();
+        Assert.True(sent.Succeeded, sent.Error);
+        Assert.Equal("content that is longer", await File.ReadAllTextAsync(sent.DestinationFile!, Ct));
+
         using var longer = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
         Assert.Throws<IOException>(() => SafeRead.Open(path));
     }
