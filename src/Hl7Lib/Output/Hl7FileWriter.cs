@@ -60,13 +60,9 @@ public static class Hl7FileReader
 
     private static async Task<string> ReadTextAsync(string path, System.Text.Encoding? encoding, long maxBytes, CancellationToken ct)
     {
-        var stream = Sources.SafeRead.Open(path);
-        await using (stream.ConfigureAwait(false))
-        {
-            byte[] bytes = await Sources.SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false)
-                ?? throw new IOException($"The file is larger than the {maxBytes:N0}-byte limit.");
-            return Hl7Charset.Decode(bytes, encoding);
-        }
+        byte[] bytes = await Sources.SafeRead.ReadFileAsync(path, root: null, maxBytes, ct).ConfigureAwait(false)
+            ?? throw new IOException($"The file is larger than the {maxBytes:N0}-byte limit.");
+        return Hl7Charset.Decode(bytes, encoding);
     }
 }
 

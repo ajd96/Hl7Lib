@@ -168,6 +168,7 @@ public sealed class Hl7RetentionCleaner
                 if (Sources.FolderFiles.HasUnreadableName(file)) error = Sources.FolderFiles.UnreadableName;
                 else if (NativeFiles.IsLink(file, info.Attributes)) continue;
                 else (written, length) = (info.LastWriteTimeUtc, info.Length);
+                if (written > now && written - now > TimeSpan.FromDays(1)) error = "The file is dated in the future, so its age is not known."; // it may have expired
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
@@ -177,7 +178,7 @@ public sealed class Hl7RetentionCleaner
             {
                 error = $"The age of the file could not be read: {ex.GetType().Name}."; // it may have expired
             }
-            if (written >= limit) continue;
+            if (written >= limit && error is null) continue;
 
             if (error is null && !_options.DryRun)
             {

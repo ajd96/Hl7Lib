@@ -8,7 +8,7 @@ namespace Hl7Lib.Sources;
 internal static partial class FolderFiles
 {
     /// <summary>The end of the names this library gives files it has not finished writing.</summary>
-    [GeneratedRegex(@"\.[0-9a-f]{8}\.tmp$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\.[0-9a-f]{8}\.tmp\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     internal static partial Regex TempSuffix();
 
     /// <summary>
@@ -19,6 +19,11 @@ internal static partial class FolderFiles
     /// <exception cref="UnauthorizedAccessException">The folder itself cannot be listed.</exception>
     public static IEnumerable<(string Path, string? Error)> List(string root, string pattern, bool recursive, bool followSymbolicLinks)
     {
+        if (Path.IsPathRooted(pattern)) throw new ArgumentException("The search pattern cannot be a full path.", nameof(pattern));
+        // As in .NET, a pattern can start with a sub-folder (in\*.hl7): the search, also of the folders below it, starts there.
+        string subFolder = Path.GetDirectoryName(pattern) ?? string.Empty;
+        if (subFolder.Length > 0) (root, pattern) = (Path.Join(root, subFolder), Path.GetFileName(pattern));
+
         var folders = new Stack<string>([root]);
         // Links can lead back to a folder above them, or several to one folder: read each folder once.
         var seen = followSymbolicLinks ? new HashSet<string>(StringComparer.Ordinal) : null;
@@ -29,8 +34,9 @@ internal static partial class FolderFiles
             string? error = null;
             try
             {
-                files = [.. Entries(folder, pattern, isFolder: false, followSymbolicLinks)];
-                if (recursive) subFolders = [.. Entries(folder, "*", isFolder: true, followSymbolicLinks)];
+                // Linux lists an entry of an NTFS disk again, many times over, when the folder changes meanwhile.
+                files = [.. Entries(folder, pattern, isFolder: false, followSymbolicLinks).Distinct(StringComparer.Ordinal)];
+                if (recursive) subFolders = [.. Entries(folder, "*", isFolder: true, followSymbolicLinks).Distinct(StringComparer.Ordinal)];
             }
             catch (DirectoryNotFoundException) when (folder != root && HasUnreadableName(folder))
             {
@@ -56,10 +62,6 @@ internal static partial class FolderFiles
     /// </summary>
     private static FileSystemEnumerable<string> Entries(string folder, string pattern, bool isFolder, bool followSymbolicLinks)
     {
-        if (Path.IsPathRooted(pattern)) throw new ArgumentException("The search pattern cannot be a full path.", nameof(pattern));
-        // As in .NET, a pattern can start with a sub-folder: in\*.hl7.
-        string subFolder = Path.GetDirectoryName(pattern) ?? string.Empty;
-        if (subFolder.Length > 0) (folder, pattern) = (Path.Join(folder, subFolder), pattern[(subFolder.Length + 1)..]);
         bool skipLinks = !followSymbolicLinks;
         var options = new EnumerationOptions
         {
@@ -86,7 +88,7 @@ internal static partial class FolderFiles
     public static bool HasUnreadableName(string path) => path.Contains('\uFFFD', StringComparison.Ordinal) && !Path.Exists(path);
 
     /// <summary>The path with every link in it followed, or the path itself when that is not possible.</summary>
-    private static string RealPath(string folder)
+    public static string RealPath(string folder)
     {
         string path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         try

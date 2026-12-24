@@ -70,7 +70,7 @@ internal static class NativeFiles
         if (OperatingSystem.IsWindows())
         {
             const uint addFile = 2; // the only right that is certain: a file was just added here
-            using var handle = OpenFolder(folder, addFile, ShareAll);
+            using var handle = Open(folder, addFile, ShareAll);
             return !handle.IsInvalid && FlushFileBuffers(handle);
         }
         if (!OperatingSystem.IsLinux()) return false;
@@ -89,6 +89,9 @@ internal static class NativeFiles
 
     /// <summary>What tells a file from every other file, whatever it is called.</summary>
     private readonly record struct FileStatus(ulong Number, ulong Device);
+
+    /// <summary>Linux only: something that is equal for two paths only if they lead to the same file. Null when that cannot be told.</summary>
+    public static object? Identity(string path, bool askServer = false) => OperatingSystem.IsLinux() ? Status(path, askServer: askServer) : null;
 
     /// <summary>True when the path no longer leads to the open file: it was deleted, or renamed and perhaps replaced. False when that cannot be told.</summary>
     public static bool IsNoLongerAt(string path, SafeFileHandle file)
@@ -201,11 +204,81 @@ internal static class NativeFiles
                 // No C library to call: check, then delete.
             }
         }
-        // While a folder is open without sharing for deletion, Windows lets nobody rename or replace it or a folder above it.
-        using var held = OperatingSystem.IsWindows() ? HoldFolder(Path.GetDirectoryName(Path.GetFullPath(path))!) : null;
         ThrowIfLinkBetween(root, path);
+        if (OperatingSystem.IsWindows())
+        {
+            DeleteOnWindows(root, path, folder);
+            return;
+        }
         if (folder) Directory.Delete(path);
         else File.Delete(path);
+    }
+
+    /// <summary>
+    /// Deletes what was opened, not what the path leads to by now: an empty folder can become a junction, and a folder again, at any
+    /// moment, even while it is open.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private static void DeleteOnWindows(string root, string path, bool folder)
+    {
+        const int dispositionInfo = 4, dispositionInfoEx = 21;
+        const uint delete = 0x10000, isFolder = 0x10;
+        using var handle = Open(path, delete | ReadAttributes, ShareAll);
+        if (handle.IsInvalid) throw WindowsError(Marshal.GetLastPInvokeError(), path);
+        ThrowIfElsewhere(root, path, handle);
+        if (!GetFileInformationByHandleEx(handle, AttributeTagInfo, out var info, 8)) throw WindowsError(Marshal.GetLastPInvokeError(), path);
+        if (((info.Attributes & isFolder) != 0) != folder) throw new IOException(folder ? "It is not a folder." : "It is not a file.");
+
+        int how = 3; // delete it, and let go of its name at once, as .NET does
+        if (SetFileInformationByHandle(handle, dispositionInfoEx, ref how, 4)) return;
+        if (Marshal.GetLastPInvokeError() is 1 or 50 or 87 or 120)
+        {
+            // FAT, or an older server: it can only be deleted the old way.
+            how = 1;
+            if (SetFileInformationByHandle(handle, dispositionInfo, ref how, 1)) return;
+        }
+        throw WindowsError(Marshal.GetLastPInvokeError(), path);
+    }
+
+    private static Exception WindowsError(int error, string path) => error switch
+    {
+        2 or 3 => new FileNotFoundException("The file no longer exists.", path),
+        5 => new UnauthorizedAccessException("Access to the file is denied."),
+        _ => new IOException(Marshal.GetPInvokeErrorMessage(error), unchecked((int)0x80070000) | error),
+    };
+
+    /// <summary>
+    /// Refuses an open file that is not where its path says, because a folder on the way was a link when it was opened. Looking at the
+    /// folders cannot tell for certain: they can be links for a moment only.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    public static void ThrowIfElsewhere(string root, string path, SafeFileHandle file)
+    {
+        const uint asOpened = 8, withoutDriveLetter = 2;
+        string top = Path.GetFullPath(root);
+        using var folder = Open(top, ReadAttributes, ShareAll, followLink: true);
+        if (folder.IsInvalid) throw WindowsError(Marshal.GetLastPInvokeError(), top);
+        // Names in full need the right to list every folder above, which a network share may refuse.
+        foreach (uint form in (ReadOnlySpan<uint>)[withoutDriveLetter, withoutDriveLetter | asOpened])
+        {
+            if (NameOf(folder, form) is not { } realTop || NameOf(file, form) is not { } real) continue;
+            if (string.Equals(real, Path.Join(realTop, Path.GetRelativePath(top, Path.GetFullPath(path))), StringComparison.OrdinalIgnoreCase)) return;
+            throw new IOException("Symbolic links are not followed.");
+        }
+    }
+
+    /// <summary>Where an open file or folder really is. Null where Windows cannot tell, as on some virtual disks.</summary>
+    [SupportedOSPlatform("windows")]
+    private static string? NameOf(SafeFileHandle handle, uint form)
+    {
+        char[] name = new char[512];
+        while (true)
+        {
+            uint length = GetFinalPathNameByHandleW(handle, name, (uint)name.Length, form);
+            if (length == 0) return null;
+            if (length < name.Length) return new string(name, 0, (int)length);
+            name = new char[length + 1];
+        }
     }
 
     /// <summary>Refuses a path when a folder between it and the root is a link.</summary>
@@ -230,35 +303,35 @@ internal static class NativeFiles
     {
         if ((attributes & FileAttributes.ReparsePoint) == 0) return false;
         if (!OperatingSystem.IsWindows()) return true;
-        const int attributeTagInfo = 9;
         const uint standsForAnotherPath = 0x20000000;
-        using var handle = OpenFolder(path, ReadAttributes, ShareAll);
+        using var handle = Open(path, ReadAttributes, ShareAll);
         // When Windows does not say what it is, treat it as a link.
-        return handle.IsInvalid || !GetFileInformationByHandleEx(handle, attributeTagInfo, out var info, 8) || (info.ReparseTag & standsForAnotherPath) != 0;
+        return handle.IsInvalid || !GetFileInformationByHandleEx(handle, AttributeTagInfo, out var info, 8) || (info.ReparseTag & standsForAnotherPath) != 0;
     }
 
-    private const uint ReadAttributes = 0x80, ShareReadWrite = 3, ShareAll = 7;
-
+    /// <summary>Windows only: true when another program has the file open and does not let it be renamed, replaced or deleted.</summary>
     [SupportedOSPlatform("windows")]
-    private static SafeFileHandle HoldFolder(string folder)
+    public static bool IsHeldOpen(string path)
     {
-        var handle = OpenFolder(folder, ReadAttributes | 1 /* list */, ShareReadWrite);
-        if (!handle.IsInvalid) return handle;
-        int error = Marshal.GetLastPInvokeError();
-        handle.Dispose();
-        throw new IOException($"The folder could not be opened: {Marshal.GetPInvokeErrorMessage(error)}");
+        const uint delete = 0x10000;
+        const int sharingViolation = 32;
+        using var handle = Open(path, delete, ShareAll);
+        return handle.IsInvalid && Marshal.GetLastPInvokeError() == sharingViolation;
     }
 
-    /// <summary>Opens a folder, or a file or link itself rather than what it leads to. The handle is invalid if that fails.</summary>
+    private const uint ReadAttributes = 0x80, ShareAll = 7;
+    private const int AttributeTagInfo = 9;
+
+    /// <summary>Opens a file or folder; a link itself, unless it is to be followed. The handle is invalid if that fails.</summary>
     [SupportedOSPlatform("windows")]
-    private static SafeFileHandle OpenFolder(string path, uint access, uint share)
+    private static SafeFileHandle Open(string path, uint access, uint share, bool followLink = false)
     {
         const uint openExisting = 3, backupSemantics = 0x02000000, openLink = 0x00200000;
         string name = Path.GetFullPath(path);
         // Without this prefix, Windows refuses paths over 260 characters. .NET adds it itself in its own calls.
         if (!name.StartsWith(@"\\?\", StringComparison.Ordinal) && !name.StartsWith(@"\\.\", StringComparison.Ordinal))
             name = name.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + name[2..] : @"\\?\" + name;
-        return CreateFileW(name, access, share, 0, openExisting, backupSemantics | openLink, 0);
+        return CreateFileW(name, access, share, 0, openExisting, followLink ? backupSemantics : backupSemantics | openLink, 0);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -271,8 +344,9 @@ internal static class NativeFiles
     // ----- Linux: is somebody writing it? -----
 
     // Local file systems only. Network ones refuse a lease for reasons of their own, which would look like a writer.
-    // ext2-4, XFS, Btrfs, tmpfs, overlayfs, ZFS, F2FS
-    private static readonly HashSet<uint> LeaseFileSystems = [0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x794C7630, 0x2FC12FC1, 0xF2F52010];
+    // ext2-4, XFS, Btrfs, tmpfs, overlayfs, ZFS, F2FS, Bcachefs, NTFS, exFAT, FAT, and those that a program provides (FUSE), such as NTFS-3G
+    private static readonly HashSet<uint> LeaseFileSystems =
+        [0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x794C7630, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E, 0x7366746E, 0x2011BAB0, 0x4D44, 0x65735546];
 
     /// <summary>
     /// Linux only: true if any program has the file open for writing. The kernel grants a "read lease" only when nobody has.
@@ -359,5 +433,14 @@ internal static class NativeFiles
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out AttributeTag info, int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref int info, int size);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] name, uint length, uint form);
 #pragma warning restore SYSLIB1054, IDE1006, CA5392
 }

@@ -147,13 +147,9 @@ public static class Hl7Source
         string? readError = null;
         try
         {
-            var stream = SafeRead.Open(path, root);
-            await using (stream.ConfigureAwait(false))
-            {
-                byte[]? bytes = stream.Length > maxBytes ? null : await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
-                if (bytes is null) readError = $"The file is larger than the {maxBytes:N0}-byte limit.";
-                else parts = DecodeAndSplit(bytes, encoding);
-            }
+            byte[]? bytes = await SafeRead.ReadFileAsync(path, root, maxBytes, ct).ConfigureAwait(false);
+            if (bytes is null) readError = $"The file is larger than the {maxBytes:N0}-byte limit.";
+            else parts = DecodeAndSplit(bytes, encoding);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -221,13 +217,16 @@ public static class Hl7Source
         return parts;
     }
 
-    private static bool HoldsNoMessages(string text)
+    /// <summary>True when there are only batch segments. An empty batch that is <paramref name="complete"/> has its trailer too.</summary>
+    private static bool HoldsNoMessages(string text, bool complete = false)
     {
+        string? last = null;
         foreach (var line in new Hl7Parser.LineEnumerator(text))
         {
-            if (!Hl7Segment.IsBatchName(line[..Math.Min(3, line.Length)].ToString())) return false;
+            last = Hl7Parser.BoundaryName(line);
+            if (last is null or "MSH") return false;
         }
-        return true;
+        return !complete || last is "BTS" or "FTS";
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>
@@ -237,14 +236,15 @@ public static class Hl7Source
 
     /// <summary>
     /// Splits text into messages. Segments that belong to no message become an item of their own, and text with too many
-    /// messages is returned whole, so the pipeline reports a failed message rather than stopping the run.
+    /// messages is returned whole, so the pipeline reports a failed message rather than stopping the run. A batch that was sent
+    /// without messages gives nothing.
     /// </summary>
     internal static List<string> SplitOrRaw(string text)
     {
         try
         {
             var parts = Hl7BatchSplitter.Split(text, keepStrayText: true);
-            return parts.Count == 0 ? [text] : parts;
+            return parts.Count == 0 && !HoldsNoMessages(text, complete: true) ? [text] : parts;
         }
         catch (Hl7ParseException)
         {

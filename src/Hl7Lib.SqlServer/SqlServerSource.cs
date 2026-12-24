@@ -1,7 +1,9 @@
 using System.Data;
+using System.Data.SqlTypes;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Hl7Lib.Sources;
 using Microsoft.Data.SqlClient;
 
@@ -63,7 +65,7 @@ public sealed class SqlSourceOptions
 /// <summary>
 /// Reads HL7 messages from SQL Server, one row per message. Rows are streamed, so large tables do not fill memory.
 /// </summary>
-public sealed class SqlServerSource : IHl7Source
+public sealed partial class SqlServerSource : IHl7Source
 {
     private readonly SqlSourceOptions _options;
 
@@ -112,16 +114,37 @@ public sealed class SqlServerSource : IHl7Source
                 var reader = await ExecuteAsync(command, ct).ConfigureAwait(false);
                 await using (reader.ConfigureAwait(false))
                 {
-                    int idOrdinal = GetOrdinal(reader, _options.IdColumn);
-                    int msgOrdinal = GetOrdinal(reader, _options.MessageColumn);
-                    bool binary = reader.GetFieldType(msgOrdinal) == typeof(byte[]);
+                    bool finished = false;
+                    try
+                    {
+                        int idOrdinal = GetOrdinal(reader, _options.IdColumn);
+                        int msgOrdinal = GetOrdinal(reader, _options.MessageColumn);
+                        bool binary = reader.GetFieldType(msgOrdinal) == typeof(byte[]);
 
-                    while (await ReadRowAsync(reader, idOrdinal, msgOrdinal, binary, ct).ConfigureAwait(false) is { } row)
-                        yield return row;
+                        while (await ReadRowAsync(reader, idOrdinal, msgOrdinal, binary, ct).ConfigureAwait(false) is { } row)
+                            yield return row;
+                        finished = true;
+                    }
+                    finally
+                    {
+                        // When the run stops early, closing the reader would first fetch every row that is left, which can take hours.
+                        // Cancelling a statement that claims its rows would undo the claim, so unless it is certain that the query only
+                        // reads, it is run to the end.
+                        if (!finished && OnlyReads(_options.Query)) command.Cancel();
+                    }
                 }
             }
         }
     }
+
+    private static bool OnlyReads(string query) => ReadingStart().IsMatch(query) && !ChangesData().IsMatch(query);
+
+    // Without EXEC, a stored procedure can only be called at the start.
+    [GeneratedRegex(@"^\s*(SELECT|WITH|DECLARE|SET)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ReadingStart();
+
+    [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|MERGE|EXEC|EXECUTE|RECEIVE|TRUNCATE|TRAN|TRANSACTION|COMMIT)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ChangesData();
 
     private static async Task<SqlDataReader> ExecuteAsync(SqlCommand command, CancellationToken ct)
     {
@@ -179,9 +202,15 @@ public sealed class SqlServerSource : IHl7Source
     private static async Task<string> ReadIdAsync(SqlDataReader reader, int ordinal, CancellationToken ct) =>
         await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)
             ? string.Empty
-            // .NET's own decimal holds 28 digits, SQL Server's 38.
-            : reader.GetFieldType(ordinal) == typeof(decimal) ? reader.GetSqlValue(ordinal).ToString()!
+            : reader.GetFieldType(ordinal) == typeof(decimal) ? FormatNumber(reader.GetSqlValue(ordinal))
             : FormatId(reader.GetValue(ordinal), reader.GetDataTypeName(ordinal));
+
+    /// <summary>
+    /// A decimal, numeric, money or smallmoney key. .NET's own decimal holds 28 digits, SQL Server's 38. The text of a money value
+    /// follows the computer's language: 12,34 in German, which SQL Server reads as 1234, the key of another row.
+    /// </summary>
+    private static string FormatNumber(object value) =>
+        value is SqlMoney money ? money.Value.ToString(CultureInfo.InvariantCulture) : value.ToString()!;
 
     /// <summary>
     /// Text that identifies the row exactly: dates keep full precision, and binary keys become <c>0x0A1B...</c>. The older
@@ -192,8 +221,20 @@ public sealed class SqlServerSource : IHl7Source
         DateTime date when sqlType is "datetime" or "smalldatetime" => date.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture),
         byte[] bytes => "0x" + Convert.ToHexString(bytes),
         DateTime or DateTimeOffset => ((IFormattable)value).ToString("O", CultureInfo.InvariantCulture),
+        double number => FormatFloat(number),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
     };
+
+    /// <summary>
+    /// A float key. SQL Server doesn't always read back .NET's shortest text for a number: about 1 in 200 with 16 digits, and some
+    /// with an exponent, come out as the number next to it. It does with all 17 digits.
+    /// </summary>
+    private static string FormatFloat(double value)
+    {
+        string text = value.ToString("G15", CultureInfo.InvariantCulture);
+        return !text.Contains('E', StringComparison.Ordinal) && double.Parse(text, CultureInfo.InvariantCulture).Equals(value)
+            ? text : value.ToString("G17", CultureInfo.InvariantCulture);
+    }
 
     /// <summary>Reads the message column; the text is null when it could not be read.</summary>
     private async Task<(string? Text, string? Error)> ReadMessageAsync(SqlDataReader reader, int ordinal, bool binary, CancellationToken ct)

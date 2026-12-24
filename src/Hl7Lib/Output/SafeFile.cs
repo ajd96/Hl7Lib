@@ -197,9 +197,38 @@ internal static class SafeFile
     {
         // .NET's rename is safe on Windows, but on Linux it could replace a file that another writer has just created.
         if (!overwrite && OperatingSystem.IsLinux() && NativeFiles.TryRenameNoReplace(temp, target) is { } renamed) return renamed;
-        File.Move(temp, target, overwrite);
+        WhenFree(() => File.Move(temp, target, overwrite), temp, target);
         return true;
     });
+
+    /// <summary>
+    /// Windows does not rename, replace or delete a file while another program has it open. Virus scanners, backups and the
+    /// search index open new files for a moment, so this waits for up to about a second before it gives up.
+    /// </summary>
+    public static void WhenFree(Action action, params string[] files)
+    {
+        int denied = 0;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                action();
+                return;
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && attempt < 7 && IsInUse(ex))
+            {
+                Thread.Sleep(10 << attempt);
+            }
+        }
+
+        bool IsInUse(Exception ex) => ex.HResult switch
+        {
+            unchecked((int)0x80070020) => true, // sharing violation
+            // Access denied: a file to be replaced is open, or was a moment ago. If not, waiting does not help: this account has no right to replace it.
+            unchecked((int)0x80070005) => Array.Exists(files, NativeFiles.IsHeldOpen) || ++denied < 3,
+            _ => false,
+        };
+    }
 
     /// <summary>
     /// Checks whether a rename that seems to have failed was done after all: on a network share the answer can get lost.
@@ -209,6 +238,7 @@ internal static class SafeFile
     {
         var file = new FileInfo(temp);
         var (exists, length, written) = file.Exists ? (true, file.Length, file.LastWriteTimeUtc) : default;
+        object? identity = NativeFiles.Identity(temp);
         try
         {
             return rename() || IsDone();
@@ -218,9 +248,10 @@ internal static class SafeFile
             return true;
         }
 
-        // The target could also be an older file, but a rename keeps the size and date.
-        bool IsDone() => exists && IsGone(temp)
-            && new FileInfo(target) is { Exists: true } now && now.Length == length && now.LastWriteTimeUtc == written;
+        // The target could also be an older file, but a rename keeps the size, and the date or the file's number. (On an SMB share,
+        // Linux gives a new file a date of its own, and the server's date later.)
+        bool IsDone() => exists && IsGone(temp) && new FileInfo(target) is { Exists: true } now && now.Length == length
+            && (now.LastWriteTimeUtc == written || (identity is not null && identity.Equals(NativeFiles.Identity(target, askServer: true))));
     }
 
     /// <summary>Deletes a file. An error does not count when the file is gone: on a network share only the answer can get lost.</summary>
@@ -258,7 +289,7 @@ internal static class SafeFile
     {
         try
         {
-            File.Delete(path); // does nothing when there is no such file
+            WhenFree(() => File.Delete(path), path); // does nothing when there is no such file
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

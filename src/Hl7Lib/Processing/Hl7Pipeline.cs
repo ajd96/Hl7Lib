@@ -303,8 +303,12 @@ public sealed class Hl7Pipeline
             }
 
             // 3. Modify
+            string? original = item.RawText;
             if (modify is not null)
             {
+                // The quarantine folder is for the message as it came, and this one is changed in place.
+                if (original is null && _validator is not null && options.Validation is { OnFailure: FailureAction.Quarantine } v && v.When.HasFlag(ValidationStage.AfterModify))
+                    original = message.ToString();
                 try
                 {
                     await modify(message, ct).ConfigureAwait(false);
@@ -320,7 +324,7 @@ public sealed class Hl7Pipeline
             {
                 validation = SafeValidate(message);
                 if (Fails(validation))
-                    return (await InvalidAsync(baseResult with { Stage = Hl7ProcessingStage.ValidateAfter }, item, message, validation, ct)
+                    return (await InvalidAsync(baseResult with { Stage = Hl7ProcessingStage.ValidateAfter }, item with { RawText = original }, message, validation, ct)
                         .ConfigureAwait(false), message);
             }
 
@@ -445,6 +449,7 @@ public sealed class Hl7Pipeline
             if (_audit.Enabled && message is not null) (controlId, messageType) = HeaderOf(message);
             // Until the changes are complete, the message still holds original data (names not yet anonymised, for example).
             var processed = result.Stage is Hl7ProcessingStage.Parse or Hl7ProcessingStage.ValidateBefore or Hl7ProcessingStage.Modify ? null : message;
+            var failures = new List<Exception>();
             foreach (var handler in options.ResultHandlers)
             {
                 try
@@ -454,7 +459,13 @@ public sealed class Hl7Pipeline
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     // Exception text can quote data (e.g. a SQL conversion error), so only its type is recorded here.
-                    result = result with { HandlerError = $"{handler.GetType().Name} failed: {ex.GetType().Name}", HandlerException = ex };
+                    failures.Add(ex);
+                    string error = $"{handler.GetType().Name} failed: {ex.GetType().Name}";
+                    result = result with
+                    {
+                        HandlerError = failures.Count == 1 ? error : $"{result.HandlerError}; {error}",
+                        HandlerException = failures.Count == 1 ? ex : new AggregateException(failures),
+                    };
                 }
             }
 
@@ -561,7 +572,10 @@ public sealed class Hl7Pipeline
             }
         }
 
-        /// <summary>A quarantined message may have a wrong character set declaration; keep its text whatever happens.</summary>
+        /// <summary>
+        /// A quarantined message may have a wrong character set declaration; keep its text whatever happens. A byte-order mark then
+        /// says that it is UTF-8 and not what it declares, so that it is not misread when it is processed again.
+        /// </summary>
         private byte[] EncodeForQuarantine(string text)
         {
             try
@@ -570,7 +584,7 @@ public sealed class Hl7Pipeline
             }
             catch (Hl7Exception)
             {
-                return Encoding.UTF8.GetBytes(text);
+                return [.. Encoding.UTF8.Preamble, .. Encoding.UTF8.GetBytes(text)];
             }
         }
 

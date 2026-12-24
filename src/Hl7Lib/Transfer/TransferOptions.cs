@@ -128,6 +128,9 @@ public sealed record TransferResult(
 {
     public bool Succeeded => Status == TransferStatus.Succeeded;
 
+    /// <summary>The length and date of the source file that was copied. Null if the destination doesn't say.</summary>
+    internal (long Length, DateTime Date)? Copied { get; init; }
+
     /// <summary>On one line, whatever characters are in the file names.</summary>
     public override string ToString() => Sources.Hl7SourceItem.OneLine(
         $"TransferResult {{ SourceFile = {SourceFile}, Destination = {Destination}, Status = {Status}, DestinationFile = {DestinationFile}, Attempts = {Attempts}, Error = {Error}, Sha256 = {Sha256} }}")!;

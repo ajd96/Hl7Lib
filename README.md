@@ -17,7 +17,7 @@ It runs on x64 and ARM64 processors: see [Supported systems](#supported-systems)
 |---|---|
 | `src/Hl7Lib` | The library. No third-party dependencies. |
 | `src/Hl7Lib.SqlServer` | Optional SQL Server source and write-back (uses `Microsoft.Data.SqlClient`). |
-| `tests/Hl7Lib.Tests` | 668 unit, integration and security regression tests (xUnit v3). |
+| `tests/Hl7Lib.Tests` | 766 unit, integration and security regression tests (xUnit v3). |
 | `tests/Hl7Lib.SqlServer.Tests` | SQL Server integration tests. They run when `HL7LIB_SQL_CONNECTION` is set. |
 | `samples/Hl7Lib.Sample` | A runnable walkthrough of every feature. |
 | `benchmarks/Hl7Lib.Benchmarks` | Measures the effect of parallelism. |
@@ -93,7 +93,8 @@ To test on other Linux distributions, in containers (needs Docker):
 ```
 
 On Linux, run the tests as an ordinary user and as root: each skips a few tests that only the other can run. The tests
-that use a network share run when `HL7LIB_MOUNT_PATH` is set; `LinuxTests.cs` describes the share they need.
+that use a network share, or a disk with another file system, run when `HL7LIB_MOUNT_PATH` is set; `LinuxTests.cs`
+describes what they need.
 
 ## How it fits together
 
@@ -256,12 +257,12 @@ Console.WriteLine(result);   // "501 messages in 0.28s: 500 succeeded, 1 quarant
 - Inputs larger than 100 MB (`Hl7Source.DefaultMaxInputBytes`, adjustable per source) and unreadable files are reported as failed items rather than read, and the run carries on.
 - Each input can hold up to 250,000 messages, and each message up to 99,999 segments and 1 million delimiters.
 - A message that can't be read (an invalid byte for its character set, or stray lines outside any message) fails on its own; the other messages in the same file are still processed. `Hl7FileReader` is stricter: it throws if any part of the file can't be read.
-- If a batch trailer (BTS-1, FTS-1) gives another total than what is there, the messages are processed and the difference is reported as one more, failed item. `Hl7FileReader` and `ParseMany` throw. A batch cut off before its trailer can't be noticed.
+- If a batch trailer (BTS-1, FTS-1) gives another total than what is there, the messages are processed and the difference is reported as one more, failed item. `Hl7FileReader` and `ParseMany` throw. A batch cut off before its trailer can't be noticed. A complete batch without messages gives no items, and no error.
 - A folder that can't be read stops the run with an exception; a sub-folder that can't be read is reported as a failed item.
-- **Files that are still being written** are refused on Windows and, where Linux can tell, on Linux. It can't tell on network shares, for files owned by another account (unless you run as root), or when the sender closes the file between writes. There, have senders write under another name and rename, or pass `minFileAge: TimeSpan.FromMinutes(1)` to leave recent files for the next run.
+- **Files that are still being written** are refused on Windows and, where Linux can tell, on Linux. It can on the usual local disks (ext4, XFS, Btrfs, ZFS, F2FS, NTFS, exFAT, FAT), but not on network shares, for files owned by another account (unless you run as root), or when the sender closes the file between writes. There, have senders write under another name and rename, or pass `minFileAge: TimeSpan.FromMinutes(1)` to leave recent files for the next run. Where Linux can tell, a file that a sender writes over while it is being read is read again.
 - With `recursive`, keep the output and quarantine folders outside the input folder, or the next run reads them too.
 - Several sources in sequence: `Combine`.
-- A string or file holding several messages, or a FHS/BHS batch, is split into separate messages.
+- A string or file holding several messages, or a FHS/BHS batch, is split into separate messages. Joined files may each start with a byte-order mark. A line of free text that only starts like a segment (`BTS guideline: ...`, after a line break the sender didn't escape) doesn't end a message: the message fails, instead of losing the rest of its text.
 
 **Output modes:**
 - `FilePerMessage`: one `.hl7` file for each message.
@@ -304,6 +305,7 @@ await transfer.TransferFolderAsync(@"\\SERVER-A\HL7\Completed", [@"\\SERVER-B\In
 - If a share renames or deletes a file but its answer gets lost, the library checks what happened instead of delivering the file twice.
 - Sub-folders are recreated at the destination. A destination inside the source folder is left out of what is sent.
 - Files that are still being written: as for folder sources above, with `MinFileAge`. This matters most with `Move`.
+- On Windows, a virus scanner, backup or search index can hold a new file open for a moment. The library waits for it, for up to about a second, also when it writes its own output.
 - A sub-folder that can't be read is reported as failed. `AllSucceeded` is false if anything failed or was skipped.
 - Copies are dated when they arrive. `PreserveTimestamps = true` keeps the original date, but don't use it for folders cleaned by the retention clean-up, which goes by that date.
 
@@ -349,6 +351,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 **Reading:**
 - Rows are streamed one at a time, so large tables don't fill memory.
 - Queries take parameters only; never build the SQL text from user input.
+- When a run stops early, a query that only reads is cancelled. One that may change data, such as a claim or a stored procedure, runs to the end, so that its changes are kept.
 - Line endings stored in the database (often `\n` or `\r\n`) are converted to `\r`.
 - Store messages in `nvarchar` columns, or `varbinary`. In a `varchar` column without a UTF-8 collation, SQL Server replaces characters that the column can't hold (`Ż` becomes `Z` or `?`) without an error.
 
@@ -369,7 +372,7 @@ var result = await new Hl7Pipeline(options).RunAsync(source, msg => msg["MSH-5"]
 - `@error` never includes the text of exceptions thrown by your modification code or by SQL Server, only their type, because such text can quote patient data. The full exceptions are on `Exception` and `HandlerException` in the results, for your own logging.
 - Messages longer than `MaxMessageLength` (default 100 million characters) are reported as failed without being read into memory.
 - An update that changes no rows is reported in `HandlerError`, because the message would be processed again next time. Set `RequireRowChange = false` if that is normal. It can't be detected under `SET NOCOUNT ON`.
-- `@id` is text. Binary keys arrive as `0x0A1B…`: compare with `CONVERT(varbinary(8), @id, 1)`. Dates are in ISO 8601 with the full precision of the column.
+- `@id` is text. Binary keys arrive as `0x0A1B…`: compare with `CONVERT(varbinary(8), @id, 1)`. Dates are in ISO 8601 with the full precision of the column, and numbers are written like `12.34` whatever the computer's language. Keys of type `hierarchyid` or `sql_variant` need a `CAST` in the query and the update.
 - Use `OnlyFor` to limit which outcomes update the database.
 - If write-back blocks against the query that is still reading the same table, set `ReadAllRowsFirst = true`, or enable `READ_COMMITTED_SNAPSHOT` on the database.
 
@@ -501,7 +504,7 @@ Console.WriteLine(report);  // Would delete 1,204 file(s), 18,233,901 bytes; 0 f
 ```
 
 - Only `*.hl7` and quarantine reports (`*.errors.txt`) are deleted by default; change `Patterns` to suit. Patterns that match almost anything (`*`, `*.*`, `?*`) are refused.
-- Age is the file's last-modified date. Copies made by this library are dated when they arrive, unless `PreserveTimestamps` is on.
+- Age is the file's last-modified date. Copies made by this library are dated when they arrive, unless `PreserveTimestamps` is on. A file dated more than a day in the future is kept and listed under `Failures`, because its age isn't known.
 - A folder that can't be read throws; a sub-folder that can't be read is listed under `Failures`.
 - Leftover temporary files from this library (`name.hl7.1a2b3c4d.tmp`) older than a day are removed too.
 - Symbolic links, junctions, hidden and system files are skipped and never followed. A drive or filesystem root

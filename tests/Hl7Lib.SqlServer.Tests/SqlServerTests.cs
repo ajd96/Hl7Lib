@@ -139,6 +139,135 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.Equal("2", (await QueryAsync($"SELECT Status, COUNT(*) FROM {_table} GROUP BY Status"))["Processed"]);
     }
 
+    [Theory]
+    [InlineData("money", "de-DE")]
+    [InlineData("smallmoney", "fr-FR")]
+    [InlineData("money", "ar-SA")]
+    [InlineData("decimal(10,2)", "de-DE")]
+    [InlineData("float", "de-DE")]
+    public async Task Keys_that_are_numbers_find_their_own_row_in_every_language(string type, string culture)
+    {
+        RequireDatabase();
+        // In German 12.34 is written 12,34, which SQL Server reads as 1234 in a money column: the key of another row.
+        await ExecuteAsync($"ALTER TABLE {_table} ADD NumberKey {type} NULL");
+        foreach (string key in (string[])["12.34", "1234", "-5.5"])
+            await ExecuteAsync($"INSERT INTO {_table} (MessageText, NumberKey) VALUES (@m, {key})", ("@m", key == "12.34" ? Adt(1) : "not HL7"));
+
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo(culture);
+        try
+        {
+            var options = new Hl7ProcessingOptions();
+            options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
+            {
+                ConnectionString = ConnectionString!,
+                Command = $"UPDATE {_table} SET Status = @status WHERE NumberKey = @id",
+            }));
+            var source = Hl7Source.FromSqlServer(new SqlSourceOptions { ConnectionString = ConnectionString!, Query = $"SELECT NumberKey, MessageText FROM {_table}", IdColumn = "NumberKey" });
+            Assert.All((await new Hl7Pipeline(options).RunAsync(source, Ct)).Messages, m => Assert.Null(m.HandlerError));
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+
+        var rows = await QueryAsync($"SELECT CAST(CAST(NumberKey AS decimal(10,2)) AS varchar(20)), Status FROM {_table}");
+        Assert.Equal(("Processed", "Invalid", "Invalid"), (rows["12.34"], rows["1234.00"], rows["-5.50"]));
+    }
+
+    [Fact]
+    public async Task Long_float_keys_find_their_own_row()
+    {
+        RequireDatabase();
+        // SQL Server reads .NET's shortest text for the first two as the number next to it.
+        double[] keys = [97287391758533400d, -9.99855756759576E+17, 0.1, 1d / 3, 2.5E-9, 0, 123456];
+        await ExecuteAsync($"ALTER TABLE {_table} ADD FloatKey float NULL");
+        foreach (double key in keys)
+            await ExecuteAsync($"INSERT INTO {_table} (MessageText, FloatKey) VALUES (@m, @k)", ("@m", Adt(1)), ("@k", key));
+
+        var options = new Hl7ProcessingOptions();
+        options.ResultHandlers.Add(new SqlServerWriteBack(new SqlWriteBackOptions
+        {
+            ConnectionString = ConnectionString!,
+            Command = $"UPDATE {_table} SET Status = @status WHERE FloatKey = @id",
+        }));
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            Query = $"SELECT FloatKey, MessageText FROM {_table}",
+            IdColumn = "FloatKey",
+        }), Ct);
+
+        Assert.All(result.Messages, m => Assert.Null(m.HandlerError));
+        Assert.Equal(keys.Length, result.SucceededCount);
+        Assert.Contains("0.1", result.Messages.Select(m => m.SourceId)); // short numbers stay short
+        Assert.Contains("123456", result.Messages.Select(m => m.SourceId));
+    }
+
+    [Fact]
+    public async Task Stopping_early_does_not_fetch_the_rows_that_are_left()
+    {
+        RequireDatabase();
+        // Every row takes a moment to make, so fetching them all would take minutes.
+        string query = "SELECT TOP (2000000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS MessageId, " +
+                       "REPLICATE(CAST('bad ' AS nvarchar(max)), 1000) AS MessageText FROM sys.all_columns a CROSS JOIN sys.all_columns b";
+        var source = Hl7Source.FromSqlServer(new SqlSourceOptions { ConnectionString = ConnectionString!, Query = query });
+        var time = System.Diagnostics.Stopwatch.StartNew();
+
+        var result = await new Hl7Pipeline(new() { ContinueOnError = false }).RunAsync(source, Ct);
+        Assert.Equal(Hl7MessageStatus.Invalid, Assert.Single(result.Messages).Status);
+        await foreach (var row in source.ReadAsync(Ct)) break;
+
+        Assert.True(time.Elapsed < TimeSpan.FromSeconds(10), $"Stopping took {time.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task Stopping_early_does_not_undo_a_claim()
+    {
+        RequireDatabase();
+        for (int i = 1; i <= 300; i++) await InsertAsync(Adt(i) + new string('x', 2000));
+        var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+        {
+            ConnectionString = ConnectionString!,
+            Query = $"UPDATE {_table} SET Status = 'Processing' OUTPUT inserted.MessageId, inserted.MessageText WHERE Status = 'Pending'",
+        });
+        await foreach (var row in source.ReadAsync(Ct)) break;
+        Assert.Equal("300", (await QueryAsync($"SELECT Status, COUNT(*) FROM {_table} GROUP BY Status"))["Processing"]);
+    }
+
+    [Fact]
+    public async Task Stopping_early_does_not_undo_a_claim_by_a_stored_procedure()
+    {
+        RequireDatabase();
+        for (int i = 1; i <= 300; i++) await InsertAsync(Adt(i) + new string('x', 2000));
+        string procedure = _table + "_claim";
+        await ExecuteAsync($"""
+            CREATE PROCEDURE {procedure} AS
+            BEGIN
+                SET NOCOUNT ON;
+                BEGIN TRANSACTION;
+                UPDATE {_table} SET Status = 'Processing' WHERE Status = 'Pending';
+                SELECT MessageId, MessageText FROM {_table};
+                COMMIT;
+            END
+            """);
+        try
+        {
+            // SQL Server does not need EXEC for the first statement.
+            foreach (string query in (string[])[procedure, $"EXEC {procedure}", $"-- claims\n{procedure}"])
+            {
+                await ExecuteAsync($"UPDATE {_table} SET Status = 'Pending'");
+                var source = Hl7Source.FromSqlServer(new SqlSourceOptions { ConnectionString = ConnectionString!, Query = query });
+                await foreach (var row in source.ReadAsync(Ct)) break;
+                Assert.Equal("300", (await QueryAsync($"SELECT Status, COUNT(*) FROM {_table} GROUP BY Status"))["Processing"]);
+            }
+        }
+        finally
+        {
+            await ExecuteAsync($"DROP PROCEDURE {procedure}");
+        }
+    }
+
     [Fact]
     public async Task Write_back_that_changes_no_rows_is_reported()
     {

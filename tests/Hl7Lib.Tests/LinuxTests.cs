@@ -119,6 +119,83 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public async Task A_file_that_is_let_go_soon_is_waited_for()
+    {
+        // On a busy computer, a new process holds a finished file for longer than a moment.
+        string path = Write("in", "a.hl7", "content");
+        for (int i = 0; i < 5; i++)
+        {
+            var held = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            var release = new Thread(() => { Thread.Sleep(80); held.Dispose(); });
+            release.Start();
+            await SafeRead.Open(path).DisposeAsync();
+            release.Join();
+        }
+        // What is written until then counts as it is, not as a change afterwards.
+        var last = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        var sender = new Thread(() => { Thread.Sleep(50); RandomAccess.Write(last, "content that is longer"u8, 0); last.Dispose(); });
+        sender.Start();
+        var sent = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFileAsync(path, _dir.Sub("out"), Ct);
+        sender.Join();
+        Assert.True(sent.Succeeded, sent.Error);
+        Assert.Equal("content that is longer", await File.ReadAllTextAsync(sent.DestinationFile!, Ct));
+
+        using var longer = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        Assert.Throws<IOException>(() => SafeRead.Open(path));
+    }
+
+    [Theory]
+    [InlineData("true", false)]
+    [InlineData("printf more >> \"$1\"", true)]
+    [InlineData("printf CONTENT > \"$1\"", true)] // as long as before
+    public async Task A_change_after_a_file_was_opened_is_noticed(string change, bool noticed)
+    {
+        string path = Write("in", "a.hl7", "content");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-5));
+        await using var file = SafeRead.Open(path, null, out var date);
+        byte[]? read = await SafeRead.ReadBoundedAsync(file, 100, Ct);
+        await RunAsync("sh", "-c", change, "sh", path);
+        Assert.Equal(noticed, SafeRead.HasChanged(file, read!.Length, date));
+    }
+
+    [Fact]
+    public async Task A_file_as_large_as_the_limit_is_read()
+    {
+        string path = Write("in", "a.hl7", "content");
+        Assert.Equal(7, (await SafeRead.ReadFileAsync(path, null, 7, Ct))?.Length);
+        Assert.Null(await SafeRead.ReadFileAsync(path, null, 6, Ct));
+    }
+
+    [Fact]
+    public async Task Half_a_message_is_never_read_or_sent_when_the_file_is_written_again()
+    {
+        // The sender starts when the file has just been opened here, when nobody was writing it.
+        string first = "MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1\r", rest = "PID|1||12345\rZZZ|END\r", path = Write("in", "a.hl7", first + rest);
+        using var sender = Process.Start(new ProcessStartInfo("sh", ["-c", "while :; do { printf %s \"$2\"; sleep 0.001; printf %s \"$3\"; } > \"$1\"; sleep 0.001; done", "sh", path, first, rest]))!;
+        try
+        {
+            var read = new List<string>();
+            var transfer = new Hl7FileTransfer(new() { OverwritePolicy = OverwritePolicy.Overwrite, RetryCount = 8, RetryDelay = TimeSpan.FromMilliseconds(1) });
+            for (var time = Stopwatch.StartNew(); time.Elapsed.TotalSeconds < 3;)
+            {
+                var run = await new Hl7Pipeline().RunAsync(Hl7Source.FromFolder(_dir.Sub("in")), Ct);
+                // The error of a file that is always in use is fine, and the content of half a file is not.
+                Assert.All(run.Messages, m => Assert.True(m.Succeeded || m.Error!.StartsWith("The file could not be read", StringComparison.Ordinal), m.Error));
+                read.AddRange(run.SucceededMessages.Select(m => m.ToString()));
+                var sent = await transfer.TransferFolderAsync(_dir.Sub("in"), [_dir.Sub("out")], cancellationToken: Ct);
+                if (sent.AllSucceeded) read.Add(await File.ReadAllTextAsync(Path.Combine(_dir.Sub("out"), "a.hl7"), Ct));
+            }
+            Assert.NotEmpty(read);
+            Assert.All(read, text => Assert.Equal(first + rest, text));
+        }
+        finally
+        {
+            sender.Kill(entireProcessTree: true);
+            await sender.WaitForExitAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task Files_in_a_folder_that_only_lists_names_fail_alone()
     {
         Assert.SkipWhen(Environment.IsPrivilegedProcess, "Root may read every folder.");
@@ -323,22 +400,26 @@ public sealed class LinuxTests : IDisposable
     {
         const int writers = 6, events = 1500;
         string folder = _dir.Sub("audit"), old = _dir.Sub("old");
+        int rotated = 0, written = 0;
         var threads = Enumerable.Range(0, writers).Select(w => new Thread(() =>
         {
             using var sink = new JsonLinesAuditSink(folder);
-            for (int i = 0; i < events; i++) sink.Write(Event with { ControlId = $"{w}-{i}" });
+            // On a busy computer the writers could be done before the logs have been moved often enough.
+            for (int i = 0; i < events || Volatile.Read(ref rotated) <= writers; i++)
+            {
+                sink.Write(Event with { ControlId = $"{w}-{i}" });
+                Interlocked.Increment(ref written);
+            }
         })).ToList();
         threads.ForEach(t => t.Start());
-        int rotated = 0;
         while (threads.Exists(t => t.IsAlive))
         {
             foreach (string file in Directory.GetFiles(folder)) File.Move(file, Path.Combine(old, $"{rotated++}.jsonl"));
         }
 
-        Assert.True(rotated > writers);
         var lines = _dir.Files("audit").Concat(_dir.Files("old")).SelectMany(File.ReadAllLines).ToList();
-        Assert.Equal(writers * events, lines.Count);
-        Assert.Equal(writers * events, lines.Distinct().Count());
+        Assert.Equal(written, lines.Count);
+        Assert.Equal(written, lines.Distinct().Count());
         Assert.All(lines, line => Assert.EndsWith("}", line, StringComparison.Ordinal));
     }
 
@@ -418,6 +499,27 @@ public sealed class LinuxTests : IDisposable
 
         Assert.True(result.Succeeded, result.Error);
         Assert.True(result.Attempts > 1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_keeps_the_date_of_the_file_that_was_copied(bool replace)
+    {
+        var date = new DateTime(2026, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+        string source = Path.Combine(_dir.Sub("in"), "big.hl7"), other = Path.Combine(_dir.Sub("in"), "other.txt"), output = _dir.Sub("out");
+        await File.WriteAllBytesAsync(source, new byte[30_000_000], Ct);
+        await File.WriteAllTextAsync(other, "x", Ct);
+        File.SetLastWriteTimeUtc(source, date);
+
+        var copy = Task.Run(() => new Hl7FileTransfer(new() { PreserveTimestamps = true }).TransferFilesAsync([source], [output], Ct), Ct);
+        // As soon as the copy has started, the file's name is gone or stands for another file. A missing file is dated 1601.
+        while (!copy.IsCompleted && Directory.GetFiles(output).Length == 0) await Task.Yield();
+        if (replace) File.Move(other, source, overwrite: true);
+        else File.Delete(source);
+
+        Assert.True((await copy).AllSucceeded);
+        Assert.Equal((date, 30_000_000), (File.GetLastWriteTimeUtc(Path.Combine(output, "big.hl7")), new FileInfo(Path.Combine(output, "big.hl7")).Length));
     }
 
     [Fact]
@@ -641,8 +743,9 @@ public sealed class LinuxTests : IDisposable
 }
 
 /// <summary>
-/// Uses a real SMB share that Linux has mounted (<c>mount -t cifs</c>). HL7LIB_MOUNT_PATH is a mount whose account may write, HL7LIB_MOUNT_FOLDER
-/// is the shared folder itself on this computer, and HL7LIB_MOUNT_READONLY_PATH is a mount of it whose account may only read.
+/// Uses a real SMB share or NFS export that Linux has mounted (<c>mount -t cifs</c> or <c>nfs</c>). HL7LIB_MOUNT_PATH is a mount whose account
+/// may write, HL7LIB_MOUNT_FOLDER is the shared folder itself on this computer, and HL7LIB_MOUNT_READONLY_PATH is a mount of it whose
+/// account may only read. The tests of a disk need the first only, and matter most on an NTFS one (<c>mount -t ntfs3</c>).
 /// </summary>
 [SupportedOSPlatform("linux")]
 public sealed class LinuxShareTests : IDisposable
@@ -721,6 +824,83 @@ public sealed class LinuxShareTests : IDisposable
         var report = new Hl7RetentionCleaner(new() { Directory = OnShare, MaxAge = TimeSpan.FromDays(1), Recursive = true, DeleteEmptyFolders = true }).Run(Ct);
         Assert.Equal((1, 0), (report.DeletedCount, report.FailedCount));
         Assert.False(Directory.Exists(Path.Combine(OnShare, "sub")));
+    }
+
+    [Fact]
+    public async Task A_rename_on_the_share_counts_as_done_when_only_the_answer_got_lost()
+    {
+        Directory.CreateDirectory(OnShare);
+        for (int i = 0; i < 5; i++)
+        {
+            string temp = Path.Combine(OnShare, $"{i}.hl7.12345678.tmp"), target = Path.Combine(OnShare, $"{i}.hl7");
+            await using (var file = SafeFile.CreateNew(temp, null))
+            {
+                await file.WriteAsync("content"u8.ToArray(), Ct);
+                file.Flush(flushToDisk: true);
+            }
+            Assert.True(SafeFile.Confirm(temp, target, () =>
+            {
+                File.Move(temp, target);
+                throw new IOException("The network name is no longer available.");
+            }));
+
+            await File.WriteAllTextAsync(temp, "another", Ct); // as long as the first
+            Assert.Throws<IOException>(() => SafeFile.Confirm(temp, target, () =>
+            {
+                File.Delete(temp);
+                throw new IOException("The network name is no longer available.");
+            }));
+        }
+    }
+
+    [Fact]
+    public async Task A_disk_that_changes_while_it_is_listed_gives_each_file_once()
+    {
+        Directory.CreateDirectory(OnShare);
+        for (int i = 0; i < 200; i++) await File.WriteAllTextAsync(Path.Combine(OnShare, $"m{i:D3}-{new string('x', i % 60)}.hl7"), TestData.Adt(i), Ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var other = Task.Run(() =>
+        {
+            for (int n = 0; !stop.IsCancellationRequested; n++)
+            {
+                string file = Path.Combine(OnShare, $"{n * 7919 % 676}.txt");
+                File.WriteAllText(file, "x");
+                File.Move(file, file + ".done", overwrite: true);
+            }
+        }, Ct);
+        try
+        {
+            for (int run = 0; run < 5; run++)
+            {
+                var files = FolderFiles.List(OnShare, "*.hl7", recursive: true, followSymbolicLinks: false).ToList();
+                Assert.Equal((200, 200), (files.Count, files.Distinct().Count()));
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await other;
+            Directory.Delete(OnShare, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_program_that_is_still_writing_is_noticed_on_a_disk()
+    {
+        Directory.CreateDirectory(OnShare);
+        string path = Path.Combine(OnShare, "a.hl7");
+        await File.WriteAllTextAsync(path, TestData.AdtA01, Ct);
+        string type = (await File.ReadAllLinesAsync("/proc/mounts", Ct)).Select(l => l.Split(' ')).Where(l => path.StartsWith(l[1], StringComparison.Ordinal)).MaxBy(l => l[1].Length)![2];
+        Assert.SkipWhen(type is "cifs" or "smb3" or "nfs" or "nfs4", "Linux cannot tell on a network share.");
+        SafeRead.Open(path).Dispose();
+        using (var writer = Process.Start(new ProcessStartInfo("sh", ["-c", "exec 3>>\"$1\"; echo; read x", "sh", path]) { RedirectStandardInput = true, RedirectStandardOutput = true })!)
+        {
+            await writer.StandardOutput.ReadLineAsync(Ct);
+            Assert.Throws<IOException>(() => SafeRead.Open(path).Dispose());
+            writer.StandardInput.Close();
+            await writer.WaitForExitAsync(Ct);
+        }
+        SafeRead.Open(path).Dispose();
     }
 
     [Fact]

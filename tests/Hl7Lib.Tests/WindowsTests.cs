@@ -212,6 +212,69 @@ public sealed class WindowsTests : IDisposable
         Assert.Equal("old", await File.ReadAllTextAsync(target, Ct));
     }
 
+    // Virus scanners, backups and the search index open files for a moment, often new ones, and Windows does not rename, replace or delete them then.
+
+    [Fact]
+    public async Task A_program_that_looks_at_each_new_file_does_not_make_messages_fail()
+    {
+        string output = _dir.Sub("out");
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        int looked = 0;
+        var scanner = Task.Run(() =>
+        {
+            var seen = new HashSet<string>();
+            while (!stop.IsCancellationRequested)
+            {
+                foreach (string file in Directory.GetFiles(output, "*.tmp").Where(f => !seen.Contains(f)))
+                {
+                    try
+                    {
+                        using var open = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        seen.Add(file);
+                        looked++;
+                        Thread.Sleep(20);
+                    }
+                    catch (IOException)
+                    {
+                        // Still being written, or gone.
+                    }
+                }
+            }
+        }, Ct);
+
+        var options = new Hl7ProcessingOptions { Output = new() { Mode = OutputMode.FilePerMessage, Directory = output } };
+        var result = await new Hl7Pipeline(options).RunAsync(Hl7Source.FromStrings(Enumerable.Range(0, 300).Select(i => TestData.Adt(i))), Ct);
+        var sent = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(output, [_dir.Sub("out2")], cancellationToken: Ct);
+        await stop.CancelAsync();
+        await scanner;
+
+        Assert.True(looked > 0);
+        Assert.Equal([], result.Messages.Where(m => m.Status != Hl7MessageStatus.Succeeded).Select(m => m.Error));
+        Assert.Equal((300, 0), (_dir.Files("out", "*.hl7").Length, _dir.Files("out", "*.tmp").Length));
+        Assert.True(sent.AllSucceeded);
+    }
+
+    [Theory]
+    [InlineData(TransferMode.Move)] // the source is open
+    [InlineData(TransferMode.Copy)] // the file to replace is open
+    public async Task A_file_that_is_open_for_a_moment_is_waited_for(TransferMode mode)
+    {
+        string source = Write("in", "a.hl7", "new"), target = Write("out", "a.hl7", "old");
+        var reader = new FileStream(mode == TransferMode.Move ? source : target, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var close = Task.Run(async () =>
+        {
+            await Task.Delay(300, Ct);
+            await reader.DisposeAsync();
+        }, Ct);
+
+        var result = await new Hl7FileTransfer(new() { Mode = mode, OverwritePolicy = OverwritePolicy.Overwrite, RetryCount = 0 }).TransferFileAsync(source, _dir.Sub("out"), Ct);
+        await close;
+
+        Assert.Equal((TransferStatus.Succeeded, null), (result.Status, result.Error));
+        Assert.Equal("new", await File.ReadAllTextAsync(target, Ct));
+        Assert.Equal(mode == TransferMode.Copy, File.Exists(source));
+    }
+
     [Fact]
     public async Task A_locked_input_file_fails_alone()
     {
@@ -322,9 +385,106 @@ public sealed class WindowsTests : IDisposable
         var sent = await new Hl7FileTransfer().TransferFolderAsync(folder!, [_dir.Sub("out")], cancellationToken: Ct);
         Assert.Equal(files.Length, sent.SucceededCount);
 
-        // Not deleted, so that the test can run again.
+        // Not all deleted, so that the test can run again.
         var report = new Hl7RetentionCleaner(new() { Directory = folder!, MaxAge = TimeSpan.FromDays(30), DryRun = true, TimeProvider = new Later() }).Run(Ct);
         Assert.Equal((files.Length, 0), (report.Items.Count, report.FailedCount));
+        if (files.Length > 3)
+        {
+            NativeFiles.DeleteBeneath(folder!, files[^1]);
+            Assert.False(File.Exists(files[^1]));
+        }
+    }
+
+    [Fact]
+    public void A_folder_that_is_a_junction_for_a_moment_leads_nowhere()
+    {
+        // An empty folder can become a junction and a folder again without being renamed, so looking at it before or after proves nothing.
+        string other = _dir.Sub("other"), root = _dir.Sub("in"), sub = _dir.Sub(Path.Combine("in", "sub"));
+        for (int i = 0; i < 40; i++) Write("other", $"{i}.hl7");
+        byte[] target = System.Text.Encoding.Unicode.GetBytes(@"\??\" + other), junction = new byte[20 + target.Length], none = new byte[8];
+        BitConverter.TryWriteBytes(junction, 0xA0000003u);
+        BitConverter.TryWriteBytes(junction.AsSpan(4), (ushort)(target.Length + 12));
+        BitConverter.TryWriteBytes(junction.AsSpan(10), (ushort)target.Length);
+        BitConverter.TryWriteBytes(junction.AsSpan(12), (ushort)(target.Length + 2));
+        target.CopyTo(junction, 16);
+        BitConverter.TryWriteBytes(none, 0xA0000003u);
+        using var folder = CreateFileW(sub, 0x40000000, 7, 0, 3, 0x02200000, 0);
+        Assert.False(folder.IsInvalid, Marshal.GetLastPInvokeErrorMessage());
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        long swaps = 0;
+        var swapper = new Thread(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                if (DeviceIoControl(folder, 0x900A4, junction, junction.Length, 0, 0, out _, 0)) swaps++;
+                DeviceIoControl(folder, 0x900AC, none, none.Length, 0, 0, out _, 0);
+            }
+        });
+        swapper.Start();
+        int opened = 0, deleted = 0, fooled = 0;
+        var time = Stopwatch.StartNew();
+        for (int i = 0; time.Elapsed.TotalSeconds < 4 || (fooled == 0 && time.Elapsed.TotalSeconds < 20); i = (i + 1) % 40)
+        {
+            string file = Path.Combine(sub, $"{i}.hl7");
+            // What a program sees that looks at the folder and then uses the path.
+            if (!File.GetAttributes(sub).HasFlag(FileAttributes.ReparsePoint) && File.Exists(file)) fooled++;
+            try
+            {
+                SafeRead.Open(file, root).Dispose();
+                opened++;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            try
+            {
+                NativeFiles.DeleteBeneath(root, file);
+                deleted++;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        stop.Cancel();
+        swapper.Join();
+
+        Assert.Equal((0, 0, 40), (opened, deleted, _dir.Files("other").Length));
+        Assert.True(swaps > 0, "The folder never became a junction.");
+        Assert.SkipUnless(fooled > 0, "The folder was never swapped at the right moment.");
+    }
+
+    [Fact]
+    public void Files_are_reached_however_the_path_to_their_folder_is_written()
+    {
+        string folder = _dir.Sub("A folder with a long name"), junction = Path.Combine(_dir.Path, "junction");
+        using (var p = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", junction, folder]) { RedirectStandardOutput = true })!) p.WaitForExit();
+        var shorter = new char[1024];
+        string shortName = new(shorter, 0, (int)GetShortPathNameW(folder, shorter, (uint)shorter.Length));
+        string drive = Path.GetPathRoot(folder)!;
+        string[] ways = [folder, folder + @"\", folder.ToUpperInvariant(), folder.ToLowerInvariant(), shortName, junction, @"\\?\" + folder,
+            Path.Combine(folder, "..", Path.GetFileName(folder)), $@"\\localhost\{drive[0]}$\{folder[drive.Length..]}"];
+        foreach (string root in ways.Where(Directory.Exists))
+        {
+            foreach (string name in (string[])["patient.hl7", "Zoë Å 患者.hl7", "copy.hl7"])
+            {
+                // Written the same way, because a share does not show at once what was done to its folder behind its back.
+                string file = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "Sub folder", "2026")).FullName, name);
+                File.WriteAllText(file, "content");
+                // Another name for the same file, in a folder of its own.
+                if (name == "copy.hl7") Assert.True(CreateHardLinkW(Path.Combine(_dir.Sub("elsewhere"), Guid.NewGuid() + ".hl7"), Path.Combine(folder, "Sub folder", "2026", name), 0));
+                string listed = Assert.Single(FolderFiles.List(root, "*.hl7", recursive: true, followSymbolicLinks: false)).Path;
+
+                using (var stream = SafeRead.Open(listed, root)) Assert.Equal(7, stream.Length);
+                Assert.Throws<IOException>(() => NativeFiles.DeleteBeneath(root, listed, folder: true));
+                NativeFiles.DeleteBeneath(root, listed);
+
+                Assert.False(File.Exists(file), root);
+                Assert.Throws<FileNotFoundException>(() => NativeFiles.DeleteBeneath(root, listed));
+            }
+            NativeFiles.DeleteBeneath(root, Path.Combine(root, "Sub folder", "2026"), folder: true);
+            Assert.False(Directory.Exists(Path.Combine(root, "Sub folder", "2026")));
+        }
+        Assert.Equal(_dir.Files("elsewhere").Length, ways.Count(Directory.Exists)); // the other names are still there
+        Directory.Delete(junction);
     }
 
     private sealed class Later : TimeProvider
@@ -337,14 +497,27 @@ public sealed class WindowsTests : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DeviceIoControl(SafeFileHandle file, uint code, byte[] input, int inputLength, nint output, int outputLength, out int returned, nint overlapped);
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, nint security, uint creation, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLinkW(string link, string file, nint security);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint GetShortPathNameW(string path, [Out] char[] shortPath, uint length);
+
     // ----- Paths -----
 
     [Fact]
     public async Task Paths_longer_than_260_characters_work()
     {
-        string folder = Path.Combine([_dir.Path, .. Enumerable.Repeat(new string('d', 60), 5)]);
+        string folder = Path.Combine([_dir.Path, .. Enumerable.Repeat(new string('d', 60), 9)]);
         string? written = await Hl7FileWriter.WriteAsync(Hl7Message.Parse(TestData.AdtA01), Path.Combine(folder, "a.hl7"), cancellationToken: Ct);
-        Assert.True(written!.Length > 260);
+        Assert.True(written!.Length > 512);
 
         var result = await new Hl7FileTransfer().TransferFileAsync(written, Path.Combine(folder, "copy"), Ct);
         Assert.True(result.Succeeded, result.Error);
@@ -434,6 +607,19 @@ public sealed class WindowsShareTests : IDisposable
         Assert.Equal(TestData.AdtA01, await File.ReadAllTextAsync(local, Ct));
         var owner = (NTAccount)new FileInfo(local).GetAccessControl().GetOwner(typeof(NTAccount))!;
         Assert.EndsWith(User().UserName.Split('\\')[^1], owner.Value, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task A_folder_is_sent_to_the_share_as_the_given_account()
+    {
+        // A server name that no other test uses: Windows allows one account for each.
+        MakeFile();
+        string address = System.Net.Dns.GetHostAddresses(Environment.MachineName, System.Net.Sockets.AddressFamily.InterNetwork)[0].ToString();
+        var destination = new TransferDestination($@"{ShareOn(address)}\{_name}", User());
+        var report = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(_dir.Sub("in"), [destination], cancellationToken: Ct);
+
+        Assert.True(report.AllSucceeded, report.Results[0].Error);
+        Assert.Equal(TestData.AdtA01, await File.ReadAllTextAsync(Path.Combine(Folder, _name, "a.hl7"), Ct));
     }
 
     [Fact]
