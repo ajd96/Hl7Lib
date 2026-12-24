@@ -1155,4 +1155,237 @@ public sealed class HuntRegressionTests : IDisposable
             }
         }
     }
+
+    // ----- Fourth search: text that looks like the start of something -----
+
+    [Theory]
+    [InlineData("BTS guideline: start steroids")]
+    [InlineData("FHS 12 weeks")]
+    [InlineData("BHS, see letter")]
+    [InlineData("MSH level normal")]
+    [InlineData("BTSX|1")]
+    [InlineData("BTS 2")]
+    public async Task A_line_of_text_that_starts_like_a_batch_never_ends_the_message(string line)
+    {
+        // A line break that was not escaped makes the message unreadable. It used to end there, reported as a success without its last segments.
+        string text = $"{Msh}OBX|1|TX|N||According to the\n{line}\rPV1|1|I\r";
+        foreach (var source in (IHl7Source[])[Hl7Source.FromString(text), Hl7Source.FromStream(new MemoryStream(Encoding.UTF8.GetBytes(text)))])
+        {
+            var message = Assert.Single((await Run(source)).Messages);
+            Assert.Equal(Hl7MessageStatus.Invalid, message.Status);
+            Assert.Contains("Segment 3", message.Error, StringComparison.Ordinal);
+        }
+
+        // Some systems write a line break in text as a vertical tab, which is also the first character of an MLLP frame.
+        string note = $"According to the\v{line}";
+        var read = Hl7Parser.ParseMany($"{Msh}OBX|1|TX|N||{note}|||F\rPV1|1|I\r");
+        Assert.Equal(["MSH,OBX,PV1"], read.Select(m => string.Join(',', m.Segments.Select(x => x.Name))));
+    }
+
+    [Theory]
+    [InlineData("BTS|1\r")]
+    [InlineData("BTS\r")]
+    [InlineData("BTS")]
+    [InlineData("BTS|1\rFTS|1\r")]
+    [InlineData("\x1C\r")]
+    public void Real_batch_segments_still_end_a_message(string end)
+    {
+        Assert.Equal(["M1"], Hl7Parser.ParseMany($"BHS|^~\\&|A\r{Msh}{end}").Select(m => m.ControlId));
+        // Another field separator than the usual one.
+        string other = $"BHS|^~\\&|A\r{Msh}{end}".Replace('|', '#');
+        Assert.Equal(["M1"], Hl7Parser.ParseMany(other).Select(m => m.ControlId));
+    }
+
+    [Fact]
+    public void Files_that_each_start_with_a_byte_order_mark_can_be_joined()
+    {
+        string file = "\uFEFF" + Msh + "PID|1||12345||MÜLLER^ANN\r";
+        Assert.Equal(["MÜLLER", "MÜLLER"], Hl7Parser.ParseMany(file + file).Select(m => m["PID-5-1"]));
+        byte[] bytes = Encoding.UTF8.GetBytes(file);
+        // The mark says UTF-8, whatever the header declares.
+        byte[] latin = Encoding.UTF8.GetBytes(file.Replace("|2.5.1", "|2.5.1||||||8859/1", StringComparison.Ordinal));
+        foreach (byte[][] files in (byte[][][])[[bytes, bytes], [latin, bytes], [bytes, latin], [latin, latin], [Encoding.ASCII.GetBytes(Msh), latin], [latin, Encoding.ASCII.GetBytes(Msh), bytes]])
+        {
+            var names = Hl7Parser.ParseMany(Hl7Charset.Decode(files.SelectMany(b => b).ToArray())).Select(m => m["PID-5-1"]).ToList();
+            Assert.Equal(files.Length, names.Count);
+            Assert.All(names, n => Assert.Contains(n, (string[])["", "MÜLLER"]));
+            Assert.Equal(files.Count(f => f.Length != Msh.Length), names.Count(n => n.Length > 0));
+        }
+    }
+
+    // ----- Fourth search: characters -----
+
+    [Theory]
+    [InlineData("UNICODE UTF-8", "M\\XC3\\\\XBC\\LLER", "MüLLER")]
+    [InlineData("UNICODE UTF-8", "\\XE2\\\\X82AC\\5", "€5")]
+    [InlineData("UNICODE UTF-8", "\\XF0\\\\X9F\\\\X98\\\\X80\\!", "😀!")]
+    [InlineData("GB 18030-2000", "\\XC4\\\\XE3\\", "你")]
+    [InlineData("8859/1", "\\XC3\\\\XBC\\", "Ã¼")] // two characters there
+    [InlineData("UNICODE UTF-8", "\\X41\\\\X42\\", "AB")]
+    public void A_character_can_be_written_with_a_sequence_for_each_byte(string charset, string raw, string text)
+    {
+        var message = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1||||||{charset}\rPID|1||12345||{raw}^PAT\r");
+        Assert.Equal(text, message["PID-5-1"]);
+        Assert.Contains(raw, message.ToString(), StringComparison.Ordinal);
+        message["MSH-18"] = "UNICODE UTF-8";
+        Assert.Equal(text, message["PID-5-1"]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("UNICODE UTF-8")]
+    [InlineData("GB 18030-2000")]
+    [InlineData("BIG-5")]
+    public void Bytes_that_are_no_character_cost_no_exception_each(string charset)
+    {
+        // An exception for each of them made a file of 10 MB take a processor for more than ten seconds, each time it was read.
+        string raw = string.Concat(Enumerable.Repeat("\\XFF\\", 200));
+        var message = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1||||||{charset}\rNTE|1||{raw}\r");
+        int thread = Environment.CurrentManagedThreadId, thrown = 0;
+        void Count(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
+        {
+            if (Environment.CurrentManagedThreadId == thread) thrown++;
+        }
+        AppDomain.CurrentDomain.FirstChanceException += Count;
+        try
+        {
+            Assert.NotEmpty(message["NTE-3"]);
+            message["MSH-18"] = "8859/1";
+            Assert.NotEmpty(message.ToString());
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= Count;
+        }
+        Assert.Equal(0, thrown);
+    }
+
+    [Theory]
+    [InlineData("日本")]
+    [InlineData("ＵＴＦ－８")]
+    [InlineData("é")]
+    public void A_character_set_with_an_unreadable_name_is_unknown(string name)
+    {
+        Assert.Null(Hl7Charset.FromName(name));
+        Assert.NotNull(Hl7Charset.FromName("UNICODE UTF-8"));
+        Assert.NotNull(Hl7Charset.FromName(" -/ ")); // empty, as before
+    }
+
+    // ----- Fourth search: quarantine, anonymiser, clean-up -----
+
+    [Fact]
+    public async Task The_quarantined_message_is_the_one_that_came_in_not_the_changed_one()
+    {
+        string folder = _dir.Sub("quarantine");
+        var message = Hl7Message.Parse(Msh + Pid);
+        var result = await Run(Hl7Source.FromMessages([message]), o =>
+        {
+            o.Validation.OnFailure = FailureAction.Quarantine;
+            o.Validation.QuarantineDirectory = folder;
+        }, m =>
+        {
+            m["PID-3"] = "CHANGED";
+            m["MSH-9"] = "";
+        });
+        Assert.Equal((Hl7MessageStatus.Quarantined, Hl7ProcessingStage.ValidateAfter), (result.Messages[0].Status, result.Messages[0].Stage));
+        Assert.Equal(Msh + Pid, File.ReadAllText(Assert.Single(_dir.Files("quarantine", "*.hl7"))));
+    }
+
+    [Fact]
+    public async Task A_quarantined_message_with_the_wrong_character_set_can_be_read_again()
+    {
+        string folder = _dir.Sub("quarantine");
+        // Read with a given encoding: a euro sign, which the character set in the header does not have. There is no message type either.
+        string text = Msh.Replace("ADT^A01", "", StringComparison.Ordinal).Replace("|2.5.1", "|2.5.1||||||8859/1", StringComparison.Ordinal) + "PID|1||12345||PRICE€\r";
+        var result = await Run(Hl7Source.FromStream(new MemoryStream(Encoding.UTF8.GetBytes(text)), encoding: Encoding.UTF8), o =>
+        {
+            o.Validation.OnFailure = FailureAction.Quarantine;
+            o.Validation.QuarantineDirectory = folder;
+        });
+        Assert.Equal(Hl7MessageStatus.Quarantined, result.Messages[0].Status);
+        var again = await Run(Hl7Source.FromFolder(folder));
+        Assert.Equal("PRICE€", again.Messages[0].Message!["PID-5"]);
+    }
+
+    [Fact]
+    public void A_header_that_ended_before_the_message_type_is_never_anonymised()
+    {
+        string[] header = Msh.TrimEnd('\r').Split('|');
+        for (int fields = 1; fields < header.Length; fields++)
+        {
+            foreach (string end in (string[])["", "|", "||"])
+            {
+                string text = string.Join('|', header[..fields]) + end + "PID|1||Q7731^^^MRN||SMITHERS^JO||19800101|F\rPV1|1|I\r";
+                string? result = null;
+                try
+                {
+                    result = new Hl7Anonymizer().Anonymize(text);
+                }
+                catch (Hl7Exception)
+                {
+                    // Refused, as it should be.
+                }
+                Assert.False(result is not null && (result.Contains("Q7731", StringComparison.Ordinal) || result.Contains("SMITHERS", StringComparison.Ordinal)), text + " -> " + result);
+            }
+        }
+    }
+
+    [Fact]
+    public void A_file_dated_in_the_future_is_reported_instead_of_kept_for_ever()
+    {
+        string wrong = Write("out", "wrong.hl7"), ahead = Write("out", "ahead.hl7"), old = Write("out", "old.hl7");
+        File.SetLastWriteTimeUtc(wrong, DateTime.UtcNow.AddYears(20));
+        File.SetLastWriteTimeUtc(ahead, DateTime.UtcNow.AddHours(2)); // a clock or a time zone that is slightly off
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-40));
+        var report = new Hl7RetentionCleaner(new() { Directory = _dir.Sub("out"), MaxAge = TimeSpan.FromDays(30) }).Run(Ct);
+        Assert.Equal(1, report.DeletedCount);
+        Assert.Contains("future", Assert.Single(report.Items, f => f.Error is not null).Error, StringComparison.Ordinal);
+        Assert.Equal([ahead, wrong], _dir.Files("out"));
+    }
+
+    // ----- Fourth search: folders -----
+
+    [Fact]
+    public async Task A_pattern_with_a_sub_folder_also_searches_the_folders_below_it()
+    {
+        Write("in/new", "a.hl7");
+        Write("in/new/deep/er", "b.hl7", Msh.Replace("M1", "M2", StringComparison.Ordinal));
+        Write("in/other/new", "c.hl7");
+        foreach (string pattern in (string[])["new/*.hl7", "new//*.hl7", "./new/*.hl7"])
+        {
+            Assert.Equal(["M1", "M2"], (await Run(Hl7Source.FromFolder(_dir.Sub("in"), pattern, recursive: true))).SucceededMessages.Select(m => m.ControlId));
+            Assert.Equal(["M1"], (await Run(Hl7Source.FromFolder(_dir.Sub("in"), pattern))).SucceededMessages.Select(m => m.ControlId));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_destination_that_is_inside_the_source_through_a_link_is_not_sent_again(bool follow)
+    {
+        Write("in", "a.hl7");
+        string done = _dir.Sub(Path.Combine("in", "done")), link = Path.Combine(_dir.Path, "delivered"), sourceLink = Path.Combine(_dir.Path, "source");
+        if (!TryLinkFolder(link, done) || !TryLinkFolder(sourceLink, _dir.Sub("in"))) Assert.Skip("This account may not create links.");
+        var transfer = new Hl7FileTransfer(new() { FollowSymbolicLinks = follow, OverwritePolicy = OverwritePolicy.Overwrite });
+        foreach (var (from, to) in new[] { (_dir.Sub("in"), link), (sourceLink, done), (sourceLink, link), (_dir.Sub("in"), done) })
+        {
+            for (int i = 0; i < 2; i++)
+                Assert.Single((await transfer.TransferFolderAsync(from, [to], recursive: true, cancellationToken: Ct)).Results);
+        }
+        Assert.Equal([Path.Combine(_dir.Path, "in", "a.hl7"), Path.Combine(done, "a.hl7")], _dir.Files("in"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Files_can_be_sent_to_a_folder_above_their_own(bool follow)
+    {
+        Write("top/in", "a.hl7");
+        Write("top/in/sub", "b.hl7");
+        var result = await new Hl7FileTransfer(new() { FollowSymbolicLinks = follow })
+            .TransferFolderAsync(Path.Combine(_dir.Path, "top", "in"), [_dir.Sub("top")], recursive: true, cancellationToken: Ct);
+        Assert.Equal(2, result.Results.Count);
+        Assert.True(result.AllSucceeded);
+        Assert.True(File.Exists(Path.Combine(_dir.Path, "top", "a.hl7")) && File.Exists(Path.Combine(_dir.Path, "top", "sub", "b.hl7")));
+    }
 }

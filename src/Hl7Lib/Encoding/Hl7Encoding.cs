@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 
 namespace Hl7Lib;
@@ -23,7 +22,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
 
         if (all.Distinct().Count() != all.Length)
             throw new Hl7ParseException("HL7 delimiter characters must all be different.");
-        if (all.Any(c => char.IsLetterOrDigit(c) || char.IsWhiteSpace(c) || char.IsControl(c) || char.IsSurrogate(c)))
+        if (!all.All(CanBeDelimiter))
             throw new Hl7ParseException("HL7 delimiter characters cannot be letters, digits, white space or control characters.");
 
         FieldSeparator = fieldSeparator;
@@ -33,6 +32,8 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         SubComponentSeparator = subComponentSeparator;
         TruncationCharacter = truncationCharacter;
     }
+
+    internal static bool CanBeDelimiter(char c) => !char.IsLetterOrDigit(c) && !char.IsWhiteSpace(c) && !char.IsControl(c) && !char.IsSurrogate(c);
 
     public char FieldSeparator { get; }
     public char ComponentSeparator { get; }
@@ -51,11 +52,15 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     /// <summary>The character set the message declares, which <c>\Xhh\</c> sequences are written in; empty when it has none.</summary>
     private string _charset = string.Empty;
 
+    /// <summary>The encoding for it, or UTF-8 if it has none; looked up when first needed.</summary>
+    private Encoding? _hexCharset;
+
     internal Hl7Encoding WithCharset(string charset)
     {
         if (charset.Length == 0) return this;
         var copy = (Hl7Encoding)MemberwiseClone();
         copy._charset = charset;
+        copy._hexCharset = null;
         return copy;
     }
 
@@ -76,11 +81,13 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         {
             sb.Append(rest[..i]);
             rest = rest[i..];
-            // A sequence ends before the next delimiter: without its closing character it is only text.
-            int length = rest[1..].IndexOfAny([EscapeCharacter, FieldSeparator, ComponentSeparator, RepetitionSeparator, SubComponentSeparator]) + 2;
-            bool closed = length >= 2 && rest[length - 1] == EscapeCharacter;
-            if (!closed) length = 1;
-            string? decoded = closed && length > 3 && rest[1] == 'X' ? DecodeHex(rest[2..(length - 1)].ToString()) : null;
+            string? decoded = DecodeHexSequences(rest, out int length);
+            if (length == 0)
+            {
+                // A sequence ends before the next delimiter: without its closing character it is only text.
+                length = rest[1..].IndexOfAny([EscapeCharacter, FieldSeparator, ComponentSeparator, RepetitionSeparator, SubComponentSeparator]) + 2;
+                if (length < 2 || rest[length - 1] != EscapeCharacter) length = 1;
+            }
             if (decoded is not null && !Ascii.IsValid(decoded)) sb.Append(Escape(decoded));
             else sb.Append(rest[..length]);
             rest = rest[length..];
@@ -178,6 +185,13 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
                 continue;
             }
 
+            if (DecodeHexSequences(value.AsSpan(i), out int length) is { } characters)
+            {
+                sb.Append(characters);
+                i += length;
+                continue;
+            }
+
             string code = value[(i + 1)..close];
             string? decoded = code switch
             {
@@ -187,7 +201,6 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
                 "R" => RepetitionSeparator.ToString(),
                 "E" => EscapeCharacter.ToString(),
                 "P" when TruncationCharacter is { } t => t.ToString(),
-                _ when code.Length > 1 && code[0] == 'X' => DecodeHex(code[1..]),
                 _ => null,
             };
 
@@ -214,7 +227,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         if (close < 2 || !KeptSequence().IsMatch(text[1..close])) return 0;
         // A message can declare + or . as a delimiter, which must not get in unescaped.
         if (text[1..close].IndexOfAny([FieldSeparator, ComponentSeparator, RepetitionSeparator, SubComponentSeparator, TruncationCharacter ?? FieldSeparator]) >= 0) return 0;
-        return text[1] == 'X' && DecodeHex(text[2..close].ToString()) is not null ? 0 : close + 1;
+        return DecodeHexSequences(text, out _) is not null ? 0 : close + 1;
     }
 
     private bool NeedsEscaping(string value)
@@ -232,37 +245,60 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     private void Append(StringBuilder sb, string code) =>
         sb.Append(EscapeCharacter).Append(code).Append(EscapeCharacter);
 
-    private string? DecodeHex(string hex)
-    {
-        if (hex.Length == 0 || hex.Length % 2 != 0) return null;
-        var bytes = new byte[hex.Length / 2];
-        for (int b = 0; b < bytes.Length; b++)
-        {
-            // Checked first because TryParse would also accept a space in place of a digit.
-            if (!char.IsAsciiHexDigit(hex[b * 2]) || !char.IsAsciiHexDigit(hex[b * 2 + 1])
-                || !byte.TryParse(hex.AsSpan(b * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bytes[b]))
-                return null;
-        }
-        // The bytes are in the message's character set. Without one, senders use UTF-8 or Latin-1.
-        string text;
-        var declared = _charset.Length == 0 ? null : Hl7Charset.FromName(_charset);
-        try
-        {
-            text = Hl7Charset.GetStringStrict(declared ?? StrictUtf8, bytes);
-        }
-        catch (DecoderFallbackException)
-        {
-            if (declared is not null && declared.CodePage != StrictUtf8.CodePage) return null;
-            text = System.Text.Encoding.Latin1.GetString(bytes);
-        }
+    /// <summary>A character takes at most this many bytes in every supported character set.</summary>
+    private const int MaxBytesPerCharacter = 4;
 
-        // Only CR, LF, tab and the MLLP framing characters (which Escape produces) are decoded among control characters. Others (NUL, ESC...) could upset logs,
-        // terminals or downstream systems, so those sequences are left as they are, still escaped.
+    /// <summary>
+    /// The characters that the <c>\Xhh\</c> sequence at the start of a text stands for, or null when it is not one, or is to be
+    /// left as it is. A sender may write a character of several bytes as one sequence for each (<c>\XC3\\XBC\</c>). Only together
+    /// do they give the right character, so the sequences that follow directly are added when the first alone gives none.
+    /// </summary>
+    /// <param name="text">The text, from the escape character.</param>
+    /// <param name="length">How much of the text that is; 0 when there is no such sequence.</param>
+    private string? DecodeHexSequences(ReadOnlySpan<char> text, out int length)
+    {
+        length = HexSequenceLength(text);
+        if (length == 0) return null;
+        // The bytes are in the message's character set. Without one, senders use UTF-8 or Latin-1.
+        var encoding = _hexCharset ??= Hl7Charset.FromName(_charset) ?? StrictUtf8;
+        byte[] first = Convert.FromHexString(text[2..(length - 1)]), bytes = first;
+        for (int end = length, count = 1; ; count++)
+        {
+            if (Hl7Charset.DecodeOrNull(encoding, bytes) is { } decoded)
+            {
+                if (HasUnsafeControl(decoded)) return null;
+                length = end;
+                return decoded;
+            }
+            if (count == MaxBytesPerCharacter || HexSequenceLength(text[end..]) is not (> 0 and var next)) break;
+            bytes = [.. bytes, .. Convert.FromHexString(text[(end + 2)..(end + next - 1)])];
+            end += next;
+        }
+        if (encoding.CodePage != StrictUtf8.CodePage) return null;
+        string latin1 = System.Text.Encoding.Latin1.GetString(first);
+        return HasUnsafeControl(latin1) ? null : latin1;
+    }
+
+    /// <summary>The length of the <c>\Xhh..\</c> sequence at the start of a text, with both escape characters; 0 when there is none.</summary>
+    private int HexSequenceLength(ReadOnlySpan<char> text)
+    {
+        if (text.Length < 5 || text[0] != EscapeCharacter || text[1] != 'X') return 0;
+        int end = 2;
+        while (end < text.Length && char.IsAsciiHexDigit(text[end])) end++;
+        return end > 2 && end % 2 == 0 && end < text.Length && text[end] == EscapeCharacter ? end + 1 : 0;
+    }
+
+    /// <summary>
+    /// Only CR, LF, tab and the MLLP framing characters (which <see cref="Escape"/> produces) are decoded among control
+    /// characters. Others (NUL, ESC...) could upset logs, terminals or downstream systems, so those sequences stay escaped.
+    /// </summary>
+    private static bool HasUnsafeControl(string text)
+    {
         foreach (char c in text)
         {
-            if (char.IsControl(c) && c is not ('\r' or '\n' or '\t' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd)) return null;
+            if (char.IsControl(c) && c is not ('\r' or '\n' or '\t' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd)) return true;
         }
-        return text;
+        return false;
     }
 
     public bool Equals(Hl7Encoding? other) =>

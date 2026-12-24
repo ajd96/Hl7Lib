@@ -323,22 +323,26 @@ public sealed class LinuxTests : IDisposable
     {
         const int writers = 6, events = 1500;
         string folder = _dir.Sub("audit"), old = _dir.Sub("old");
+        int rotated = 0, written = 0;
         var threads = Enumerable.Range(0, writers).Select(w => new Thread(() =>
         {
             using var sink = new JsonLinesAuditSink(folder);
-            for (int i = 0; i < events; i++) sink.Write(Event with { ControlId = $"{w}-{i}" });
+            // On a busy computer the writers could be done before the logs have been moved often enough.
+            for (int i = 0; i < events || Volatile.Read(ref rotated) <= writers; i++)
+            {
+                sink.Write(Event with { ControlId = $"{w}-{i}" });
+                Interlocked.Increment(ref written);
+            }
         })).ToList();
         threads.ForEach(t => t.Start());
-        int rotated = 0;
         while (threads.Exists(t => t.IsAlive))
         {
             foreach (string file in Directory.GetFiles(folder)) File.Move(file, Path.Combine(old, $"{rotated++}.jsonl"));
         }
 
-        Assert.True(rotated > writers);
         var lines = _dir.Files("audit").Concat(_dir.Files("old")).SelectMany(File.ReadAllLines).ToList();
-        Assert.Equal(writers * events, lines.Count);
-        Assert.Equal(writers * events, lines.Distinct().Count());
+        Assert.Equal(written, lines.Count);
+        Assert.Equal(written, lines.Distinct().Count());
         Assert.All(lines, line => Assert.EndsWith("}", line, StringComparison.Ordinal));
     }
 
@@ -418,6 +422,27 @@ public sealed class LinuxTests : IDisposable
 
         Assert.True(result.Succeeded, result.Error);
         Assert.True(result.Attempts > 1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_keeps_the_date_of_the_file_that_was_copied(bool replace)
+    {
+        var date = new DateTime(2026, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+        string source = Path.Combine(_dir.Sub("in"), "big.hl7"), other = Path.Combine(_dir.Sub("in"), "other.txt"), output = _dir.Sub("out");
+        await File.WriteAllBytesAsync(source, new byte[30_000_000], Ct);
+        await File.WriteAllTextAsync(other, "x", Ct);
+        File.SetLastWriteTimeUtc(source, date);
+
+        var copy = Task.Run(() => new Hl7FileTransfer(new() { PreserveTimestamps = true }).TransferFilesAsync([source], [output], Ct), Ct);
+        // As soon as the copy has started, the file's name is gone or stands for another file. A missing file is dated 1601.
+        while (!copy.IsCompleted && Directory.GetFiles(output).Length == 0) await Task.Yield();
+        if (replace) File.Move(other, source, overwrite: true);
+        else File.Delete(source);
+
+        Assert.True((await copy).AllSucceeded);
+        Assert.Equal((date, 30_000_000), (File.GetLastWriteTimeUtc(Path.Combine(output, "big.hl7")), new FileInfo(Path.Combine(output, "big.hl7")).Length));
     }
 
     [Fact]

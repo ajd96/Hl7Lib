@@ -364,7 +364,12 @@ public sealed partial class Hl7Anonymizer
         for (int f = 9; f <= 20; f++)
         {
             string value = msh.GetValue(f).Trim();
-            if (value.Length == 0) continue;
+            if (value.Length == 0)
+            {
+                // Every header has a type. Without one it may have ended before it, with the patient's fields in the ones it keeps.
+                if (f == 9) return f;
+                continue;
+            }
             bool right = f switch
             {
                 9 => MessageTypeRegex().IsMatch(string.Join('^', value.Split(msh.Encoding.ComponentSeparator))),

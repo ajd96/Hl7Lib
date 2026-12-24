@@ -17,7 +17,7 @@ public static class Hl7Charset
     /// </summary>
     public static Encoding? FromName(string? name)
     {
-        string key = string.Concat((name ?? string.Empty).Where(char.IsAsciiLetterOrDigit)).ToUpperInvariant();
+        string key = string.Concat((name ?? string.Empty).Where(char.IsLetterOrDigit)).ToUpperInvariant();
         if (key.StartsWith("ISO8859", StringComparison.Ordinal)) key = key[3..];
         int codePage = key switch
         {
@@ -62,7 +62,7 @@ public static class Hl7Charset
         for (int lineStart = 0, used; lineStart < bytes.Length; lineStart += used)
         {
             var line = Hl7Parser.FirstLine(bytes[lineStart..], out used);
-            if (line.StartsWith("MSH"u8))
+            if (Hl7Parser.BoundaryName(line) == "MSH")
             {
                 text.Append(DecodeChunk(bytes[chunkStart..lineStart], charset));
                 chunkStart = lineStart;
@@ -104,13 +104,13 @@ public static class Hl7Charset
         for (int lineStart = 0, used; lineStart < bytes.Length; lineStart += used)
         {
             var line = Hl7Parser.FirstLine(bytes[lineStart..], out used);
-            bool message = line.StartsWith("MSH"u8);
+            string? boundary = Hl7Parser.BoundaryName(line);
             // Batch segments are pieces of their own, so a bad one does not take the message before it with it.
-            if (message || line.StartsWith("FHS"u8) || line.StartsWith("BHS"u8) || line.StartsWith("BTS"u8) || line.StartsWith("FTS"u8))
+            if (boundary is not null)
             {
                 if (!AddChunk(bytes[chunkStart..lineStart])) return [(null, wholeError)];
                 chunkStart = lineStart;
-                if (message)
+                if (boundary == "MSH")
                 {
                     charset = DeclaredIn(line);
                     count++;
@@ -249,6 +249,8 @@ public static class Hl7Charset
 
     private static string DecodeChunk(ReadOnlySpan<byte> bytes, string charset)
     {
+        // Files that were joined together: a mark counts for the message it stands before.
+        if (Hl7Parser.ByteOrderMarkLength(bytes) is > 0 and var mark) return GetString(StrictUtf8, bytes[mark..], StrictUtf8.WebName);
         if (HasIso2022Escape(bytes)) throw Iso2022NotSupported();
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
         var encoding = FromName(charset)
@@ -279,21 +281,44 @@ public static class Hl7Charset
     /// without any error, even then; here they are errors too. User-defined Big5 and Korean characters are kept.
     /// </summary>
     /// <exception cref="DecoderFallbackException">The bytes are not valid in the character set.</exception>
-    internal static string GetStringStrict(Encoding strict, ReadOnlySpan<byte> bytes)
+    internal static string GetStringStrict(Encoding strict, ReadOnlySpan<byte> bytes) =>
+        Corrected(strict.GetString(bytes), strict.CodePage) ?? throw new DecoderFallbackException();
+
+    /// <summary>
+    /// Like <see cref="GetStringStrict"/>, but gives null when the bytes are not valid. An exception takes thousands of times
+    /// longer than decoding a few bytes, and a hostile message could cause millions of them.
+    /// </summary>
+    internal static string? DecodeOrNull(Encoding strict, ReadOnlySpan<byte> bytes)
     {
-        string text = strict.GetString(bytes);
-        if (strict.CodePage == Greek)
+        if (strict.CodePage == StrictUtf8.CodePage) return System.Text.Unicode.Utf8.IsValid(bytes) ? Encoding.UTF8.GetString(bytes) : null;
+        // This character never occurs in text, so it can only mean that something could not be decoded.
+        const char invalid = '\uFFFF';
+        var marking = Marking.GetOrAdd(strict.CodePage, static (_, strict) =>
+        {
+            var copy = (Encoding)strict.Clone();
+            copy.DecoderFallback = new DecoderReplacementFallback(invalid.ToString());
+            return copy;
+        }, strict);
+        string text = marking.GetString(bytes);
+        return text.Contains(invalid) ? null : Corrected(text, strict.CodePage);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, Encoding> Marking = new();
+
+    /// <summary>The text with current characters in place of outdated ones, or null when it holds a character that stands for undefined bytes.</summary>
+    private static string? Corrected(string text, int codePage)
+    {
+        if (codePage == Greek)
         {
             foreach (var (dotNet, current) in GreekCorrections) text = text.Replace(dotNet, current);
         }
-        char firstUndefined = strict.CodePage switch
+        char firstUndefined = codePage switch
         {
             > 28591 and <= 28605 => '\uF700',
             949 or 950 => '\uF8F0',
             _ => char.MaxValue,
         };
-        if (firstUndefined != char.MaxValue && text.AsSpan().IndexOfAnyInRange(firstUndefined, '\uF8FF') >= 0) throw new DecoderFallbackException();
-        return text;
+        return firstUndefined != char.MaxValue && text.AsSpan().IndexOfAnyInRange(firstUndefined, '\uF8FF') >= 0 ? null : text;
     }
 
     private static Encoding Strict(Encoding encoding)

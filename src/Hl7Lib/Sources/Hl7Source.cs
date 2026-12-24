@@ -225,7 +225,7 @@ public static class Hl7Source
     {
         foreach (var line in new Hl7Parser.LineEnumerator(text))
         {
-            if (!Hl7Segment.IsBatchName(line[..Math.Min(3, line.Length)].ToString())) return false;
+            if (Hl7Parser.BoundaryName(line) is null or "MSH") return false;
         }
         return true;
     }
