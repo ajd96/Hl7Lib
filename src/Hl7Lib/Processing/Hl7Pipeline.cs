@@ -449,6 +449,7 @@ public sealed class Hl7Pipeline
             if (_audit.Enabled && message is not null) (controlId, messageType) = HeaderOf(message);
             // Until the changes are complete, the message still holds original data (names not yet anonymised, for example).
             var processed = result.Stage is Hl7ProcessingStage.Parse or Hl7ProcessingStage.ValidateBefore or Hl7ProcessingStage.Modify ? null : message;
+            var failures = new List<Exception>();
             foreach (var handler in options.ResultHandlers)
             {
                 try
@@ -458,7 +459,13 @@ public sealed class Hl7Pipeline
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     // Exception text can quote data (e.g. a SQL conversion error), so only its type is recorded here.
-                    result = result with { HandlerError = $"{handler.GetType().Name} failed: {ex.GetType().Name}", HandlerException = ex };
+                    failures.Add(ex);
+                    string error = $"{handler.GetType().Name} failed: {ex.GetType().Name}";
+                    result = result with
+                    {
+                        HandlerError = failures.Count == 1 ? error : $"{result.HandlerError}; {error}",
+                        HandlerException = failures.Count == 1 ? ex : new AggregateException(failures),
+                    };
                 }
             }
 

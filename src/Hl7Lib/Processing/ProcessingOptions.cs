@@ -246,10 +246,10 @@ public sealed record Hl7MessageResult
 
     public IReadOnlyList<TransferResult> Transfers { get; init; } = [];
 
-    /// <summary>Set when a result handler (e.g. SQL write-back) failed for this message.</summary>
+    /// <summary>Set when a result handler (e.g. SQL write-back) failed for this message; names each one that did.</summary>
     public string? HandlerError { get; init; }
 
-    /// <summary>The exception behind <see cref="HandlerError"/>. Treat its message as sensitive.</summary>
+    /// <summary>The exception behind <see cref="HandlerError"/>, or an <see cref="AggregateException"/> if several handlers failed. Treat its message as sensitive.</summary>
     public Exception? HandlerException { get; init; }
 
     public bool Succeeded => Status == Hl7MessageStatus.Succeeded;

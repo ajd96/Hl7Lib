@@ -1376,6 +1376,26 @@ public sealed class HuntRegressionTests : IDisposable
     // ----- Fourth search: quarantine, anonymiser, clean-up -----
 
     [Fact]
+    public async Task Every_handler_that_fails_is_reported()
+    {
+        // Only the last one was, so a failed database update could be hidden by another handler's error.
+        var options = new Hl7ProcessingOptions();
+        options.ResultHandlers.Add(new FailingHandler(new TimeoutException("first")));
+        options.ResultHandlers.Add(new Recorder());
+        options.ResultHandlers.Add(new FailingHandler(new FormatException("second")));
+        var message = Assert.Single((await new Hl7Pipeline(options).RunAsync(Hl7Source.FromString(Msh), cancellationToken: Ct)).Messages);
+
+        Assert.True(message.Succeeded);
+        Assert.Equal("FailingHandler failed: TimeoutException; FailingHandler failed: FormatException", message.HandlerError);
+        Assert.Equal(["first", "second"], Assert.IsType<AggregateException>(message.HandlerException).InnerExceptions.Select(e => e.Message));
+    }
+
+    private sealed class FailingHandler(Exception error) : IHl7ResultHandler
+    {
+        public ValueTask OnMessageCompletedAsync(Hl7MessageResult result, Hl7Message? message, CancellationToken cancellationToken) => throw error;
+    }
+
+    [Fact]
     public async Task The_quarantined_message_is_the_one_that_came_in_not_the_changed_one()
     {
         string folder = _dir.Sub("quarantine");
