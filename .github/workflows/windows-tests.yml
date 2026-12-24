@@ -77,4 +77,3 @@ jobs:
           Copy-Item temp-speed\Net.txt "$p\Program.cs"; Copy-Item temp-speed\speed.xml "$p\speed.csproj"
           dotnet build -c Release "$p\speed.csproj" "-p:Lib=$PWD" -o "$t\net" | Select-Object -Last 3
           dotnet "$t\net\speed.dll"
-          dotnet "$t\net\speed.dll"
