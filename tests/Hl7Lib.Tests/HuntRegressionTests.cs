@@ -1324,6 +1324,7 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("GB 18030-2000", "\\XC4\\\\XE3\\", "你")]
     [InlineData("8859/1", "\\XC3\\\\XBC\\", "Ã¼")] // two characters there
     [InlineData("UNICODE UTF-8", "\\X41\\\\X42\\", "AB")]
+    [InlineData("UNICODE UTF-8", "A\\X\\BC", "A\\X\\BC")] // no bytes: it means nothing, and stays
     public void A_character_can_be_written_with_a_sequence_for_each_byte(string charset, string raw, string text)
     {
         var message = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1||||||{charset}\rPID|1||12345||{raw}^PAT\r");
@@ -1331,6 +1332,33 @@ public sealed class HuntRegressionTests : IDisposable
         Assert.Contains(raw, message.ToString(), StringComparison.Ordinal);
         message["MSH-18"] = "UNICODE UTF-8";
         Assert.Equal(text, message["PID-5-1"]);
+    }
+
+    [Theory]
+    [InlineData("MSH|A|B|C|D|20260101||ADT^A01|M2|P|2.5.1")]
+    [InlineData("MSH|text")]
+    [InlineData("MSH||")]
+    public void A_header_without_delimiters_does_not_join_the_message_before_it(string header)
+    {
+        string first = "MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1\rPID|1||11||ONE^PAT\r";
+        var parts = Hl7BatchSplitter.Split(first + header + "\rPID|1||22||TWO^PAT\r").ToList();
+        Assert.Equal(2, parts.Count);
+        Assert.Equal("11", Hl7Message.Parse(parts[0])["PID-3"]);
+        Assert.Throws<Hl7ParseException>(() => Hl7Message.Parse(parts[1]));
+    }
+
+    [Theory]
+    [InlineData("\\F\\XFC\\", "|XFC\\", "PAT")] // the first closing character belongs to \F\, so "XFC" is text there
+    [InlineData("5\\6 \\XFC\\", "5\\6 \\XFC\\", "PAT")] // the same for a sequence that means nothing
+    [InlineData("5\\6^\\XFC\\", "5\\6", "ü")] // a lone escape character is text, and ends with its component
+    [InlineData("5\\^\\XFC\\", "5\\", "ü")]
+    public void Only_whole_sequences_are_rewritten_for_another_character_set(string raw, string family, string given)
+    {
+        var message = Hl7Message.Parse($"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|M1|P|2.5.1||||||8859/1\rPID|1||12345||{raw}^PAT\r");
+        Assert.Equal((family, given), (message["PID-5-1"], message["PID-5-2"]));
+        message["MSH-18"] = "UNICODE UTF-8";
+        var again = Hl7Message.Parse(message.ToString());
+        Assert.Equal((family, given), (again["PID-5-1"], again["PID-5-2"]));
     }
 
     [Theory]
