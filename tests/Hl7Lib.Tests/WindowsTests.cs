@@ -505,7 +505,8 @@ public sealed class WindowsShareTests : IDisposable
         // Windows allows one account per server name: if the library looked at the share before it signs in, that would be as the
         // account running the tests, and signing in would fail. No other test uses this name.
         MakeFile();
-        var destination = new TransferDestination($@"{ShareOn("127.0.0.2")}\{_name}", User());
+        string address = System.Net.Dns.GetHostAddresses(Environment.MachineName, System.Net.Sockets.AddressFamily.InterNetwork)[0].ToString();
+        var destination = new TransferDestination($@"{ShareOn(address)}\{_name}", User());
         var report = await new Hl7FileTransfer(new() { RetryCount = 0 }).TransferFolderAsync(_dir.Sub("in"), [destination], cancellationToken: Ct);
 
         Assert.True(report.AllSucceeded, report.Results[0].Error);
