@@ -99,7 +99,7 @@ internal sealed class BatchFileWriter : IAsyncDisposable
         if (_options.OverwritePolicy == OverwritePolicy.Fail && File.Exists(_finalPath))
             throw new IOException($"The file '{Path.GetFileName(_finalPath)}' already exists.");
 
-        _stream = new FileStream(_tempPath, SafeFile.NewFileOptions(_options.Permissions));
+        _stream = SafeFile.CreateNew(_tempPath, _options.Permissions);
 
         if (_envelope is not null)
         {

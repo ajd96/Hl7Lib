@@ -330,7 +330,7 @@ public sealed class FileSystemDestination : ITransferDestination
         var input = Sources.SafeRead.Open(source, sourceRoot);
         await using (input.ConfigureAwait(false))
         {
-            var output = new FileStream(temp, SafeFile.NewFileOptions(permissions, BufferSize));
+            var output = SafeFile.CreateNew(temp, permissions, BufferSize);
             await using (output.ConfigureAwait(false))
             {
                 byte[] buffer = new byte[BufferSize];

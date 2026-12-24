@@ -65,7 +65,7 @@ internal static class SafeFile
         string temp = TempPathFor(fullPath);
         try
         {
-            var fs = new FileStream(temp, NewFileOptions(permissions));
+            var fs = CreateNew(temp, permissions);
             await using (fs.ConfigureAwait(false))
             {
                 await write(fs, ct).ConfigureAwait(false);
@@ -134,20 +134,32 @@ internal static class SafeFile
         }
     }
 
-    /// <summary>Options for creating a new file exclusively; on Linux it gets the configured mode.</summary>
-    public static FileStreamOptions NewFileOptions(FilePermissions? permissions, int bufferSize = 64 * 1024)
+    /// <summary>Creates a file that must not exist yet, for this writer only; on Linux it gets the configured mode.</summary>
+    public static FileStream CreateNew(string path, FilePermissions? permissions, int bufferSize = 64 * 1024, FileAccess access = FileAccess.Write)
     {
         var options = new FileStreamOptions
         {
             Mode = FileMode.CreateNew,
-            Access = FileAccess.Write,
+            Access = access,
             Share = FileShare.None,
             Options = FileOptions.Asynchronous,
             BufferSize = bufferSize,
         };
         if (permissions?.FileMode is { } mode && !OperatingSystem.IsWindows())
             options.UnixCreateMode = mode;
-        return options;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(path, options);
+            }
+            catch (IOException ex) when (OperatingSystem.IsLinux() && ex.HResult == NativeFiles.InUse && attempt < 10)
+            {
+                // Linux creates the file first and locks it after that. Another program, such as one that watches the folder,
+                // opened our empty file in between.
+                File.Delete(path);
+            }
+        }
     }
 
     /// <summary>

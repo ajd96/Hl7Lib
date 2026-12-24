@@ -597,6 +597,47 @@ public sealed class LinuxTests : IDisposable
         var cleaned = new Hl7RetentionCleaner(new() { Directory = root, MaxAge = TimeSpan.FromDays(1), Recursive = true }).Run(Ct);
         Assert.Equal((0, 2), (cleaned.DeletedCount, cleaned.FailedCount));
     }
+
+    [Fact]
+    public async Task A_new_file_that_another_program_opens_at_once_is_still_written()
+    {
+        // Linux creates a file first and locks it after that: a program that watches the folder can get in between.
+        string folder = _dir.Sub("watched");
+        using var stop = new CancellationTokenSource();
+        var watchers = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                foreach (string file in Directory.EnumerateFiles(folder))
+                {
+                    try
+                    {
+                        using var held = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
+                    }
+                    catch (IOException)
+                    {
+                        // Gone or in use.
+                    }
+                }
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+        try
+        {
+            for (int i = 0; i < 10_000; i++)
+            {
+                string path = Path.Combine(folder, $"{i}.tmp");
+                using (var file = SafeFile.CreateNew(path, FilePermissions.Default)) file.WriteByte(1);
+                Assert.Equal(1, new FileInfo(path).Length);
+                File.Delete(path);
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await Task.WhenAll(watchers);
+        }
+    }
 }
 
 /// <summary>

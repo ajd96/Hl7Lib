@@ -12,6 +12,10 @@ namespace Hl7Lib.Output;
 internal static class NativeFiles
 {
     private const int ENOENT = 2, EACCES = 13, EEXIST = 17, ENOTDIR = 20, ELOOP = 40;
+
+    /// <summary>The error code of .NET on Linux when another program has the file open and does not share it (EWOULDBLOCK).</summary>
+    public const int InUse = 11;
+
     private const int CurrentFolder = -100; // AT_FDCWD
     private const int CloseOnExec = 0x80000, NonBlock = 0x800;
 

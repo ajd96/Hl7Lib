@@ -638,9 +638,7 @@ public sealed class Hl7Pipeline
         public MessageSpool(string finalPath, FilePermissions permissions)
         {
             _path = SafeFile.TempPathFor(finalPath);
-            var fileOptions = SafeFile.NewFileOptions(permissions);
-            fileOptions.Access = FileAccess.ReadWrite;
-            _file = new FileStream(_path, fileOptions);
+            _file = SafeFile.CreateNew(_path, permissions, access: FileAccess.ReadWrite);
         }
 
         public async Task<(long Offset, int Length)> WriteAsync(Hl7Message message, CancellationToken ct)
