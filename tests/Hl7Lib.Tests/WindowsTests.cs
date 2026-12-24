@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -10,6 +11,7 @@ using Hl7Lib.Retention;
 using Hl7Lib.Sources;
 using Hl7Lib.Transfer;
 using Hl7Lib.Validation;
+using Microsoft.Win32.SafeHandles;
 
 namespace Hl7Lib.Tests;
 
@@ -281,6 +283,40 @@ public sealed class WindowsTests : IDisposable
         Assert.True(File.Exists(link));
         Assert.True(File.Exists(outside));
     }
+
+    [Fact]
+    public void Files_that_only_look_like_links_are_not_passed_over()
+    {
+        // Data Deduplication, OneDrive and Azure File Sync mark files in this way. This mark is unknown to Windows, so unlike
+        // theirs, the file cannot be read; but then it must be reported, not skipped.
+        string file = Write("in", "patient.hl7"), link = Path.Combine(_dir.Sub("in"), "link.hl7");
+        File.CreateSymbolicLink(link, Write("outside", "secret.hl7"));
+        byte[] mark = new byte[28];
+        BitConverter.TryWriteBytes(mark, 0x00000ABCu); // not a name for another path
+        BitConverter.TryWriteBytes(mark.AsSpan(4), (ushort)4);
+        Guid.NewGuid().TryWriteBytes(mark.AsSpan(8));
+        using (var handle = new FileStream(file, FileMode.Open, FileAccess.Write))
+            Assert.True(DeviceIoControl(handle.SafeFileHandle, 0x900A4, mark, mark.Length, 0, 0, out _, 0), Marshal.GetLastPInvokeErrorMessage());
+        Assert.True(File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint));
+
+        Assert.Equal([(file, null)], FolderFiles.List(_dir.Sub("in"), "*.hl7", recursive: true, followSymbolicLinks: false));
+        Assert.False(NativeFiles.IsLink(file, File.GetAttributes(file)));
+        Assert.True(NativeFiles.IsLink(link, File.GetAttributes(link)));
+
+        var report = new Hl7RetentionCleaner(new() { Directory = _dir.Sub("in"), MaxAge = TimeSpan.FromDays(30), TimeProvider = new Later() }).Run(Ct);
+        Assert.Equal((1, 0), (report.DeletedCount, report.FailedCount));
+        Assert.Equal([link], _dir.Files("in"));
+    }
+
+    private sealed class Later : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddDays(90);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeviceIoControl(SafeFileHandle file, uint code, byte[] input, int inputLength, nint output, int outputLength, out int returned, nint overlapped);
 
     // ----- Paths -----
 

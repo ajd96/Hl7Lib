@@ -166,6 +166,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     private readonly FilePermissions _permissions;
     private readonly Lock _lock = new();
     private FileStream? _stream;
+    private string _path = string.Empty;
     private DateOnly _day;
     private bool _lineCutShort;
     private bool _disposed;
@@ -209,7 +210,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
 
     private FileStream StreamFor(DateOnly day)
     {
-        if (_stream is not null && day == _day) return _stream;
+        if (_stream is not null && day == _day && !IsChangedByOthers(_stream)) return _stream;
         _stream?.Dispose();
         _stream = null;
         _lineCutShort = false;
@@ -232,8 +233,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             {
                 // A crash or power cut can leave half a line: do not add to it.
                 (_stream, bool cutShort) = OpenForThisWriterOnly(path, options);
-                _day = day;
-                _lineCutShort = cutShort;
+                (_path, _day, _lineCutShort) = (path, day, cutShort);
                 return _stream;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && n < MaxWriters && Path.Exists(path))
@@ -242,6 +242,13 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// True when the log was moved, deleted or emptied, as log rotation does. Linux allows that while the file is open: further
+    /// lines would go to a file that nobody can find, or end up after a gap filled with zeros.
+    /// </summary>
+    private bool IsChangedByOthers(FileStream stream) => OperatingSystem.IsLinux()
+        && (NativeFiles.IsNoLongerAt(_path, stream.SafeFileHandle) || (!_lineCutShort && stream.Length != stream.Position));
 
     /// <summary>
     /// Opens a log so that no second writer can use it. On Linux this takes the lock itself: .NET ignores a failed lock on a

@@ -80,13 +80,21 @@ internal static class SafeFile
         }
     }
 
-    /// <summary>Renames a finished temp file to its final name, applying the overwrite policy.</summary>
+    /// <summary>Renames a finished temp file to its final name, applying the overwrite policy, so that a power cut does not undo it.</summary>
     public static string? CommitTemp(string temp, string finalPath, OverwritePolicy policy)
+    {
+        string? written = Rename(temp, finalPath, policy);
+        // Whoever is told that the file is written may delete the source, or mark a database row as processed.
+        if (written is not null) NativeFiles.FlushFolder(Path.GetDirectoryName(written)!);
+        return written;
+    }
+
+    private static string? Rename(string temp, string finalPath, OverwritePolicy policy)
     {
         switch (policy)
         {
             case OverwritePolicy.Overwrite:
-                File.Move(temp, finalPath, overwrite: true);
+                Move(temp, finalPath, overwrite: true);
                 return finalPath;
 
             case OverwritePolicy.Skip:
@@ -162,16 +170,75 @@ internal static class SafeFile
     private static bool TryMoveNoReplace(string source, string target)
     {
         if (File.Exists(target)) return false;
-        // .NET's rename is safe on Windows, but on Linux it could replace a file created since the line above.
-        if (OperatingSystem.IsLinux() && NativeFiles.TryRenameNoReplace(source, target) is { } renamed) return renamed;
         try
         {
-            File.Move(source, target, overwrite: false);
-            return true;
+            return Move(source, target, overwrite: false);
         }
         catch (IOException) when (File.Exists(target))
         {
             return false; // another writer created it first
+        }
+    }
+
+    /// <summary>Renames a temp file. Returns false if the target already exists.</summary>
+    private static bool Move(string temp, string target, bool overwrite) => Confirm(temp, target, () =>
+    {
+        // .NET's rename is safe on Windows, but on Linux it could replace a file that another writer has just created.
+        if (!overwrite && OperatingSystem.IsLinux() && NativeFiles.TryRenameNoReplace(temp, target) is { } renamed) return renamed;
+        File.Move(temp, target, overwrite);
+        return true;
+    });
+
+    /// <summary>
+    /// Checks whether a rename that seems to have failed was done after all: on a network share the answer can get lost.
+    /// Trying again would then fail, or deliver the message twice.
+    /// </summary>
+    internal static bool Confirm(string temp, string target, Func<bool> rename)
+    {
+        var file = new FileInfo(temp);
+        var (exists, length, written) = file.Exists ? (true, file.Length, file.LastWriteTimeUtc) : default;
+        try
+        {
+            return rename() || IsDone();
+        }
+        catch (IOException) when (IsDone())
+        {
+            return true;
+        }
+
+        // The target could also be an older file, but a rename keeps the size and date.
+        bool IsDone() => exists && IsGone(temp)
+            && new FileInfo(target) is { Exists: true } now && now.Length == length && now.LastWriteTimeUtc == written;
+    }
+
+    /// <summary>Deletes a file. An error does not count when the file is gone: on a network share only the answer can get lost.</summary>
+    public static void Delete(string path, Action delete)
+    {
+        try
+        {
+            delete();
+        }
+        catch (IOException) when (IsGone(path))
+        {
+            // It is deleted.
+        }
+    }
+
+    /// <summary>True only when there is certainly no such file: File.Exists also says no when a network share does not answer.</summary>
+    public static bool IsGone(string path)
+    {
+        try
+        {
+            _ = File.GetAttributes(path);
+            return false;
+        }
+        catch (FileNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

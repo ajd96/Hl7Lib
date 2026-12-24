@@ -178,6 +178,8 @@ public sealed class SqlServerSource : IHl7Source
     private static async Task<string> ReadIdAsync(SqlDataReader reader, int ordinal, CancellationToken ct) =>
         await reader.IsDBNullAsync(ordinal, ct).ConfigureAwait(false)
             ? string.Empty
+            // .NET's own decimal holds 28 digits, SQL Server's 38.
+            : reader.GetFieldType(ordinal) == typeof(decimal) ? reader.GetSqlValue(ordinal).ToString()!
             : FormatId(reader.GetValue(ordinal), reader.GetDataTypeName(ordinal));
 
     /// <summary>

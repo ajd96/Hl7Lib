@@ -292,6 +292,32 @@ public sealed class LinuxTests : IDisposable
         Assert.All(files, f => Assert.Equal(20, File.ReadAllLines(f).Length));
     }
 
+    [Theory]
+    [InlineData("mv \"$1\" \"$1.old\"", 2, 2)]
+    [InlineData("mv \"$1\" \"$1.old\"; echo other > \"$1\"", 2, 3)]
+    [InlineData("rm \"$1\"", 0, 2)]
+    [InlineData("cp \"$1\" \"$1.old\"; truncate -s 0 \"$1\"", 2, 2)]
+    [InlineData("echo other >> \"$1\"", 0, 5)]
+    [InlineData("printf other >> \"$1\"", 0, 5)]
+    public async Task Audit_log_that_is_rotated_while_it_is_open_loses_nothing(string rotate, int before, int after)
+    {
+        string file;
+        using (var sink = new JsonLinesAuditSink(_dir.Sub("audit")))
+        {
+            sink.Write(Event);
+            sink.Write(Event);
+            file = Assert.Single(_dir.Files("audit"));
+            Assert.Equal(0, (await RunAsync("sh", "-c", rotate, "sh", file)).ExitCode);
+            sink.Write(Event);
+            sink.Write(Event);
+        }
+
+        string[] Lines(string path) => File.Exists(path) ? File.ReadAllLines(path) : [];
+        string[] old = Lines(file + ".old"), current = Lines(file);
+        Assert.Equal((before, after), (old.Length, current.Length));
+        Assert.All(old.Concat(current), line => Assert.True(line == "other" || line == Event.ToJson(), line));
+    }
+
     [Fact]
     public void Lines_added_between_opening_and_locking_an_audit_log_are_kept()
     {

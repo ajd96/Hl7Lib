@@ -206,17 +206,28 @@ public sealed class Hl7Message
 
     // ----- Output ------------------------------------------------------------------------
 
-    /// <summary>The message as HL7 text. Each segment ends with a carriage return, as the standard requires.</summary>
+    /// <summary>
+    /// The message as HL7 text. Each segment ends with a carriage return, as the standard requires. When you have changed the
+    /// character set (MSH-18), characters written as <c>\Xhh\</c> bytes of the old one are written as ordinary characters.
+    /// </summary>
     public override string ToString() => ToString(Hl7Parser.SegmentTerminator);
 
     /// <summary>The message as text with a custom segment terminator (e.g. <c>"\r\n"</c> for display).</summary>
     public string ToString(string segmentTerminator)
     {
         var sb = new StringBuilder(_segments.Count * 80);
+        bool charsetChanged = Encoding.IsCharsetChanged(Header.GetRawValue(18, 1));
         foreach (var s in _segments)
         {
-            sb.Append(s.Name);
-            s.WriteTo(sb);
+            if (charsetChanged)
+            {
+                sb.Append(Encoding.WithoutCharsetBytes(s.ToString()));
+            }
+            else
+            {
+                sb.Append(s.Name);
+                s.WriteTo(sb);
+            }
             sb.Append(segmentTerminator);
         }
         return sb.ToString();

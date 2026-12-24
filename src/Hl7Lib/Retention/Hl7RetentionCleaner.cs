@@ -68,6 +68,10 @@ public sealed class RetentionOptions
 public sealed record RetentionItem(string Path, DateTime LastWriteTimeUtc, long Length, string? Error = null)
 {
     public bool Failed => Error is not null;
+
+    /// <summary>On one line, whatever characters are in the file name.</summary>
+    public override string ToString() => Sources.Hl7SourceItem.OneLine(string.Create(CultureInfo.InvariantCulture,
+        $"RetentionItem {{ Path = {Path}, LastWriteTimeUtc = {LastWriteTimeUtc:O}, Length = {Length}, Error = {Error} }}"))!;
 }
 
 /// <summary>The outcome of a clean-up.</summary>
@@ -162,7 +166,7 @@ public sealed class Hl7RetentionCleaner
             try
             {
                 if (Sources.FolderFiles.HasUnreadableName(file)) error = Sources.FolderFiles.UnreadableName;
-                else if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                else if (NativeFiles.IsLink(file, info.Attributes)) continue;
                 else (written, length) = (info.LastWriteTimeUtc, info.Length);
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
@@ -185,6 +189,10 @@ public sealed class Hl7RetentionCleaner
                 catch (FileNotFoundException)
                 {
                     continue; // another clean-up was first
+                }
+                catch (IOException) when (SafeFile.IsGone(file))
+                {
+                    touchedFolders.Add(info.DirectoryName!); // deleted: only the answer of a network share was lost
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {

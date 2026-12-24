@@ -19,7 +19,6 @@ public static class Hl7Parser
 
     /// <summary>MLLP puts this, then a carriage return, after each message.</summary>
     internal const char MllpEnd = '\x1C';
-    private static readonly char[] MllpChars = [MllpStart, MllpEnd];
 
     /// <summary>Parses exactly one message.</summary>
     public static Hl7Message Parse(string text)
@@ -104,9 +103,8 @@ public static class Hl7Parser
         {
             while (_rest.Length > 0)
             {
-                int end = _rest.IndexOfAny('\r', '\n');
-                var line = (end < 0 ? _rest : _rest[..end]).Trim(MllpChars);
-                _rest = end < 0 ? default : _rest[(end + 1)..];
+                var line = FirstLine(_rest, out int used);
+                _rest = _rest[used..];
                 if (line.IsWhiteSpace()) continue;
                 Current = line;
                 return true;
@@ -114,6 +112,52 @@ public static class Hl7Parser
             return false;
         }
     }
+
+    /// <summary>
+    /// The first line, without its MLLP framing, of a text or of bytes that are not decoded yet: both must be split in the same
+    /// places, or a message would be read in the character set of the one before it. A message that starts in the middle of a
+    /// line, because its sender leaves out the carriage return that MLLP puts between messages, starts a new line. Otherwise it
+    /// would become part of the message before it, which can be about another patient.
+    /// </summary>
+    /// <param name="text">The text or bytes.</param>
+    /// <param name="used">Where the next line starts.</param>
+    internal static ReadOnlySpan<T> FirstLine<T>(ReadOnlySpan<T> text, out int used)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T>
+    {
+        T start = T.CreateTruncating((ushort)MllpStart), end = T.CreateTruncating((ushort)MllpEnd);
+        T cr = T.CreateTruncating((ushort)'\r'), lf = T.CreateTruncating((ushort)'\n');
+        int first = text.IndexOfAnyExcept(start, end), stop = text.Length;
+        used = text.Length;
+        if (first < 0) return default;
+        for (int from = first; text[from..].IndexOfAny([cr, lf, start, end]) is >= 0 and var i;)
+        {
+            stop = from + i;
+            if (text[stop] == cr || text[stop] == lf)
+            {
+                used = stop + 1;
+                break;
+            }
+            int after = text[stop..].IndexOfAnyExcept(start, end);
+            if (after < 0) break;
+            from = stop + after;
+            if (StartsMessage(text[from..]))
+            {
+                used = stop;
+                break;
+            }
+            stop = text.Length;
+        }
+        var line = text[first..stop];
+        return line[..(line.LastIndexOfAnyExcept(start, end) + 1)];
+    }
+
+    /// <summary>True for MSH, FHS and BHS.</summary>
+    private static bool StartsMessage<T>(ReadOnlySpan<T> line)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T> =>
+        line.Length >= 3 && (At(line, 0), At(line, 1), At(line, 2)) is ('M', 'S', 'H') or ('F', 'H', 'S') or ('B', 'H', 'S');
+
+    private static char At<T>(ReadOnlySpan<T> line, int index)
+        where T : unmanaged, System.Numerics.IBinaryInteger<T> => (char)ushort.CreateTruncating(line[index]);
 }
 
 /// <summary>Splits text holding several messages (optionally wrapped in FHS/BHS ... BTS/FTS) into single messages.</summary>

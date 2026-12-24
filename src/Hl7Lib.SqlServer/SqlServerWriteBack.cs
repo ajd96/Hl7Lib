@@ -95,7 +95,7 @@ public sealed partial class SqlServerWriteBack : IHl7ResultHandler
 
                 int rows = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 if (rows == 0 && _options.RequireRowChange)
-                    throw new InvalidOperationException($"The write-back for '{result.SourceId}' changed no rows. Check the WHERE clause.");
+                    throw new InvalidOperationException($"The write-back for '{Hl7SourceItem.OneLine(result.SourceId)}' changed no rows. Check the WHERE clause.");
             }
         }
     }

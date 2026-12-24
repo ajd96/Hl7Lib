@@ -243,7 +243,7 @@ public sealed record Hl7MessageResult
 
     /// <summary>For logs: leaves out the message and the exceptions, which can hold patient data.</summary>
     public override string ToString() =>
-        $"Hl7MessageResult {{ Index = {Index}, SourceId = {Hl7SourceItem.OneLine(SourceId)}, Status = {Status}, Stage = {Stage}, OutputFile = {OutputFile}, Error = {Error}, HandlerError = {HandlerError} }}";
+        Hl7SourceItem.OneLine($"Hl7MessageResult {{ Index = {Index}, SourceId = {SourceId}, Status = {Status}, Stage = {Stage}, OutputFile = {OutputFile}, Error = {Error}, HandlerError = {HandlerError} }}")!;
 }
 
 /// <summary>The outcome of a pipeline run.</summary>
@@ -271,7 +271,10 @@ public sealed class Hl7ProcessingResult
     /// <summary>One result per message, in input order.</summary>
     public IReadOnlyList<Hl7MessageResult> Messages { get; }
 
-    /// <summary>The combined file in <see cref="OutputMode.SingleFile"/> mode.</summary>
+    /// <summary>
+    /// The combined file in <see cref="OutputMode.SingleFile"/> mode. Null if it could not be written, was skipped, or would have
+    /// been empty: without a batch envelope, a run with no message for it writes no file.
+    /// </summary>
     public string? SingleFile { get; }
 
     public IReadOnlyList<TransferResult> SingleFileTransfers { get; }

@@ -60,6 +60,35 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     }
 
     /// <summary>
+    /// True when MSH-18 no longer names the character set the message was read in, so the bytes in its <c>\Xhh\</c> sequences
+    /// would mean something else to whoever reads it next.
+    /// </summary>
+    internal bool IsCharsetChanged(string declared) =>
+        declared != _charset && Hl7Charset.FromName(_charset) is { } old && Hl7Charset.FromName(declared)?.CodePage != old.CodePage;
+
+    /// <summary>A segment with the characters that <c>\Xhh\</c> sequences stand for in place of those that are not ASCII.</summary>
+    internal string WithoutCharsetBytes(string segment)
+    {
+        if (!segment.Contains(EscapeCharacter + "X", StringComparison.Ordinal)) return segment;
+        var sb = new StringBuilder(segment.Length);
+        var rest = segment.AsSpan();
+        while (rest.IndexOf(EscapeCharacter) is >= 0 and var i)
+        {
+            sb.Append(rest[..i]);
+            rest = rest[i..];
+            // A sequence ends before the next delimiter: without its closing character it is only text.
+            int length = rest[1..].IndexOfAny([EscapeCharacter, FieldSeparator, ComponentSeparator, RepetitionSeparator, SubComponentSeparator]) + 2;
+            bool closed = length >= 2 && rest[length - 1] == EscapeCharacter;
+            if (!closed) length = 1;
+            string? decoded = closed && length > 3 && rest[1] == 'X' ? DecodeHex(rest[2..(length - 1)].ToString()) : null;
+            if (decoded is not null && !Ascii.IsValid(decoded)) sb.Append(Escape(decoded));
+            else sb.Append(rest[..length]);
+            rest = rest[length..];
+        }
+        return sb.Append(rest).ToString();
+    }
+
+    /// <summary>
     /// Reads the delimiters from the start of an MSH, FHS or BHS segment.
     /// </summary>
     public static Hl7Encoding FromHeaderSegment(string segment)

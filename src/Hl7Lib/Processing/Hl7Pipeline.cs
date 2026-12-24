@@ -189,7 +189,9 @@ public sealed class Hl7Pipeline
             {
                 try
                 {
-                    _combinedFile = file = await batch.CompleteAsync(ct).ConfigureAwait(false);
+                    // An empty file is not an HL7 file: whoever receives it would report a broken message.
+                    bool isEmpty = batch.Count == 0 && !options.Output.UseBatchEnvelope;
+                    _combinedFile = file = isEmpty ? null : await batch.CompleteAsync(ct).ConfigureAwait(false);
                     if (file is null)
                         outcome = r => r with { Status = Hl7MessageStatus.Skipped, Stage = Hl7ProcessingStage.Output, Error = "A file with the same name already exists." };
                 }
@@ -432,9 +434,9 @@ public sealed class Hl7Pipeline
 
             bool invalid = result.Status is Hl7MessageStatus.Invalid or Hl7MessageStatus.Quarantined;
             if (invalid && options.Validation.OnFailure == FailureAction.Stop)
-                RequestStop(stopCts, $"message '{result.SourceId}' failed validation");
+                RequestStop(stopCts, $"message '{Hl7SourceItem.OneLine(result.SourceId)}' failed validation");
             else if (!options.ContinueOnError && !result.Succeeded)
-                RequestStop(stopCts, $"message '{result.SourceId}' did not succeed ({result.Status})");
+                RequestStop(stopCts, $"message '{Hl7SourceItem.OneLine(result.SourceId)}' did not succeed ({result.Status})");
         }
 
         /// <summary>Tells the result handlers and the audit trail about a message's final outcome.</summary>

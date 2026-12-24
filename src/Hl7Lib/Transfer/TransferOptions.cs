@@ -127,6 +127,10 @@ public sealed record TransferResult(
     string? Sha256 = null)
 {
     public bool Succeeded => Status == TransferStatus.Succeeded;
+
+    /// <summary>On one line, whatever characters are in the file names.</summary>
+    public override string ToString() => Sources.Hl7SourceItem.OneLine(
+        $"TransferResult {{ SourceFile = {SourceFile}, Destination = {Destination}, Status = {Status}, DestinationFile = {DestinationFile}, Attempts = {Attempts}, Error = {Error}, Sha256 = {Sha256} }}")!;
 }
 
 /// <summary>The outcome of a transfer run.</summary>
@@ -159,7 +163,6 @@ public sealed class TransferReport
 
     /// <summary>True when every file reached every destination. A skipped file did not.</summary>
     public bool AllSucceeded => Results.All(r => r.Succeeded);
-
 
     public override string ToString() =>
         $"{Results.Count} transfers: {SucceededCount} succeeded, {SkippedCount} skipped, {FailedCount} failed in {Elapsed.TotalSeconds:F1}s";

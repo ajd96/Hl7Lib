@@ -27,7 +27,7 @@ public sealed class ValidationResult
 
     public static ValidationResult Success { get; } = new([]);
 
-    public ValidationResult(IReadOnlyList<ValidationIssue> issues) => Issues = issues;
+    public ValidationResult(IReadOnlyList<ValidationIssue> issues) => Issues = issues ?? throw new ArgumentNullException(nameof(issues));
 
     public IReadOnlyList<ValidationIssue> Issues { get; }
 
