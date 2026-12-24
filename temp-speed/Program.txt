@@ -1,0 +1,12 @@
+using System.Diagnostics; using Hl7Lib; using Hl7Lib.Processing; using Hl7Lib.Sources; using Hl7Lib.Output; using Hl7Lib.Transfer; using Hl7Lib.Validation;
+string what = args[0]; int n = int.Parse(args[1]); string root = (Environment.GetEnvironmentVariable("SLOW_DIR") ?? "/dev/shm/slow") + "/" + Environment.ProcessId, src = root + "/in"; Directory.CreateDirectory(src);
+var mem = Enumerable.Range(1, n).Select(i => Data.Adt(i)).ToList(); if (what == "big") { var data = new byte[20 << 20]; new Random(1).NextBytes(data); for (int i = 0; i < n; i++) File.WriteAllBytes($"{src}/b{i}.hl7", data); }
+if (what is "read" or "copy" or "copyr") for (int i = 0; i < n; i++) { string sub = what == "copyr" ? $"{src}/s{i % 16:D2}" : src; Directory.CreateDirectory(sub); File.WriteAllText($"{sub}/f{i:D6}.hl7", mem[i]); }
+foreach (int w in args.Skip(2).Select(int.Parse)) { double best = 1e9; for (int r = 0; r < 2; r++) {
+var o = new Hl7ProcessingOptions { MaxDegreeOfParallelism = w, RetainMessages = false }; string dir = $"{root}/out{w}{r}"; var sw = Stopwatch.StartNew();
+if (what is "copy" or "copyr" or "big") { var t = await new Hl7FileTransfer(new() { MaxConcurrentTransfers = w, MinFileAge = Environment.GetEnvironmentVariable("AGE") == "1" ? TimeSpan.FromMilliseconds(1) : default }).TransferFolderAsync(src, [dir], recursive: what == "copyr"); if (!t.AllSucceeded) throw new Exception(t.ToString()); }
+else if (what is "edit" or "anon") { var an = new Hl7Lib.Anonymization.Hl7Anonymizer(new() { Key = new byte[32] }); var r2 = await new Hl7Pipeline(o).RunAsync(Hl7Source.FromStrings(mem), m => { if (what == "anon") an.Anonymize(m); else { m["MSH-5"] = "X"; m["PID-5.1"] = "Y"; m["PV1-3"] = "Z"; } }); if (r2.SucceededCount != n) throw new Exception(r2.ToString()); }
+else { if (what == "write") { o.Output.Mode = OutputMode.FilePerMessage; o.Output.Directory = dir; } if (what == "quar") { o.Validation.OnFailure = FailureAction.Quarantine; o.Validation.QuarantineDirectory = dir; }
+var res = await new Hl7Pipeline(o).RunAsync(what == "read" ? Hl7Source.FromFolder(src) : Hl7Source.FromStrings(what == "quar" ? mem.Select(t => t.Replace("ADT^A01", "")) : mem)); if (res.Total != n || (what != "quar" && res.SucceededCount != n)) throw new Exception(res.ToString()); }
+best = Math.Min(best, sw.Elapsed.TotalMilliseconds); } Console.Write($"  w={w} {best,5:F0} ms"); }
+Console.WriteLine(); Directory.Delete(root, true);
