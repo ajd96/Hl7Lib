@@ -339,7 +339,7 @@ public sealed class WindowsTests : IDisposable
         string top = Path.Combine(_dir.Path, "top");
         foreach (string place in (string[])["first", "second", "first"])
         {
-            string file = Write(place, "a.hl7", place), sub = _dir.Sub(place + "/sub"), outside = _dir.Sub("outside");
+            string file = Write(place, "a.hl7", place), sub = Path.Combine(_dir.Sub(place), "sub"), outside = _dir.Sub("outside");
             Write("outside", "b.hl7");
             await JunctionAsync(top, _dir.Sub(place));
             using (var read = new StreamReader(SafeRead.Open(Path.Combine(top, "a.hl7"), top))) Assert.Equal(place, await read.ReadToEndAsync(Ct));
@@ -348,7 +348,6 @@ public sealed class WindowsTests : IDisposable
             using (var inside = File.OpenHandle(file)) NativeFiles.ThrowIfElsewhere(top, Path.Combine(top, "a.hl7"), inside);
             using (var other = File.OpenHandle(Path.Combine(outside, "b.hl7")))
                 Assert.Throws<IOException>(() => NativeFiles.ThrowIfElsewhere(top, Path.Combine(top, "b.hl7"), other));
-            Directory.Delete(sub);
             await JunctionAsync(sub, outside);
             Assert.Throws<IOException>(() => SafeRead.Open(Path.Combine(top, "sub", "b.hl7"), top));
             Directory.Delete(sub);
