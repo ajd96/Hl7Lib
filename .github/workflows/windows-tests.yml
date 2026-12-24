@@ -89,10 +89,8 @@ jobs:
           $folder = (New-Item -ItemType Directory "$env:RUNNER_TEMP\hl7share").FullName
           icacls $folder /grant 'hl7share:(OI)(CI)M' | Out-Null
           New-SmbShare -Name hl7test -Path $folder -ChangeAccess "$env:COMPUTERNAME\hl7share" | Out-Null
-          New-SmbShare -Name hl7open -Path $folder -ChangeAccess "$env:COMPUTERNAME\hl7share", "$env:COMPUTERNAME\$env:USERNAME" | Out-Null
           @"
           HL7LIB_SHARE_PATH=\\localhost\hl7test
-          HL7LIB_SHARE_OPEN_PATH=\\localhost\hl7open
           HL7LIB_SHARE_FOLDER=$folder
           HL7LIB_SHARE_USER=$env:COMPUTERNAME\hl7share
           HL7LIB_SHARE_OTHER_USER=$env:COMPUTERNAME\hl7other
