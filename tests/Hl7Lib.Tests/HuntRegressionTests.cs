@@ -481,6 +481,27 @@ public sealed class HuntRegressionTests : IDisposable
     [InlineData("20260101120000-0330", true)]
     public void Time_zones_must_exist(string value, bool valid) => Assert.Equal(valid, Hl7DateTime.IsValid(value));
 
+    [Theory]
+    [InlineData("adt_001.hl7", "adt_001.hl7", "adt_001")]
+    [InlineData("batch.txt#2", "batch.txt", "batch_2")]
+    [InlineData("lab#5.hl7", "lab#5.hl7", "lab#5")]
+    [InlineData("lab#5", "lab#5", "lab#5")]
+    [InlineData("lab#5.hl7#2", "lab#5.hl7", "lab#5_2")]
+    [InlineData("10.1", null, "10.1")]          // database keys that must not get the same name
+    [InlineData("10.2", null, "10.2")]
+    [InlineData("2026/7", null, "2026_7")]
+    [InlineData("ORD#A.1", null, "ORD#A.1")]
+    [InlineData("memory#3", null, "memory_3")]
+    [InlineData("queue.HL7#3", null, "queue_3")]
+    [InlineData("#4", null, "message_000008_4")]
+    [InlineData(".hl7", ".hl7", "message_000008")]
+    public void File_names_keep_the_whole_source_name(string id, string? file, string expected)
+    {
+        var item = new Hl7SourceItem(id, null, SourcePath: file is null ? null : Path.Combine(_dir.Path, file));
+
+        Assert.Equal(expected, FileNamingStrategy.BySourceName.GetFileName(Hl7Message.Parse(TestData.AdtA01), item, 7));
+    }
+
     private sealed class FixedValidator(ValidationResult? result) : IHl7Validator
     {
         public ValidationResult Validate(Hl7Message message) => result!;
