@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Hl7Lib.Output;
 using Hl7Lib.Processing;
 using Hl7Lib.Sources;
@@ -35,16 +34,19 @@ public sealed class PipelineTests : IDisposable
     [Fact]
     public async Task Parallel_runs_use_more_than_one_worker()
     {
-        var threads = new ConcurrentDictionary<int, bool>();
+        int busy = 0, most = 0;
         var pipeline = new Hl7Pipeline(new() { MaxDegreeOfParallelism = 4 });
 
         await pipeline.RunAsync(Hl7Source.FromStrings(Messages(40)), async (m, ct) =>
         {
-            threads[Environment.CurrentManagedThreadId] = true;
+            int now = Interlocked.Increment(ref busy);
+            lock (pipeline) most = Math.Max(most, now);
             await Task.Delay(20, ct);
+            Interlocked.Decrement(ref busy);
         }, Ct);
 
-        Assert.True(threads.Count > 1);
+        // Counting threads would not do: on a busy computer one thread can serve all the workers.
+        Assert.InRange(most, 2, 4);
     }
 
     [Fact]
