@@ -319,6 +319,30 @@ public sealed class LinuxTests : IDisposable
     }
 
     [Fact]
+    public void Audit_logs_that_are_rotated_under_several_writers_lose_nothing()
+    {
+        const int writers = 6, events = 1500;
+        string folder = _dir.Sub("audit"), old = _dir.Sub("old");
+        var threads = Enumerable.Range(0, writers).Select(w => new Thread(() =>
+        {
+            using var sink = new JsonLinesAuditSink(folder);
+            for (int i = 0; i < events; i++) sink.Write(Event with { ControlId = $"{w}-{i}" });
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        int rotated = 0;
+        while (threads.Exists(t => t.IsAlive))
+        {
+            foreach (string file in Directory.GetFiles(folder)) File.Move(file, Path.Combine(old, $"{rotated++}.jsonl"));
+        }
+
+        Assert.True(rotated > writers);
+        var lines = _dir.Files("audit").Concat(_dir.Files("old")).SelectMany(File.ReadAllLines).ToList();
+        Assert.Equal(writers * events, lines.Count);
+        Assert.Equal(writers * events, lines.Distinct().Count());
+        Assert.All(lines, line => Assert.EndsWith("}", line, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Lines_added_between_opening_and_locking_an_audit_log_are_kept()
     {
         // On a mounted share a log can be opened while another writer still has it. That writer's last lines come after.

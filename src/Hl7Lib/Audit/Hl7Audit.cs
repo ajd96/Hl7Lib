@@ -226,7 +226,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
         };
         if (_permissions.FileMode is { } mode && !OperatingSystem.IsWindows()) options.UnixCreateMode = mode;
         string date = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture); // some cultures count years differently
-        for (int n = 1; ; n++)
+        for (int n = 1, missing = 0; ; n++)
         {
             string path = Path.Combine(_directory, n == 1 ? $"audit-{date}.jsonl" : $"audit-{date}_{n}.jsonl");
             try
@@ -236,9 +236,10 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
                 (_path, _day, _lineCutShort) = (path, day, cutShort);
                 return _stream;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && n < MaxWriters && Path.Exists(path))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && n < MaxWriters && (Path.Exists(path) || ++missing < 5))
             {
-                // Another writer has this file, or it belongs to another account: try the next one.
+                // Another writer has this file, or it belongs to another account: try the next one. If there is no such file,
+                // log rotation has just moved it, or no file can be made here at all.
             }
         }
     }
@@ -247,8 +248,18 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     /// True when the log was moved, deleted or emptied, as log rotation does. Linux allows that while the file is open: further
     /// lines would go to a file that nobody can find, or end up after a gap filled with zeros.
     /// </summary>
-    private bool IsChangedByOthers(FileStream stream) => OperatingSystem.IsLinux()
-        && (NativeFiles.IsNoLongerAt(_path, stream.SafeFileHandle) || (!_lineCutShort && stream.Length != stream.Position));
+    private bool IsChangedByOthers(FileStream stream)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try
+        {
+            return NativeFiles.IsNoLongerAt(_path, stream.SafeFileHandle) || (!_lineCutShort && stream.Length != stream.Position);
+        }
+        catch (IOException)
+        {
+            return false; // it cannot be told; the event may still be written
+        }
+    }
 
     /// <summary>
     /// Opens a log so that no second writer can use it. On Linux this takes the lock itself: .NET ignores a failed lock on a

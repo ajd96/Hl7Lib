@@ -90,8 +90,7 @@ internal static class NativeFiles
     public static bool IsNoLongerAt(string path, SafeFileHandle file)
     {
         if (!OperatingSystem.IsLinux()) return false; // Windows does not allow it while the file is open
-        if (Status(string.Empty, file) is not { } open) return !File.Exists(path); // an old C library
-        return Status(path) is { } now ? now != open : !File.Exists(path);
+        return Status(string.Empty, file) is { } open && Status(path) is { } now ? now != open : SafeFile.IsGone(path);
     }
 
     /// <summary>
