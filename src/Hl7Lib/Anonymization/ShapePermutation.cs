@@ -1,6 +1,6 @@
+using System.Buffers.Binary;
+using System.Globalization;
 using System.Numerics;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace Hl7Lib.Anonymization;
 
@@ -14,67 +14,116 @@ internal static class ShapePermutation
     private const int Rounds = 10;
     private const int MaxLength = 64;
 
-    public static string Map(byte[] key, string purpose, string value)
+    public static string Map(KeyedHash hash, string purpose, string value)
     {
         // Letters and digits outside ASCII have no fixed-size alphabet to map within, and very long values are not
         // identifiers; replace those completely.
-        if (value.Length > MaxLength || value.Any(c => c > 127))
-            return "X" + Convert.ToHexString(Mac(key, purpose, "long", value))[..24];
+        Span<byte> mac = stackalloc byte[KeyedHash.Size];
+        if (value.Length > MaxLength || !System.Text.Ascii.IsValid(value))
+        {
+            hash.Compute(purpose, "long", value, mac);
+            return "X" + Convert.ToHexString(mac[..12]);
+        }
 
-        var shape = new StringBuilder(value.Length);
-        var positions = new List<int>(value.Length);
+        // The number of the round (one digit), a separator and the shape.
+        Span<char> context = stackalloc char[2 + value.Length];
+        Span<int> positions = stackalloc int[value.Length];
+        context[1] = '\u001f';
+        int count = 0;
         for (int i = 0; i < value.Length; i++)
         {
             char c = value[i];
-            char kind = char.IsAsciiDigit(c) ? '9' : char.IsAsciiLetterUpper(c) ? 'A' : char.IsAsciiLetterLower(c) ? 'a' : c;
-            shape.Append(kind);
-            if (char.IsAsciiLetterOrDigit(c)) positions.Add(i);
+            context[i + 2] = char.IsAsciiDigit(c) ? '9' : char.IsAsciiLetterUpper(c) ? 'A' : char.IsAsciiLetterLower(c) ? 'a' : c;
+            if (char.IsAsciiLetterOrDigit(c)) positions[count++] = i;
         }
+        positions = positions[..count];
 
-        int half = positions.Count / 2;
-        var (left, leftSize) = Read(value, positions, 0, half);
-        var (right, rightSize) = Read(value, positions, half, positions.Count);
-        for (int round = 0; round < Rounds; round++)
+        int half = count / 2;
+        Span<char> result = stackalloc char[value.Length];
+        value.CopyTo(result);
+        Span<char> digits = stackalloc char[MaxLength * 2]; // more than half a value can give
+
+        // Half an identifier of the usual length fits in a 64-bit number, which is much faster to work with than a BigInteger.
+        if (count - half <= MaxSmall)
         {
-            if (round % 2 == 0) right = (right + Round(round, left)) % rightSize;
-            else left = (left + Round(round, right)) % leftSize;
+            var (left, leftSize) = ReadSmall(value, positions[..half]);
+            var (right, rightSize) = ReadSmall(value, positions[half..]);
+            for (int round = 0; round < Rounds; round++)
+            {
+                context[0] = (char)('0' + round);
+                (round % 2 == 0 ? left : right).TryFormat(digits, out int length, default, CultureInfo.InvariantCulture);
+                hash.Compute(purpose, context, digits[..length], mac);
+                if (round % 2 == 0) right = AddModulo(right, mac, rightSize);
+                else left = AddModulo(left, mac, leftSize);
+            }
+            Write(result, positions[..half], left);
+            Write(result, positions[half..], right);
         }
+        else
+        {
+            var (left, leftSize) = Read(value, positions[..half]);
+            var (right, rightSize) = Read(value, positions[half..]);
+            for (int round = 0; round < Rounds; round++)
+            {
+                context[0] = (char)('0' + round);
+                (round % 2 == 0 ? left : right).TryFormat(digits, out int length, default, CultureInfo.InvariantCulture);
+                hash.Compute(purpose, context, digits[..length], mac);
+                if (round % 2 == 0) right = (right + new BigInteger(mac, isUnsigned: true)) % rightSize;
+                else left = (left + new BigInteger(mac, isUnsigned: true)) % leftSize;
+            }
+            Write(result, positions[..half], left);
+            Write(result, positions[half..], right);
+        }
+        return result.ToString();
+    }
 
-        char[] result = value.ToCharArray();
-        Write(result, positions, 0, half, left);
-        Write(result, positions, half, positions.Count, right);
-        return new string(result);
+    /// <summary>The most letters and digits that always fit in 63 bits: 26 to the power of 13.</summary>
+    private const int MaxSmall = 13;
 
-        BigInteger Round(int round, BigInteger other) =>
-            new(Mac(key, purpose, $"{round}\u001f{shape}", other.ToString(System.Globalization.CultureInfo.InvariantCulture)), isUnsigned: true);
+    /// <summary>A number plus a hash, read as a 256-bit number with its lowest byte first, modulo a size below 2 to the power of 63.</summary>
+    private static ulong AddModulo(ulong number, ReadOnlySpan<byte> mac, ulong size)
+    {
+        ulong rest = 0;
+        for (int at = mac.Length - sizeof(ulong); at >= 0; at -= sizeof(ulong))
+            rest = (ulong)(new UInt128(rest, BinaryPrimitives.ReadUInt64LittleEndian(mac[at..])) % size);
+        return (number + rest) % size;
     }
 
     private static int Radix(char c) => char.IsAsciiDigit(c) ? 10 : 26;
 
     private static char Zero(char c) => char.IsAsciiDigit(c) ? '0' : char.IsAsciiLetterUpper(c) ? 'A' : 'a';
 
-    private static (BigInteger Number, BigInteger Size) Read(string value, List<int> positions, int from, int to)
+    private static (BigInteger Number, BigInteger Size) Read(string value, ReadOnlySpan<int> positions)
     {
         BigInteger number = 0, size = 1;
-        for (int i = from; i < to; i++)
+        foreach (int at in positions)
         {
-            char c = value[positions[i]];
+            char c = value[at];
             number = number * Radix(c) + (c - Zero(c));
             size *= Radix(c);
         }
         return (number, size);
     }
 
-    private static void Write(char[] result, List<int> positions, int from, int to, BigInteger number)
+    private static (ulong Number, ulong Size) ReadSmall(string value, ReadOnlySpan<int> positions)
     {
-        for (int i = to - 1; i >= from; i--)
+        ulong number = 0, size = 1;
+        foreach (int at in positions)
+        {
+            char c = value[at];
+            number = number * (ulong)Radix(c) + (ulong)(c - Zero(c));
+            size *= (ulong)Radix(c);
+        }
+        return (number, size);
+    }
+
+    private static void Write(Span<char> result, ReadOnlySpan<int> positions, BigInteger number)
+    {
+        for (int i = positions.Length - 1; i >= 0; i--)
         {
             char old = result[positions[i]];
             number = BigInteger.DivRem(number, Radix(old), out var digit);
             result[positions[i]] = (char)(Zero(old) + (int)digit);
         }
     }
-
-    public static byte[] Mac(byte[] key, string purpose, string context, string value) =>
-        HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"{purpose}\u001f{context}\u001f{value}"));
 }

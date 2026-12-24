@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text;
+using Hl7Lib.Processing;
 
 namespace Hl7Lib.Sources;
 
@@ -72,7 +73,8 @@ public static class Hl7Source
 
     /// <summary>
     /// Every matching file in a folder (and optionally its sub-folders), in name order.
-    /// Files are read one at a time, so large folders do not fill memory. Hidden and system files are skipped, and
+    /// Files are read a few at a time (one for each worker of the pipeline, and large ones one by one), so large folders do not
+    /// fill memory. Hidden and system files are skipped, and
     /// so are symbolic links and junctions unless <paramref name="followSymbolicLinks"/> is true (a link planted in
     /// the folder could otherwise make the service read files from anywhere it has access to). Files that cannot be
     /// read, or are larger than <paramref name="maxFileBytes"/>, are reported as failed items, and so are sub-folders that
@@ -92,11 +94,11 @@ public static class Hl7Source
     /// </param>
     public static IHl7Source FromFolder(string directory, string searchPattern = "*.hl7", bool recursive = false, Encoding? encoding = null,
         bool followSymbolicLinks = false, long maxFileBytes = DefaultMaxInputBytes, TimeSpan minFileAge = default) =>
-        new DelegateSource(ct => ReadFolder(directory, searchPattern, recursive, encoding, followSymbolicLinks, maxFileBytes, minFileAge, ct));
+        new DelegateSource((readers, ct) => ReadFolder(directory, searchPattern, recursive, encoding, followSymbolicLinks, maxFileBytes, minFileAge, readers, ct));
 
     /// <summary>Several sources one after another.</summary>
     public static IHl7Source Combine(params IHl7Source[] sources) =>
-        new DelegateSource(ct => ReadCombined(sources, ct));
+        new DelegateSource((readers, ct) => ReadCombined(sources, readers, ct));
 
     private static async IAsyncEnumerable<Hl7SourceItem> ReadStrings(IAsyncEnumerable<string> messages, string prefix,
         [EnumeratorCancellation] CancellationToken ct)
@@ -124,96 +126,136 @@ public static class Hl7Source
     private static async IAsyncEnumerable<Hl7SourceItem> ReadStream(Stream stream, string id, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        byte[]? bytes = await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false);
-        if (bytes is null)
+        if (await SafeRead.ReadBoundedAsync(stream, maxBytes, ct).ConfigureAwait(false) is not { } bytes)
         {
             yield return new Hl7SourceItem(id, null) { ReadError = $"The stream is larger than the {maxBytes:N0}-byte limit." };
             yield break;
         }
-        var parts = DecodeAndSplit(bytes, encoding);
+        var parts = DecodeAndSplit(bytes.Span, encoding);
         int n = 0;
-        foreach (var (text, error) in parts)
+        foreach (var part in parts)
         {
-            string itemId = error is not null && parts.Count == 1 ? id : $"{id}#{++n}";
-            yield return new Hl7SourceItem(itemId, text) { ReadError = error };
+            string itemId = part.Error is not null && parts.Count == 1 ? id : $"{id}#{++n}";
+            yield return new Hl7SourceItem(itemId, part.Text) { ReadError = part.Error };
         }
     }
 
     private static async IAsyncEnumerable<Hl7SourceItem> ReadFile(string path, string? root, Encoding? encoding, long maxBytes,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        string name = Path.GetFileName(path);
-        List<(string? Text, string? Error)> parts = [];
-        string? readError = null;
+        foreach (var item in ItemsOf(path, await LoadFileAsync(path, root, encoding, maxBytes, null, ct).ConfigureAwait(false)))
+            yield return item;
+    }
+
+    /// <summary>
+    /// Reads a file and splits it into messages. A file that cannot be read gives one error. A file that is not small waits for
+    /// its <paramref name="turn"/>.
+    /// </summary>
+    private static async Task<List<MessageText>> LoadFileAsync(string path, string? root, Encoding? encoding, long maxBytes,
+        Task? turn, CancellationToken ct)
+    {
         try
         {
-            byte[]? bytes = await SafeRead.ReadFileAsync(path, root, maxBytes, ct).ConfigureAwait(false);
-            if (bytes is null) readError = $"The file is larger than the {maxBytes:N0}-byte limit.";
-            else parts = DecodeAndSplit(bytes, encoding);
+            var read = await SafeRead.ReadFileAsync(path, root, maxBytes, ct, turn).ConfigureAwait(false);
+            return read is { } bytes ? DecodeAndSplit(bytes.Span, encoding) : [new($"The file is larger than the {maxBytes:N0}-byte limit.")];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            readError = $"The file could not be read: {ex.GetType().Name}.";
-        }
-        if (readError is not null)
-        {
-            yield return new Hl7SourceItem(name, null, SourcePath: path) { ReadError = readError };
-            yield break;
-        }
-
-        int n = 0;
-        foreach (var (text, error) in parts)
-        {
-            // A one-message file keeps the file name as its ID; multi-message files get name#1, name#2...
-            string itemId = parts.Count == 1 ? name : $"{name}#{++n}";
-            yield return new Hl7SourceItem(itemId, text, SourcePath: path) { ReadError = error };
+            return [new($"The file could not be read: {ex.GetType().Name}.")];
         }
     }
 
+    private static IEnumerable<Hl7SourceItem> ItemsOf(string path, List<MessageText> parts)
+    {
+        string name = Path.GetFileName(path);
+        int n = 0;
+        foreach (var part in parts)
+        {
+            // A one-message file keeps the file name as its ID; multi-message files get name#1, name#2...
+            string itemId = parts.Count == 1 ? name : $"{name}#{++n}";
+            yield return new Hl7SourceItem(itemId, part.Text, SourcePath: path) { ReadError = part.Error };
+        }
+    }
+
+    /// <summary>
+    /// Reads up to <paramref name="readers"/> files at the same time. On a network share most of the time is spent waiting for
+    /// an answer, so reading them one after another would keep every worker waiting.
+    /// </summary>
     private static async IAsyncEnumerable<Hl7SourceItem> ReadFolder(string directory, string pattern, bool recursive, Encoding? encoding,
-        bool followSymbolicLinks, long maxFileBytes, TimeSpan minFileAge, [EnumeratorCancellation] CancellationToken ct)
+        bool followSymbolicLinks, long maxFileBytes, TimeSpan minFileAge, int readers, [EnumeratorCancellation] CancellationToken ct)
     {
         if (!Directory.Exists(directory))
             throw new DirectoryNotFoundException($"Input folder not found: {directory}");
 
-        foreach (var (file, error) in FolderFiles.List(directory, pattern, recursive, followSymbolicLinks).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase))
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var ahead = new Queue<(string File, Task<List<MessageText>> Parts, TaskCompletionSource Turn)>();
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (error is not null)
+            foreach (var (file, error) in FolderFiles.List(directory, pattern, recursive, followSymbolicLinks).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase))
             {
-                yield return new Hl7SourceItem(Path.GetFileName(file), null, SourcePath: file) { ReadError = error };
-                continue;
+                ct.ThrowIfCancellationRequested();
+                if (error is null && FolderFiles.TempSuffix().IsMatch(file)) continue;
+                var turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                ahead.Enqueue((file, error is not null ? Task.FromResult<List<MessageText>>([new(error)])
+                    : readers == 1 ? LoadAsync(file, null)
+                    : BlockingThreads.StartAsync(readers, () => LoadAsync(file, turn.Task)), turn));
+                if (ahead.Count < readers) continue;
+                foreach (var item in await NextAsync().ConfigureAwait(false)) yield return item;
             }
-            if (FolderFiles.TempSuffix().IsMatch(file) || FolderFiles.IsTooNew(file, minFileAge)) continue;
-            await foreach (var item in ReadFile(file, followSymbolicLinks ? null : directory, encoding, maxFileBytes, ct).ConfigureAwait(false))
+            while (ahead.Count > 0)
+            {
+                foreach (var item in await NextAsync().ConfigureAwait(false)) yield return item;
+            }
+        }
+        finally
+        {
+            // Stopped early: files that were read ahead are left for the next run. None may still be open after this.
+            await stop.CancelAsync().ConfigureAwait(false);
+            foreach (var (_, parts, _) in ahead) await ((Task)parts).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        async Task<List<MessageText>> LoadAsync(string file, Task? turn) =>
+            FolderFiles.IsTooNew(file, minFileAge) ? []
+                : await LoadFileAsync(file, followSymbolicLinks ? null : directory, encoding, maxFileBytes, turn, stop.Token).ConfigureAwait(false);
+
+        async Task<IEnumerable<Hl7SourceItem>> NextAsync()
+        {
+            var (file, parts, turn) = ahead.Peek();
+            turn.TrySetResult();
+            var items = ItemsOf(file, await parts.ConfigureAwait(false));
+            ahead.Dequeue();
+            return items;
+        }
+    }
+
+    private static async IAsyncEnumerable<Hl7SourceItem> ReadCombined(IHl7Source[] sources, int readers, [EnumeratorCancellation] CancellationToken ct)
+    {
+        foreach (var source in sources)
+        {
+            await foreach (var item in ReadAsync(source, readers, ct).ConfigureAwait(false))
                 yield return item;
         }
     }
 
-    private static async IAsyncEnumerable<Hl7SourceItem> ReadCombined(IHl7Source[] sources, [EnumeratorCancellation] CancellationToken ct)
-    {
-        foreach (var source in sources)
-        {
-            await foreach (var item in source.ReadAsync(ct).ConfigureAwait(false))
-                yield return item;
-        }
-    }
+    /// <summary>Reads a source for a pipeline with several workers: a folder is then read with as many readers.</summary>
+    internal static IAsyncEnumerable<Hl7SourceItem> ReadAsync(IHl7Source source, int readers, CancellationToken ct) =>
+        source is DelegateSource own ? own.ReadAsync(readers, ct) : source.ReadAsync(ct);
 
     /// <summary>
     /// The messages in a file's bytes, in order, with an error in place of each message whose bytes do not fit its character
     /// set; the others are still read. The error text never quotes the content.
     /// </summary>
-    private static List<(string? Text, string? Error)> DecodeAndSplit(byte[] bytes, Encoding? encoding)
+    private static List<MessageText> DecodeAndSplit(ReadOnlySpan<byte> bytes, Encoding? encoding)
     {
         var pieces = Hl7Charset.DecodePieces(bytes, encoding);
-        var parts = new List<(string? Text, string? Error)>();
+        var parts = new List<MessageText>();
         foreach (var (text, error) in pieces)
         {
             // Around a bad message there can be text with only batch segments in it, which is not a message.
-            if (text is null) parts.Add((null, error));
-            else if (pieces.Count == 1 || !HoldsNoMessages(text)) parts.AddRange(SplitOrRaw(text).Select(part => ((string?)part, (string?)null)));
+            if (text is null) parts.Add(new(error!));
+            else if (pieces.Count == 1 || !HoldsNoMessages(text)) parts.AddRange(SplitOrRaw(text));
         }
-        if (Hl7BatchSplitter.TotalsProblem(pieces.Select(p => p.Text)) is { } problem) parts.Add((null, problem));
+        if (Hl7BatchSplitter.TotalsProblem(pieces.ConvertAll(p => p.Text)) is { } problem) parts.Add(new(problem));
         return parts;
     }
 
@@ -230,7 +272,7 @@ public static class Hl7Source
     }
 
     private static IEnumerable<Hl7SourceItem> SplitText(string text, Func<string> nextId, string? sourcePath) =>
-        SplitOrRaw(text).Select(part => new Hl7SourceItem(nextId(), part, SourcePath: sourcePath))
+        SplitOrRaw(text).Select(part => new Hl7SourceItem(nextId(), part.Text, SourcePath: sourcePath))
             .Concat(Hl7BatchSplitter.TotalsProblem([text]) is { } problem
                 ? [new Hl7SourceItem(nextId(), null, SourcePath: sourcePath) { ReadError = problem }] : []);
 
@@ -239,21 +281,44 @@ public static class Hl7Source
     /// messages is returned whole, so the pipeline reports a failed message rather than stopping the run. A batch that was sent
     /// without messages gives nothing.
     /// </summary>
-    internal static List<string> SplitOrRaw(string text)
+    private static List<MessageText> SplitOrRaw(string text)
     {
         try
         {
             var parts = Hl7BatchSplitter.Split(text, keepStrayText: true);
-            return parts.Count == 0 && !HoldsNoMessages(text, complete: true) ? [text] : parts;
+            return parts.Count == 0 && !HoldsNoMessages(text, complete: true) ? [new(text.AsMemory())] : parts.ConvertAll(part => new MessageText(part));
         }
         catch (Hl7ParseException)
         {
-            return [text];
+            return [new(text.AsMemory())];
         }
     }
 
-    private sealed class DelegateSource(Func<CancellationToken, IAsyncEnumerable<Hl7SourceItem>> read) : IHl7Source
+    /// <summary>
+    /// A message as a part of the text it came in, or why there is none. Copied from that text only when it is its turn, so that
+    /// a large batch file does not take up memory twice.
+    /// </summary>
+    private readonly struct MessageText
     {
-        public IAsyncEnumerable<Hl7SourceItem> ReadAsync(CancellationToken cancellationToken = default) => read(cancellationToken);
+        private readonly ReadOnlyMemory<char> _text;
+
+        public MessageText(ReadOnlyMemory<char> text) => _text = text;
+
+        public MessageText(string error) => Error = error;
+
+        public string? Error { get; }
+
+        public string? Text => Error is null ? _text.ToString() : null;
+    }
+
+    private sealed class DelegateSource(Func<int, CancellationToken, IAsyncEnumerable<Hl7SourceItem>> read) : IHl7Source
+    {
+        public DelegateSource(Func<CancellationToken, IAsyncEnumerable<Hl7SourceItem>> read) : this((_, ct) => read(ct))
+        {
+        }
+
+        public IAsyncEnumerable<Hl7SourceItem> ReadAsync(CancellationToken cancellationToken = default) => read(1, cancellationToken);
+
+        public IAsyncEnumerable<Hl7SourceItem> ReadAsync(int readers, CancellationToken cancellationToken) => read(readers, cancellationToken);
     }
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -51,7 +52,7 @@ public sealed record Hl7AuditEvent
     /// <summary>The account the process ran as.</summary>
     public string Account { get; init; } = OperatingSystem.IsWindows() && Environment.UserDomainName is { Length: > 0 } d
         ? $@"{d}\{Environment.UserName}"
-        : Environment.UserName;
+        : NativeFiles.LinuxAccount();
 
     /// <summary>For example Succeeded, Invalid, Quarantined, Failed, Skipped, Deleted.</summary>
     public string? Outcome { get; init; }
@@ -84,9 +85,11 @@ public sealed record Hl7AuditEvent
     public IReadOnlyDictionary<string, long>? Counts { get; init; }
 
     /// <summary>The event as one line of JSON (fields that are not set are left out).</summary>
-    public string ToJson()
+    public string ToJson() => Encoding.UTF8.GetString(ToUtf8Json().WrittenSpan);
+
+    internal ArrayBufferWriter<byte> ToUtf8Json()
     {
-        using var buffer = new MemoryStream();
+        var buffer = new ArrayBufferWriter<byte>(512);
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
@@ -119,7 +122,7 @@ public sealed record Hl7AuditEvent
             }
             w.WriteEndObject();
         }
-        return Encoding.UTF8.GetString(buffer.ToArray());
+        return buffer;
     }
 
     private static void Write(Utf8JsonWriter w, string name, string? value)
@@ -167,6 +170,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     private readonly Lock _lock = new();
     private FileStream? _stream;
     private string _path = string.Empty;
+    private NativeFiles.FileStatus? _identity; // of the open file; it stays the same while the file is open
     private DateOnly _day;
     private bool _lineCutShort;
     private bool _disposed;
@@ -183,7 +187,8 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
     public void Write(Hl7AuditEvent auditEvent)
     {
         ArgumentNullException.ThrowIfNull(auditEvent);
-        byte[] line = Encoding.UTF8.GetBytes(auditEvent.ToJson() + "\n");
+        var line = auditEvent.ToUtf8Json();
+        line.Write("\n"u8);
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -196,7 +201,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
                     stream.Seek(0, SeekOrigin.End);
                     stream.WriteByte((byte)'\n');
                 }
-                stream.Write(line);
+                stream.Write(line.WrittenSpan);
                 stream.Flush();
                 _lineCutShort = false;
             }
@@ -234,6 +239,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
                 // A crash or power cut can leave half a line: do not add to it.
                 (_stream, bool cutShort) = OpenForThisWriterOnly(path, options);
                 (_path, _day, _lineCutShort) = (path, day, cutShort);
+                _identity = NativeFiles.IdentityOf(_stream.SafeFileHandle);
                 return _stream;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && n < MaxWriters && (Path.Exists(path) || ++missing < 5))
@@ -253,7 +259,7 @@ public sealed class JsonLinesAuditSink : IHl7AuditSink, IDisposable
         if (!OperatingSystem.IsLinux()) return false;
         try
         {
-            return NativeFiles.IsNoLongerAt(_path, stream.SafeFileHandle) || (!_lineCutShort && stream.Length != stream.Position);
+            return NativeFiles.IsNoLongerAt(_path, _identity) || (!_lineCutShort && stream.Length != stream.Position);
         }
         catch (IOException)
         {

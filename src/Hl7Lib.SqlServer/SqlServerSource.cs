@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Data;
 using System.Data.SqlTypes;
 using System.Globalization;
@@ -243,11 +244,10 @@ public sealed partial class SqlServerSource : IHl7Source
         if (binary)
         {
             using var stream = reader.GetStream(ordinal);
-            byte[]? bytes = await SafeRead.ReadBoundedAsync(stream, _options.MaxMessageLength, ct).ConfigureAwait(false);
-            if (bytes is null) return (null, TooLong());
+            if (await SafeRead.ReadBoundedAsync(stream, _options.MaxMessageLength, ct).ConfigureAwait(false) is not { } bytes) return (null, TooLong());
             try
             {
-                return (Hl7Charset.Decode(bytes, _options.BinaryEncoding), null);
+                return (Hl7Charset.Decode(bytes.Span, _options.BinaryEncoding), null);
             }
             catch (Hl7ParseException ex)
             {
@@ -263,14 +263,34 @@ public sealed partial class SqlServerSource : IHl7Source
 
     private static async Task<string?> ReadBoundedAsync(TextReader reader, long maxChars, CancellationToken ct)
     {
-        var sb = new StringBuilder();
-        char[] buffer = new char[64 * 1024];
-        int read;
-        while ((read = await reader.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        // Most messages fit in the first, small buffer. Only longer ones are put together in a StringBuilder.
+        StringBuilder? longer = null;
+        char[] buffer = ArrayPool<char>.Shared.Rent(8 * 1024);
+        int length = 0;
+        try
         {
-            if (sb.Length + (long)read > maxChars) return null;
-            sb.Append(buffer, 0, read);
+            while (true)
+            {
+                if (length == buffer.Length)
+                {
+                    (longer ??= new StringBuilder()).Append(buffer);
+                    length = 0;
+                    if (buffer.Length < 64 * 1024)
+                    {
+                        ArrayPool<char>.Shared.Return(buffer, clearArray: true);
+                        buffer = [];
+                        buffer = ArrayPool<char>.Shared.Rent(64 * 1024);
+                    }
+                }
+                int read = await reader.ReadAsync(buffer.AsMemory(length), ct).ConfigureAwait(false);
+                if (read == 0) return longer is null ? new string(buffer, 0, length) : longer.Append(buffer, 0, length).ToString();
+                length += read;
+                if ((longer?.Length ?? 0) + (long)length > maxChars) return null;
+            }
         }
-        return sb.ToString();
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer, clearArray: true); // it held patient data, and others will use it
+        }
     }
 }

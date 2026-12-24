@@ -449,6 +449,33 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.Contains("limit", result.Messages[1].Error);
     }
 
+    [Theory]
+    [InlineData("MessageText")]
+    [InlineData("MessageBin")]
+    public async Task Messages_of_every_length_are_read_whole_and_the_limit_is_exact(string column)
+    {
+        RequireDatabase();
+        int[] lengths = [1, 8191, 8192, 8193, 65_535, 65_536, 65_537, 73_727, 73_728, 73_729, 300_000]; // around the sizes of the buffers
+        var texts = lengths.Select(length => string.Concat(Enumerable.Range(0, length).Select(i => (char)('a' + (i * 7 + i / 1000) % 26)))).ToList();
+        foreach (string text in texts)
+            await ExecuteAsync($"INSERT INTO {_table} (MessageText, MessageBin) VALUES (@t, @b)", ("@t", text), ("@b", Encoding.ASCII.GetBytes(text)));
+
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            foreach (int limit in new[] { lengths[i], lengths[i] - 1 })
+            {
+                var source = Hl7Source.FromSqlServer(new SqlSourceOptions
+                {
+                    ConnectionString = ConnectionString!,
+                    Query = $"SELECT MessageId, {column} FROM {_table} WHERE MessageId = {i + 1}",
+                    MessageColumn = column,
+                    MaxMessageLength = Math.Max(limit, 1),
+                });
+                await foreach (var item in source.ReadAsync(Ct)) Assert.Equal(limit == lengths[i] || limit == 0 ? texts[i] : null, item.RawText);
+            }
+        }
+    }
+
     [Fact]
     public async Task Stopping_while_the_query_starts_is_a_cancellation_not_an_error()
     {

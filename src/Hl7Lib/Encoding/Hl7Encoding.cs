@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace Hl7Lib;
@@ -31,7 +32,13 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         EscapeCharacter = escapeCharacter;
         SubComponentSeparator = subComponentSeparator;
         TruncationCharacter = truncationCharacter;
+        EncodingCharacters = string.Concat([componentSeparator, repetitionSeparator, escapeCharacter, subComponentSeparator])
+            + (truncationCharacter is { } p ? p.ToString() : string.Empty);
+        _toEscape = SearchValues.Create([.. all, '\r', '\n', Hl7Parser.MllpStart, Hl7Parser.MllpEnd, Hl7Charset.Esc]);
     }
+
+    /// <summary>The characters that <see cref="Escape"/> does not leave as they are.</summary>
+    private readonly SearchValues<char> _toEscape;
 
     internal static bool CanBeDelimiter(char c) => !char.IsLetterOrDigit(c) && !char.IsWhiteSpace(c) && !char.IsControl(c) && !char.IsSurrogate(c);
 
@@ -45,9 +52,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     public char? TruncationCharacter { get; }
 
     /// <summary>The MSH-2 value, e.g. <c>^~\&amp;</c>.</summary>
-    public string EncodingCharacters =>
-        string.Concat(ComponentSeparator, RepetitionSeparator, EscapeCharacter, SubComponentSeparator)
-        + (TruncationCharacter is { } t ? t.ToString() : string.Empty);
+    public string EncodingCharacters { get; }
 
     /// <summary>The character set the message declares, which <c>\Xhh\</c> sequences are written in; empty when it has none.</summary>
     private string _charset = string.Empty;
@@ -69,7 +74,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     /// would mean something else to whoever reads it next.
     /// </summary>
     internal bool IsCharsetChanged(string declared) =>
-        declared != _charset && Hl7Charset.FromName(_charset) is { } old && Hl7Charset.FromName(declared)?.CodePage != old.CodePage;
+        declared != _charset && Hl7Charset.Find(_charset) is { } old && Hl7Charset.Find(declared)?.CodePage != old.CodePage;
 
     /// <summary>A segment with the characters that <c>\Xhh\</c> sequences stand for in place of those that are not ASCII.</summary>
     internal string WithoutCharsetBytes(string segment)
@@ -106,7 +111,8 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
 
         char field = segment[3];
         int end = segment.IndexOf(field, 4);
-        string enc = end < 0 ? segment[4..] : segment[4..end];
+        var enc = end < 0 ? segment.AsSpan(4) : segment.AsSpan(4, end - 4);
+        if (field == Default.FieldSeparator && enc.SequenceEqual(Default.EncodingCharacters)) return Default;
         if (enc.Length is < 4 or > 5)
             throw new Hl7ParseException(
                 $"MSH-2 must contain 4 or 5 encoding characters but contains {enc.Length}.");
@@ -127,7 +133,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
     public string Escape(string? value)
     {
         if (string.IsNullOrEmpty(value)) return string.Empty;
-        if (!NeedsEscaping(value)) return value;
+        if (value.AsSpan().IndexOfAny(_toEscape) < 0) return value;
 
         var sb = new StringBuilder(value.Length + 16);
         for (int i = 0; i < value.Length; i++)
@@ -192,7 +198,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
                 continue;
             }
 
-            string code = value[(i + 1)..close];
+            var code = value.AsSpan(i + 1, close - i - 1);
             string? decoded = code switch
             {
                 "F" => FieldSeparator.ToString(),
@@ -230,18 +236,6 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         return DecodeHexSequences(text, out _) is not null ? 0 : close + 1;
     }
 
-    private bool NeedsEscaping(string value)
-    {
-        foreach (char c in value)
-        {
-            if (c == EscapeCharacter || c == FieldSeparator || c == ComponentSeparator ||
-                c == SubComponentSeparator || c == RepetitionSeparator || c == TruncationCharacter ||
-                c is '\r' or '\n' or Hl7Parser.MllpStart or Hl7Parser.MllpEnd or Hl7Charset.Esc)
-                return true;
-        }
-        return false;
-    }
-
     private void Append(StringBuilder sb, string code) =>
         sb.Append(EscapeCharacter).Append(code).Append(EscapeCharacter);
 
@@ -260,7 +254,7 @@ public sealed partial class Hl7Encoding : IEquatable<Hl7Encoding>
         length = HexSequenceLength(text);
         if (length == 0) return null;
         // The bytes are in the message's character set. Without one, senders use UTF-8 or Latin-1.
-        var encoding = _hexCharset ??= Hl7Charset.FromName(_charset) ?? StrictUtf8;
+        var encoding = _hexCharset ??= Hl7Charset.Find(_charset) ?? StrictUtf8;
         byte[] first = Convert.FromHexString(text[2..(length - 1)]), bytes = first;
         for (int end = length, count = 1; ; count++)
         {

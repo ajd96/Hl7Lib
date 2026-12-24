@@ -1,6 +1,3 @@
-using System.Globalization;
-using System.Text.RegularExpressions;
-
 namespace Hl7Lib;
 
 /// <summary>
@@ -12,7 +9,7 @@ namespace Hl7Lib;
 /// </list>
 /// All numbers are 1-based, as in the HL7 standard. <c>-</c> and <c>.</c> are both accepted as separators.
 /// </summary>
-public sealed partial record Hl7Path
+public sealed record Hl7Path
 {
     private Hl7Path(string segmentName, int? segmentOccurrence, int field, int? repetition, int? component, int? subComponent)
     {
@@ -37,12 +34,10 @@ public sealed partial record Hl7Path
     public int? Component { get; }
     public int? SubComponent { get; }
 
-    [GeneratedRegex(@"^(?<seg>[A-Za-z][A-Za-z0-9]{2})(\[(?<occ>\d+)\])?[-.](?<field>\d+)(\((?<rep>\d+)\))?([-.](?<comp>\d+))?([-.](?<sub>\d+))?$")]
-    private static partial Regex PathRegex();
-
     // Paths are usually a small fixed set ("PID-5-1", "MSH-10"...) used for every message, so cache them.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Hl7Path> Cache = new(StringComparer.Ordinal);
     private const int MaxCacheSize = 4096;
+    private static int _cached; // the dictionary's own Count takes all of its locks
 
     /// <summary>
     /// The largest segment occurrence, field, repetition, component or sub-component number accepted (99,999).
@@ -55,7 +50,7 @@ public sealed partial record Hl7Path
         if (path is not null && Cache.TryGetValue(path, out var cached)) return cached;
         if (!TryParse(path, out var result))
             throw new Hl7PathException($"'{path}' is not a valid HL7 path. Expected a form such as PID-5-1, OBX[2]-5 or PID-3(2)-1, with numbers from 1 to {MaxIndex:N0}.");
-        if (Cache.Count < MaxCacheSize) Cache.TryAdd(path!, result);
+        if (Volatile.Read(ref _cached) < MaxCacheSize && Cache.TryAdd(path!, result)) Interlocked.Increment(ref _cached);
         return result;
     }
 
@@ -63,22 +58,44 @@ public sealed partial record Hl7Path
     {
         result = null!;
         if (string.IsNullOrWhiteSpace(path)) return false;
-        var m = PathRegex().Match(path.Trim());
-        if (!m.Success) return false;
+        var rest = path.AsSpan().Trim();
+        if (rest.Length < 5 || !char.IsAsciiLetter(rest[0]) || !char.IsAsciiLetterOrDigit(rest[1]) || !char.IsAsciiLetterOrDigit(rest[2])) return false;
+        string segment = rest[..3].ToString().ToUpperInvariant();
+        rest = rest[3..];
 
-        static int? Num(Group g) =>
-            !g.Success ? null
-            : int.TryParse(g.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n <= MaxIndex ? n
-            : 0; // too large: rejected by the range check below
-        int? occ = Num(m.Groups["occ"]);
-        int field = Num(m.Groups["field"])!.Value;
-        int? rep = Num(m.Groups["rep"]);
-        int? comp = Num(m.Groups["comp"]);
-        int? sub = Num(m.Groups["sub"]);
+        int? occ = null, rep = null, comp = null, sub = null;
+        if (rest[0] == '[' && !TryNumber(ref rest, ']', out occ)) return false;
+        if (rest.IsEmpty || rest[0] is not ('-' or '.') || !TryNumber(ref rest, null, out int? field)) return false;
+        if (!rest.IsEmpty && rest[0] == '(' && !TryNumber(ref rest, ')', out rep)) return false;
+        if (!rest.IsEmpty && (rest[0] is not ('-' or '.') || !TryNumber(ref rest, null, out comp))) return false;
+        if (!rest.IsEmpty && (rest[0] is not ('-' or '.') || !TryNumber(ref rest, null, out sub))) return false;
+        if (!rest.IsEmpty) return false;
 
-        if (occ < 1 || field < 1 || rep < 1 || comp < 1 || sub < 1) return false;
+        result = new Hl7Path(segment, occ, field!.Value, rep, comp, sub);
+        return true;
+    }
 
-        result = new Hl7Path(m.Groups["seg"].Value.ToUpperInvariant(), occ, field, rep, comp, sub);
+    /// <summary>
+    /// Takes one character, a number from 1 to <see cref="MaxIndex"/> and, if given, the closing character off the start of the text.
+    /// </summary>
+    private static bool TryNumber(ref ReadOnlySpan<char> text, char? close, out int? number)
+    {
+        number = null;
+        text = text[1..];
+        int digits = 0, value = 0;
+        for (; digits < text.Length && char.IsAsciiDigit(text[digits]); digits++)
+        {
+            value = value * 10 + (text[digits] - '0');
+            if (value > MaxIndex) return false;
+        }
+        if (value < 1) return false; // also when there are no digits
+        text = text[digits..];
+        if (close is { } c)
+        {
+            if (text.IsEmpty || text[0] != c) return false;
+            text = text[1..];
+        }
+        number = value;
         return true;
     }
 

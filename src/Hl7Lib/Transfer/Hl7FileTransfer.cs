@@ -1,8 +1,10 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using Hl7Lib.Audit;
 using Hl7Lib.Output;
+using Hl7Lib.Processing;
 
 namespace Hl7Lib.Transfer;
 
@@ -72,9 +74,15 @@ public sealed class Hl7FileTransfer
             return delivered.Exists(d => real.StartsWith(d, PathComparison));
         }
 
-        var files = Sources.FolderFiles.List(root, searchPattern, recursive, _options.FollowSymbolicLinks)
-            .Where(f => f.Error is not null || (!f.Path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) && !Sources.FolderFiles.IsTooNew(f.Path, _options.MinFileAge)))
+        var listed = Sources.FolderFiles.List(root, searchPattern, recursive, _options.FollowSymbolicLinks)
+            .Where(f => f.Error is not null || !f.Path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
             .Where(f => !IsDelivered(f.Path))
+            .ToList();
+        // Asks the file system about each file, which takes long on a network share when it is done one by one.
+        if (_options.MinFileAge > TimeSpan.Zero)
+            listed = [.. listed.AsParallel().WithDegreeOfParallelism(Math.Min(_options.MaxConcurrentTransfers, 512))
+                .Where(f => f.Error is not null || !Sources.FolderFiles.IsTooNew(f.Path, _options.MinFileAge))];
+        var files = listed
             .OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase)
             .Select(f => (f.Path, Path.GetDirectoryName(Path.GetRelativePath(root, f.Path)) ?? string.Empty, f.Error))
             .ToList(); // listed now, so a folder that cannot be read is reported before anything is sent
@@ -123,7 +131,8 @@ public sealed class Hl7FileTransfer
                 new ParallelOptions { MaxDegreeOfParallelism = _options.MaxConcurrentTransfers, CancellationToken = ct },
                 async (item, token) =>
                 {
-                    var fileResults = await SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit, item.Refusal, sourceRoot).ConfigureAwait(false);
+                    var fileResults = await BlockingThreads.RunAsync(_options.MaxConcurrentTransfers,
+                        () => SendToAllAsync(item.File, item.RelativeFolder, destinations, token, audit, item.Refusal, sourceRoot)).ConfigureAwait(false);
                     for (int d = 0; d < fileResults.Count; d++)
                         results.Add((item.Index * destinations.Count + d, fileResults[d]));
                 }).ConfigureAwait(false);
@@ -215,7 +224,7 @@ public sealed class Hl7FileTransfer
 /// <summary>Delivers files to a local folder, a Windows UNC share, or a share mounted on Linux.</summary>
 public sealed class FileSystemDestination : ITransferDestination
 {
-    private const int BufferSize = 128 * 1024;
+    private const int BufferSize = 1024 * 1024; // on a network share each piece waits for an answer, so not too small
 
     private readonly TransferDestination _destination;
     private readonly TransferOptions _options;
@@ -256,12 +265,11 @@ public sealed class FileSystemDestination : ITransferDestination
                 SafeFile.CreateDirectory(dir, _options.Permissions);
                 string target = Path.Combine(dir, Path.GetFileName(sourceFile));
 
-                if (File.Exists(target))
+                // With the other policies the file is sent whether there is one or not.
+                if (_options.OverwritePolicy is OverwritePolicy.Skip or OverwritePolicy.Fail && File.Exists(target))
                 {
-                    if (_options.OverwritePolicy == OverwritePolicy.Skip)
-                        return new(sourceFile, Name, TransferStatus.Skipped, target, attempts, "A file with the same name already exists.");
-                    if (_options.OverwritePolicy == OverwritePolicy.Fail)
-                        return new(sourceFile, Name, TransferStatus.Failed, target, attempts, "A file with the same name already exists.");
+                    var status = _options.OverwritePolicy == OverwritePolicy.Skip ? TransferStatus.Skipped : TransferStatus.Failed;
+                    return new(sourceFile, Name, status, target, attempts, "A file with the same name already exists.");
                 }
 
                 temp = SafeFile.TempPathFor(target);
@@ -284,6 +292,7 @@ public sealed class FileSystemDestination : ITransferDestination
                 try
                 {
                     final = SafeFile.CommitTemp(temp, target, _options.OverwritePolicy);
+                    if (final is not null) temp = null; // renamed, so there is nothing to delete
                 }
                 catch (IOException) when (_options.OverwritePolicy == OverwritePolicy.Fail && File.Exists(target))
                 {
@@ -352,19 +361,11 @@ public sealed class FileSystemDestination : ITransferDestination
         (long Length, DateTime Date) copied = (0, date);
         await using (input.ConfigureAwait(false))
         {
-            var output = SafeFile.CreateNew(temp, permissions, BufferSize);
+            var output = SafeFile.CreateNew(temp, permissions, bufferSize: 0);
             await using (output.ConfigureAwait(false))
             {
-                byte[] buffer = new byte[BufferSize];
-                int read;
-                while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
-                {
-                    copied.Length += read;
-                    hash.AppendData(buffer, 0, read);
-                    await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                }
+                copied.Length = await HashAsync(input, hash, output, ct).ConfigureAwait(false);
                 if (Sources.SafeRead.HasChanged(input, copied.Length, copied.Date)) throw new IOException("The file was changed while it was being copied.");
-                await output.FlushAsync(ct).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
             }
         }
@@ -373,10 +374,35 @@ public sealed class FileSystemDestination : ITransferDestination
 
     private static async Task<string> HashFileAsync(string path, CancellationToken ct)
     {
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 0, FileOptions.Asynchronous | FileOptions.SequentialScan);
         await using (stream.ConfigureAwait(false))
         {
-            return Convert.ToHexString(await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false));
+            await HashAsync(stream, hash, null, ct).ConfigureAwait(false);
+        }
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    /// <summary>Hashes the rest of a file and, when there is an output, copies it there. Returns the number of bytes.</summary>
+    private static async Task<long> HashAsync(FileStream input, IncrementalHash hash, FileStream? output, CancellationToken ct)
+    {
+        // Most files are far smaller than the buffer. One byte more than the file, so that its end is found with one more read.
+        byte[] buffer = ArrayPool<byte>.Shared.Rent((int)Math.Clamp(input.Length + 1, 1, BufferSize));
+        try
+        {
+            long length = 0;
+            int read;
+            while ((read = await Sources.SafeRead.ReadAsync(input, buffer, ct).ConfigureAwait(false)) > 0)
+            {
+                length += read;
+                hash.AppendData(buffer, 0, read);
+                if (output is not null) await SafeFile.WriteAsync(output, buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            }
+            return length;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true); // it held patient data, and others will use it
         }
     }
 

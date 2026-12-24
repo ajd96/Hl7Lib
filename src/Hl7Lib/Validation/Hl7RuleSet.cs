@@ -193,9 +193,17 @@ public sealed class MessageTypeRules : IHl7Validator
             var segments = SegmentsFor(msg, p);
             if (segments.Count == 0 && !onlyIfSegmentPresent)
                 issues.Add(new(severity, p.ToString(), "REQUIRED", $"{p} is required, but the message has no such segment."));
-            foreach (var (seg, loc) in segments)
+            for (int i = 0; i < segments.Count; i++)
             {
-                if (!RawValues(seg, p).Any(raw => Hl7Segment.HasContent(raw, seg.Encoding))) issues.Add(new(severity, loc, "REQUIRED", $"{loc} is required."));
+                bool found = false;
+                foreach (var raw in new RawValues(segments[i], p))
+                {
+                    found = Hl7Segment.HasContent(raw, segments[i].Encoding);
+                    if (found) break;
+                }
+                if (found) continue;
+                string loc = Location(p, i, segments.Count);
+                issues.Add(new(severity, loc, "REQUIRED", $"{loc} is required."));
             }
         });
         return this;
@@ -262,17 +270,29 @@ public sealed class MessageTypeRules : IHl7Validator
         _rules.Add((msg, issues) =>
         {
             long checking = 0;
-            foreach (var (seg, loc) in SegmentsFor(msg, p))
+            var segments = SegmentsFor(msg, p);
+            for (int i = 0; i < segments.Count; i++)
             {
-                foreach (string raw in RawValues(seg, p))
+                var seg = segments[i];
+                foreach (var raw in new RawValues(seg, p))
                 {
-                    string value = seg.Plain(raw);
-                    if (value.Length == 0 || Hl7Segment.IsDeleteMarker(raw)) continue; // no value
-                    long start = Stopwatch.GetTimestamp();
-                    bool valid = isValid(value);
-                    checking += Stopwatch.GetTimestamp() - start;
-                    if (maxTime is { } max && Stopwatch.GetElapsedTime(0, checking) > max) throw new RegexMatchTimeoutException();
+                    if (raw.IsEmpty || Hl7Segment.IsDeleteMarker(raw)) continue; // no value
+                    string value = seg.Plain(raw.ToString());
+                    if (value.Length == 0) continue;
+                    bool valid;
+                    if (maxTime is { } max)
+                    {
+                        long start = Stopwatch.GetTimestamp();
+                        valid = isValid(value);
+                        checking += Stopwatch.GetTimestamp() - start;
+                        if (Stopwatch.GetElapsedTime(0, checking) > max) throw new RegexMatchTimeoutException();
+                    }
+                    else
+                    {
+                        valid = isValid(value);
+                    }
                     if (valid) continue;
+                    string loc = Location(p, i, segments.Count);
                     issues.Add(new(severity, loc, code, describe(loc)));
                     break; // one issue per field is enough
                 }
@@ -281,23 +301,50 @@ public sealed class MessageTypeRules : IHl7Validator
         return this;
     }
 
-    private static List<(Hl7Segment Segment, string Location)> SegmentsFor(Hl7Message msg, Hl7Path p)
-    {
-        if (p.NamesOccurrence)
-            return msg.GetSegment(p.SegmentName, p.SegmentOccurrence) is { } one ? [(one, p.ToString())] : [];
-        var all = msg.GetSegments(p.SegmentName).ToList();
-        return all.Select((s, i) => (s, all.Count > 1 ? $"{p.SegmentName}[{i + 1}]{p.ToString()[3..]}" : p.ToString())).ToList();
-    }
+    private static List<Hl7Segment> SegmentsFor(Hl7Message msg, Hl7Path p) =>
+        !p.NamesOccurrence ? [.. msg.GetSegments(p.SegmentName)]
+        : msg.GetSegment(p.SegmentName, p.SegmentOccurrence) is { } one ? [one] : [];
+
+    /// <summary>
+    /// How an issue names the segment at a 0-based position among those checked. Only worked out for an issue: most values
+    /// have none.
+    /// </summary>
+    private static string Location(Hl7Path p, int index, int count) =>
+        p.NamesOccurrence || count == 1 ? p.ToString() : $"{p.SegmentName}[{index + 1}]{p.ToString()[3..]}";
 
     /// <summary>
     /// A path such as PID-3-1 names no repetition, so its value in every repetition is returned. A whole field (PID-3), or
     /// a path with its own repetition, is one value.
     /// </summary>
-    private static IEnumerable<string> RawValues(Hl7Segment seg, Hl7Path p)
+    private ref struct RawValues
     {
-        if (p.Repetition is not null || p.Component is null)
-            return [seg.GetRawValue(p.Field, p.Component, p.SubComponent, p.Repetition)];
-        return seg.GetRawValue(p.Field).Split(seg.Encoding.RepetitionSeparator)
-            .Select(rep => Hl7Field.SlicePart(rep, seg.Encoding, 1, p.Component, p.SubComponent).ToString());
+        private readonly Hl7Encoding _encoding;
+        private readonly Hl7Path _path;
+        private readonly bool _everyRepetition;
+        private ReadOnlySpan<char> _rest;
+        private bool _done;
+
+        public RawValues(Hl7Segment seg, Hl7Path p)
+        {
+            _encoding = seg.Encoding;
+            _path = p;
+            _everyRepetition = p.Repetition is null && p.Component is not null;
+            _rest = _everyRepetition ? seg.GetRawSpan(p.Field) : seg.GetRawSpan(p.Field, p.Component, p.SubComponent, p.Repetition);
+        }
+
+        public ReadOnlySpan<char> Current { get; private set; }
+
+        public readonly RawValues GetEnumerator() => this;
+
+        public bool MoveNext()
+        {
+            if (_done) return false;
+            int end = _everyRepetition ? _rest.IndexOf(_encoding.RepetitionSeparator) : -1;
+            Current = end < 0 ? _rest : _rest[..end];
+            if (_everyRepetition) Current = Hl7Field.SlicePart(Current, _encoding, 1, _path.Component, _path.SubComponent);
+            _done = end < 0;
+            if (!_done) _rest = _rest[(end + 1)..];
+            return true;
+        }
     }
 }

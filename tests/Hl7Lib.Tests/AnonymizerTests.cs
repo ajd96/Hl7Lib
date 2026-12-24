@@ -312,7 +312,8 @@ public sealed class AnonymizerTests
     public void Pseudonyms_never_collide(string format, int count)
     {
         // Every value of the shape is used, so a single collision would show.
-        var output = Enumerable.Range(0, count).Select(i => ShapePermutation.Map(Key, "id", i.ToString(format))).ToHashSet();
+        using var hash = new KeyedHash(Key);
+        var output = Enumerable.Range(0, count).Select(i => ShapePermutation.Map(hash, "id", i.ToString(format))).ToHashSet();
         Assert.Equal(count, output.Count);
         Assert.All(output, o => Assert.Matches("^[0-9]+$", o));
     }
@@ -320,8 +321,9 @@ public sealed class AnonymizerTests
     [Fact]
     public void Pseudonyms_replace_non_ascii_and_very_long_identifiers()
     {
-        Assert.Matches("^X[0-9A-F]{24}$", ShapePermutation.Map(Key, "id", "\u0661\u0662\u0663"));
-        Assert.Matches("^X[0-9A-F]{24}$", ShapePermutation.Map(Key, "id", new string('7', 65)));
+        using var hash = new KeyedHash(Key);
+        Assert.Matches("^X[0-9A-F]{24}$", ShapePermutation.Map(hash, "id", "\u0661\u0662\u0663"));
+        Assert.Matches("^X[0-9A-F]{24}$", ShapePermutation.Map(hash, "id", new string('7', 65)));
     }
 
     [Fact]

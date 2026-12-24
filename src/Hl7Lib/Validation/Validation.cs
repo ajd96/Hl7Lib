@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace Hl7Lib.Validation;
 
 public enum ValidationSeverity
@@ -69,6 +67,7 @@ internal sealed class IssueList
 
     public ValidationResult ToResult()
     {
+        if (_issues.Count == 0) return ValidationResult.Success; // most messages: the results of a whole run stay in memory
         if (_left > 0)
             _issues.Add(new(_errorLeft ? ValidationSeverity.Error : ValidationSeverity.Warning, "message", "MORE_ISSUES", $"{_left:N0} more problem(s) are not listed."));
         return new ValidationResult(_issues);
@@ -85,15 +84,16 @@ public interface IHl7Validator
 /// Level 1 checks that every message should pass: MSH first, valid segment IDs, and the
 /// MSH fields needed to route and identify a message.
 /// </summary>
-public sealed partial class StructuralValidator : IHl7Validator
+public sealed class StructuralValidator : IHl7Validator
 {
     public static StructuralValidator Instance { get; } = new();
 
     private static readonly HashSet<string> KnownVersions =
         ["2.1", "2.2", "2.3", "2.3.1", "2.4", "2.5", "2.5.1", "2.6", "2.7", "2.7.1", "2.8", "2.8.1", "2.8.2", "2.9", "2.9.1"];
 
-    [GeneratedRegex(@"^[A-Z][A-Z0-9]{2}\z")]
-    private static partial Regex SegmentIdRegex();
+    private static bool IsSegmentId(string name) =>
+        name.Length == 3 && char.IsAsciiLetterUpper(name[0])
+        && (char.IsAsciiLetterUpper(name[1]) || char.IsAsciiDigit(name[1])) && (char.IsAsciiLetterUpper(name[2]) || char.IsAsciiDigit(name[2]));
 
     /// <summary>Anything else would match no rules, so the message would pass without the checks meant for its type.</summary>
     private static bool IsTypePart(string value) => value.Trim().All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
@@ -120,7 +120,7 @@ public sealed partial class StructuralValidator : IHl7Validator
         for (int i = 0; i < message.Segments.Count; i++)
         {
             string name = message.Segments[i].Name;
-            if (!SegmentIdRegex().IsMatch(name))
+            if (!IsSegmentId(name))
                 Error($"segment {i + 1}", "SEGMENT_ID", "Segment IDs must be 3 upper-case letters or digits, starting with a letter.");
             else if (i > 0 && name == "MSH")
                 Error($"segment {i + 1}", "MSH_REPEATED", "A message can contain only one MSH segment.");
@@ -146,23 +146,35 @@ public sealed partial class StructuralValidator : IHl7Validator
 }
 
 /// <summary>Checks HL7 DT/DTM/TS values: YYYY[MM[DD[HH[MM[SS[.S[S[S[S]]]]]]]]][+/-ZZZZ].</summary>
-public static partial class Hl7DateTime
+public static class Hl7DateTime
 {
-    [GeneratedRegex(@"^(?<y>[0-9]{4})((?<mo>[0-9]{2})((?<d>[0-9]{2})((?<h>[0-9]{2})((?<mi>[0-9]{2})((?<s>[0-9]{2})(\.[0-9]{1,4})?)?)?)?)?)?([+-](0[0-9]|1[0-4])[0-5][0-9])?\z")]
-    private static partial Regex DateTimeRegex();
-
     public static bool IsValid(string? value)
     {
-        if (string.IsNullOrEmpty(value)) return false;
-        var m = DateTimeRegex().Match(value);
-        if (!m.Success) return false;
+        var text = value.AsSpan();
+        int digits = CountDigits(text);
+        if (digits is not (4 or 6 or 8 or 10 or 12 or 14)) return false;
 
-        static int N(Group g, int fallback) => g.Success ? int.Parse(g.Value, System.Globalization.CultureInfo.InvariantCulture) : fallback;
-        int month = N(m.Groups["mo"], 1), day = N(m.Groups["d"], 1);
-        int hour = N(m.Groups["h"], 0), minute = N(m.Groups["mi"], 0), second = N(m.Groups["s"], 0);
-        int year = N(m.Groups["y"], 1);
+        var rest = text[digits..];
+        if (digits == 14 && rest is ['.', ..])
+        {
+            int fraction = CountDigits(rest[1..]);
+            if (fraction is < 1 or > 4) return false;
+            rest = rest[(fraction + 1)..];
+        }
+        if (!rest.IsEmpty && !(rest is ['+' or '-', _, _, _, _] && CountDigits(rest[1..]) == 4 && Pair(rest, 1) <= 14 && Pair(rest, 3) <= 59)) return false;
+
+        int year = Pair(text, 0) * 100 + Pair(text, 2);
+        int month = digits >= 6 ? Pair(text, 4) : 1, day = digits >= 8 ? Pair(text, 6) : 1;
         if (year < 1 || month is < 1 or > 12) return false;
         if (day < 1 || day > DateTime.DaysInMonth(year, month)) return false;
-        return hour <= 23 && minute <= 59 && second <= 59;
+        return (digits < 10 || Pair(text, 8) <= 23) && (digits < 12 || Pair(text, 10) <= 59) && (digits < 14 || Pair(text, 12) <= 59);
     }
+
+    private static int CountDigits(ReadOnlySpan<char> text)
+    {
+        int other = text.IndexOfAnyExceptInRange('0', '9');
+        return other < 0 ? text.Length : other;
+    }
+
+    private static int Pair(ReadOnlySpan<char> digits, int at) => (digits[at] - '0') * 10 + (digits[at + 1] - '0');
 }
