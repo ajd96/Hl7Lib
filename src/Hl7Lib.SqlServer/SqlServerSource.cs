@@ -128,15 +128,22 @@ public sealed partial class SqlServerSource : IHl7Source
                     finally
                     {
                         // When the run stops early, closing the reader would first fetch every row that is left, which can take hours.
-                        // Cancelling a statement that claims its rows would undo the claim, so those are read to the end.
-                        if (!finished && !ChangesData().IsMatch(_options.Query)) command.Cancel();
+                        // Cancelling a statement that claims its rows would undo the claim, so unless it is certain that the query only
+                        // reads, it is run to the end.
+                        if (!finished && OnlyReads(_options.Query)) command.Cancel();
                     }
                 }
             }
         }
     }
 
-    [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|MERGE|EXEC|EXECUTE)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static bool OnlyReads(string query) => ReadingStart().IsMatch(query) && !ChangesData().IsMatch(query);
+
+    // Without EXEC, a stored procedure can only be called at the start.
+    [GeneratedRegex(@"^\s*(SELECT|WITH|DECLARE|SET)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ReadingStart();
+
+    [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|MERGE|EXEC|EXECUTE|RECEIVE|TRUNCATE|TRAN|TRANSACTION|COMMIT)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ChangesData();
 
     private static async Task<SqlDataReader> ExecuteAsync(SqlCommand command, CancellationToken ct)

@@ -236,6 +236,39 @@ public sealed class SqlServerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Stopping_early_does_not_undo_a_claim_by_a_stored_procedure()
+    {
+        RequireDatabase();
+        for (int i = 1; i <= 300; i++) await InsertAsync(Adt(i) + new string('x', 2000));
+        string procedure = _table + "_claim";
+        await ExecuteAsync($"""
+            CREATE PROCEDURE {procedure} AS
+            BEGIN
+                SET NOCOUNT ON;
+                BEGIN TRANSACTION;
+                UPDATE {_table} SET Status = 'Processing' WHERE Status = 'Pending';
+                SELECT MessageId, MessageText FROM {_table};
+                COMMIT;
+            END
+            """);
+        try
+        {
+            // SQL Server does not need EXEC for the first statement.
+            foreach (string query in (string[])[procedure, $"EXEC {procedure}", $"-- claims\n{procedure}"])
+            {
+                await ExecuteAsync($"UPDATE {_table} SET Status = 'Pending'");
+                var source = Hl7Source.FromSqlServer(new SqlSourceOptions { ConnectionString = ConnectionString!, Query = query });
+                await foreach (var row in source.ReadAsync(Ct)) break;
+                Assert.Equal("300", (await QueryAsync($"SELECT Status, COUNT(*) FROM {_table} GROUP BY Status"))["Processing"]);
+            }
+        }
+        finally
+        {
+            await ExecuteAsync($"DROP PROCEDURE {procedure}");
+        }
+    }
+
+    [Fact]
     public async Task Write_back_that_changes_no_rows_is_reported()
     {
         RequireDatabase();
