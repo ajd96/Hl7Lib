@@ -70,7 +70,7 @@ internal static class SafeFile
             await using (fs.ConfigureAwait(false))
             {
                 await WriteAsync(fs, content, ct).ConfigureAwait(false);
-                fs.Flush(flushToDisk: true);
+                FlushToDisk(fs, content.Length);
             }
             return written = CommitTemp(temp, fullPath, policy);
         }
@@ -87,6 +87,14 @@ internal static class SafeFile
         ct.ThrowIfCancellationRequested();
         file.Write(content.Span);
         return ValueTask.CompletedTask;
+    }
+
+    /// <summary>Makes what was written to a file survive a power cut.</summary>
+    public static void FlushToDisk(FileStream file, long length)
+    {
+        // A large file takes long on any disk, and small ones should not wait for it.
+        if (length > Sources.SafeRead.SmallFile) file.Flush(flushToDisk: true);
+        else FlushTurns.Flush(file.Name, () => file.Flush(flushToDisk: true));
     }
 
     /// <summary>Renames a finished temp file to its final name, applying the overwrite policy, so that a power cut does not undo it.</summary>

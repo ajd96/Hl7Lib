@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-2022, windows-11-arm]
+        os: [windows-2025, windows-2022]
     defaults:
       run:
         shell: pwsh
@@ -41,30 +41,25 @@ jobs:
         run: |
           $t = $env:RUNNER_TEMP
           git worktree add "$t\old" f4925b3
-          git worktree add "$t\sec" 21e70b2
-          foreach ($v in @(@('old', "$t\old"), @('sec', "$t\sec"), @('new', "$PWD"))) {
+          foreach ($v in @(@('old', "$t\old"), @('new', "$PWD"))) {
             dotnet build -c Release "$($v[1])\src\Hl7Lib\Hl7Lib.csproj" | Select-Object -Last 3
-            foreach ($k in 'speed', 'mem') {
-              $p = New-Item -ItemType Directory "$t\src-$k-$($v[0])"
-              Copy-Item "temp-speed\$(if ($k -eq 'mem') { 'Mem' } else { 'Program' }).txt" "$p\Program.cs"; Copy-Item temp-speed\Data.txt "$p\Data.cs"; Copy-Item temp-speed\speed.xml "$p\speed.csproj"
-              dotnet build -c Release "$p\speed.csproj" "-p:Lib=$($v[1])" -o "$t\$k-$($v[0])" | Select-Object -Last 3
-            }
-            $p = New-Item -ItemType Directory "$t\src-micro-$($v[0])"
-            Copy-Item temp-speed\Micro.txt "$p\Program.cs"; Copy-Item temp-speed\micro.xml "$p\micro.csproj"
-            dotnet build -c Release "$p\micro.csproj" "-p:Lib=$($v[1])" -o "$t\micro-$($v[0])" | Select-Object -Last 3
+            $p = New-Item -ItemType Directory "$t\src-$($v[0])"
+            Copy-Item temp-speed\Program.txt "$p\Program.cs"; Copy-Item temp-speed\Data.txt "$p\Data.cs"; Copy-Item temp-speed\speed.xml "$p\speed.csproj"
+            dotnet build -c Release "$p\speed.csproj" "-p:Lib=$($v[1])" -o "$t\speed-$($v[0])" | Select-Object -Last 3
           }
-          $p = New-Item -ItemType Directory "$t\src-micro2"
-          Copy-Item temp-speed\Micro2.txt "$p\Program.cs"; Copy-Item temp-speed\micro2.xml "$p\micro2.csproj"
-          dotnet build -c Release "$p\micro2.csproj" -o "$t\micro2" | Select-Object -Last 3
+          $p = New-Item -ItemType Directory "$t\src-micro3"
+          Copy-Item temp-speed\Micro3.txt "$p\Program.cs"; Copy-Item temp-speed\micro3.xml "$p\micro3.csproj"
+          dotnet build -c Release "$p\micro3.csproj" -o "$t\micro3" | Select-Object -Last 3
 
       - name: Measure
         run: |
           $t = $env:RUNNER_TEMP
           $folder = (New-Item -ItemType Directory "$t\share").FullName
           New-SmbShare -Name hl7speed -Path $folder -FullAccess $env:USERNAME | Out-Null
-          $names = @{}; foreach ($d in Get-PhysicalDisk) { "SPEED disk $($d.DeviceId) $($d.FriendlyName) $($d.MediaType) $($d.BusType) $($d.Size)" }
-          foreach ($where in "$t\m2", 'C:\m2', '\\localhost\hl7speed\m2') { & "$t\micro2\micro2.exe" $where }
-          foreach ($v in 'old', 'sec', 'new', 'old', 'sec', 'new') { "SPEED version $v"; & "$t\micro-$v\micro.exe" read '\\localhost\hl7speed\mf' }
-          foreach ($k in 'anon', 'anondirect', 'edit') { foreach ($v in 'old', 'new') { "SPEED version $v"; & "$t\mem-$v\speed.exe" $k 3000 1 4 1 4 } }
-          $env:SLOW_DIR = '\\localhost\hl7speed'
-          foreach ($round in 1..3) { foreach ($v in 'old', 'sec', 'new') { "SPEED share read $v " + (& "$t\speed-$v\speed.exe" read 2000 1 4 16 2>&1 | Out-String).Trim() } }
+          foreach ($where in "$t\m3", '\\localhost\hl7speed\m3') { & "$t\micro3\micro3.exe" $where }
+          foreach ($where in "$t\work", 'C:\work', '\\localhost\hl7speed') {
+            $env:SLOW_DIR = $where
+            foreach ($round in 1..3) { foreach ($w in 'write 400 1 4 16', 'copy 400 1 4 16', 'quar 400 4') { foreach ($v in 'old', 'new') {
+              "SPEED $where $w $v " + (& "$t\speed-$v\speed.exe" @($w -split ' ') 2>&1 | Out-String).Trim()
+            } } }
+          }

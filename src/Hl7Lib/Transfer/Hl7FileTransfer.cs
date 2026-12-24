@@ -366,7 +366,7 @@ public sealed class FileSystemDestination : ITransferDestination
             {
                 copied.Length = await HashAsync(input, hash, output, ct).ConfigureAwait(false);
                 if (Sources.SafeRead.HasChanged(input, copied.Length, copied.Date)) throw new IOException("The file was changed while it was being copied.");
-                output.Flush(flushToDisk: true);
+                SafeFile.FlushToDisk(output, copied.Length);
             }
         }
         return (Convert.ToHexString(hash.GetHashAndReset()), copied);

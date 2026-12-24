@@ -333,6 +333,37 @@ public sealed class WindowsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_folder_that_is_made_to_lead_somewhere_else_is_read_there()
+    {
+        // Where the folder really is, is remembered from one file to the next. The folder the user names may be a junction.
+        string top = Path.Combine(_dir.Path, "top");
+        foreach (string place in (string[])["first", "second", "first"])
+        {
+            string file = Write(place, "a.hl7", place), sub = _dir.Sub(place + "/sub"), outside = _dir.Sub("outside");
+            Write("outside", "b.hl7");
+            await JunctionAsync(top, _dir.Sub(place));
+            using (var read = new StreamReader(SafeRead.Open(Path.Combine(top, "a.hl7"), top))) Assert.Equal(place, await read.ReadToEndAsync(Ct));
+
+            // Not checked by looking at the path, but only by where the opened file is.
+            using (var inside = File.OpenHandle(file)) NativeFiles.ThrowIfElsewhere(top, Path.Combine(top, "a.hl7"), inside);
+            using (var other = File.OpenHandle(Path.Combine(outside, "b.hl7")))
+                Assert.Throws<IOException>(() => NativeFiles.ThrowIfElsewhere(top, Path.Combine(top, "b.hl7"), other));
+            Directory.Delete(sub);
+            await JunctionAsync(sub, outside);
+            Assert.Throws<IOException>(() => SafeRead.Open(Path.Combine(top, "sub", "b.hl7"), top));
+            Directory.Delete(sub);
+            Directory.Delete(top);
+        }
+    }
+
+    private static async Task JunctionAsync(string junction, string target)
+    {
+        using var p = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", junction, target]) { RedirectStandardOutput = true })!;
+        await p.WaitForExitAsync(Ct);
+        Assert.Equal(0, p.ExitCode); // junctions need no special rights
+    }
+
+    [Fact]
     public void Symbolic_links_are_neither_read_nor_deleted()
     {
         string outside = Write("outside", "secret.hl7"), link = Path.Combine(_dir.Sub("in"), "link.hl7");

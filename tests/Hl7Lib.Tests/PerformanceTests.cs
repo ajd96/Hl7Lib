@@ -24,6 +24,81 @@ public sealed partial class PerformanceTests : IDisposable
 
     public void Dispose() => _dir.Dispose();
 
+    // ----- Flushing on Windows -----
+
+    [Fact]
+    public async Task Quick_flushes_are_done_one_after_the_other()
+    {
+        var turns = new FlushTurns(new ManualClock()) { LongestWait = TimeSpan.FromMinutes(1) };
+        int now = 0, most = 0, done = 0;
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() =>
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                turns.Flush(() =>
+                {
+                    most = Math.Max(most, Interlocked.Increment(ref now));
+                    done++; // no two at the same time, so none gets lost
+                    Interlocked.Decrement(ref now);
+                });
+            }
+        }, Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
+        Assert.Equal((1, 1600), (most, done));
+    }
+
+    [Fact]
+    public async Task Slow_flushes_are_done_at_the_same_time()
+    {
+        var clock = new ManualClock();
+        var turns = new FlushTurns(clock) { LongestWait = TimeSpan.FromMinutes(1) };
+        void Slow() => clock.Advance(FlushTurns.Quick * 2);
+        for (int i = 0; i < FlushTurns.SlowInARow - 1; i++) turns.Flush(Slow);
+        turns.Flush(() => { }); // a quick one in between: the disk was only busy
+        for (int i = 0; i < FlushTurns.SlowInARow - 1; i++) turns.Flush(Slow);
+        Assert.False(turns.IsSlow);
+        turns.Flush(Slow);
+        Assert.True(turns.IsSlow);
+
+        using var both = new Barrier(2);
+        void Meet() => Assert.True(both.SignalAndWait(TimeSpan.FromSeconds(30), Ct));
+        await Task.WhenAll(Task.Run(() => turns.Flush(Meet), Ct), Task.Run(() => turns.Flush(Meet), Ct));
+
+        clock.Advance(FlushTurns.TryAgainAfter);
+        Assert.False(turns.IsSlow);
+    }
+
+    [Fact]
+    public async Task A_flush_that_hangs_or_fails_does_not_hold_up_the_others()
+    {
+        var turns = new FlushTurns(TimeProvider.System);
+        Assert.Throws<IOException>(() => turns.Flush(() => throw new IOException()));
+        using var started = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        var hanging = Task.Run(() => turns.Flush(() =>
+        {
+            started.Set();
+            goOn.Wait(TimeSpan.FromSeconds(30), Ct);
+        }), Ct);
+        started.Wait(Ct);
+        bool done = false;
+        turns.Flush(() => done = true);
+        Assert.True(done);
+        Assert.False(hanging.IsCompleted);
+        goOn.Set();
+        await hanging;
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _now;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _now);
+
+        public void Advance(TimeSpan time) => Interlocked.Add(ref _now, time.Ticks);
+    }
+
     // ----- Workers that wait -----
 
     /// <summary>More than .NET's thread pool has threads ready for.</summary>

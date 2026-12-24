@@ -71,7 +71,9 @@ internal static class NativeFiles
         {
             const uint addFile = 2; // the only right that is certain: a file was just added here
             using var handle = Open(folder, addFile, ShareAll);
-            return !handle.IsInvalid && FlushFileBuffers(handle);
+            bool done = false;
+            if (!handle.IsInvalid) FlushTurns.Flush(folder, () => done = FlushFileBuffers(handle));
+            return done;
         }
         if (!OperatingSystem.IsLinux()) return false;
         try

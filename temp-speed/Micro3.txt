@@ -1,0 +1,13 @@
+using System.Diagnostics; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+static class P {
+  [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, nint x, uint d, uint f, nint t);
+  [DllImport("kernel32", SetLastError = true)] static extern bool FlushFileBuffers(SafeFileHandle h);
+  static void Main(string[] a) { string dir = Path.GetFullPath(a[0]); var body = new byte[900]; new Random(1).NextBytes(body); int run = 0;
+    foreach (int t in new[] { 1, 4, 16, 1 }) { run++; int n = 300, next = -1; var names = new[] { "createdir", "create", "write", "flush", "close", "info", "exists", "move", "opendir", "flushdir", "closedir" }; var steps = new long[names.Length]; var errors = new System.Collections.Concurrent.ConcurrentDictionary<int, int>();
+      var sw = Stopwatch.StartNew(); var ts = Enumerable.Range(0, t).Select(x => { var th = new Thread(() => { for (int i; (i = Interlocked.Increment(ref next)) < n;) { int s = 0; long at = Stopwatch.GetTimestamp(); void Did() { long now = Stopwatch.GetTimestamp(); Interlocked.Add(ref steps[s++], now - at); at = now; }
+        string tmp = $"{dir}\\{run}f{i}.tmp", fin = $"{dir}\\{run}f{i}.hl7"; Directory.CreateDirectory(dir); Did();
+        var fs = new FileStream(tmp, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 0, Options = FileOptions.Asynchronous }); Did(); fs.Write(body); Did(); fs.Flush(true); Did(); fs.Dispose(); Did();
+        var fi = new FileInfo(tmp); _ = fi.Length; _ = fi.LastWriteTimeUtc; Did(); _ = File.Exists(fin); Did(); File.Move(tmp, fin); Did();
+        var h = CreateFileW(dir, 2, 7, 0, 3, 0x02000000, 0); Did(); bool ok = FlushFileBuffers(h); int e = ok ? 0 : Marshal.GetLastPInvokeError(); errors.AddOrUpdate(e, 1, (_, c) => c + 1); Did(); h.Dispose(); Did(); } }); th.Start(); return th; }).ToArray(); foreach (var th in ts) th.Join();
+      double ms = sw.Elapsed.TotalMilliseconds; Console.WriteLine($"SPEED3 {a[0]} t={t} {ms / n:F2} ms per file: " + string.Join("  ", names.Select((x, i) => $"{x} {steps[i] * 1000.0 / Stopwatch.Frequency / n:F2}")) + "  flushdir result: " + string.Join(", ", errors.Select(e => $"{e.Key} x{e.Value}"))); } }
+}
