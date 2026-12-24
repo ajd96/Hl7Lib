@@ -284,16 +284,39 @@ internal static class NativeFiles
     [SupportedOSPlatform("windows")]
     public static void ThrowIfElsewhere(string root, string path, SafeFileHandle file)
     {
-        const uint asOpened = 8, withoutDriveLetter = 2;
-        string top = Path.GetFullPath(root);
-        using var folder = Open(top, ReadAttributes, ShareAll, followLink: true);
-        if (folder.IsInvalid) throw WindowsError(Marshal.GetLastPInvokeError(), top);
-        // Names in full need the right to list every folder above, which a network share may refuse.
-        foreach (uint form in (ReadOnlySpan<uint>)[withoutDriveLetter, withoutDriveLetter | asOpened])
+        string top = Path.GetFullPath(root), relative = Path.GetRelativePath(top, Path.GetFullPath(path));
+        // On a network share, asking where the folder is takes about as long as reading a small file. So that is done again only when
+        // the file is not in the place that was found for the file before.
+        if (s_lastRoot is { } last && last.Path == top && IsIn(last) == true) return;
+        var now = RealFolder.Of(top);
+        s_lastRoot = now;
+        if (IsIn(now) == false) throw new IOException("Symbolic links are not followed.");
+
+        bool? IsIn(RealFolder folder)
         {
-            if (NameOf(folder, form) is not { } realTop || NameOf(file, form) is not { } real) continue;
-            if (string.Equals(real, Path.Join(realTop, Path.GetRelativePath(top, Path.GetFullPath(path))), StringComparison.OrdinalIgnoreCase)) return;
-            throw new IOException("Symbolic links are not followed.");
+            foreach (var (form, realTop) in folder.Names)
+            {
+                if (realTop is not null && NameOf(file, form) is { } real)
+                    return string.Equals(real, Path.Join(realTop, relative), StringComparison.OrdinalIgnoreCase);
+            }
+            return null; // Windows cannot tell
+        }
+    }
+
+    /// <summary>The folder that a file was last read from or deleted in.</summary>
+    private static volatile RealFolder? s_lastRoot;
+
+    /// <summary>A folder and where it really is, in one or two forms.</summary>
+    private sealed record RealFolder(string Path, (uint Form, string? Name)[] Names)
+    {
+        [SupportedOSPlatform("windows")]
+        public static RealFolder Of(string path)
+        {
+            const uint asOpened = 8, withoutDriveLetter = 2;
+            using var folder = Open(path, ReadAttributes, ShareAll, followLink: true);
+            if (folder.IsInvalid) throw WindowsError(Marshal.GetLastPInvokeError(), path);
+            // Names in full need the right to list every folder above, which a network share may refuse.
+            return new(path, [(withoutDriveLetter, NameOf(folder, withoutDriveLetter)), (withoutDriveLetter | asOpened, NameOf(folder, withoutDriveLetter | asOpened))]);
         }
     }
 

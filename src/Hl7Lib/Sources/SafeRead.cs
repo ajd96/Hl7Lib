@@ -21,10 +21,13 @@ internal static class SafeRead
     /// <param name="root">
     /// When set, the file was found by listing this folder: refuse it if it, or a folder between it and the root, is a link.
     /// </param>
-    public static FileStream Open(string path, string? root = null) => Open(path, root, out _);
+    public static FileStream Open(string path, string? root = null) => Open(path, root, out _, withDate: false);
 
-    /// <summary>Opens a file, and gives the date it had then for <see cref="HasChanged"/>.</summary>
-    public static FileStream Open(string path, string? root, out DateTime date)
+    /// <summary>
+    /// Opens a file, and gives the date it had then for <see cref="HasChanged"/>. Without <paramref name="withDate"/> the date is not
+    /// asked for if that takes another request to a network share.
+    /// </summary>
+    public static FileStream Open(string path, string? root, out DateTime date, bool withDate = true)
     {
         date = default;
         if (root is not null) NativeFiles.ThrowIfLink(path);
@@ -42,7 +45,7 @@ internal static class SafeRead
         try
         {
             if (!stream.CanSeek || stream.SafeFileHandle.Type != FileHandleType.RegularFile) throw new IOException("Not a regular file.");
-            if (date == default) date = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+            if (date == default && withDate) date = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
             if (root is not null)
             {
                 NativeFiles.ThrowIfLink(path);
@@ -87,7 +90,7 @@ internal static class SafeRead
     {
         for (int attempt = 0; attempt < 5; attempt++)
         {
-            var file = Open(path, root, out var date);
+            var file = Open(path, root, out var date, withDate: !OperatingSystem.IsWindows()); // HasChanged needs none on Windows
             await using (file.ConfigureAwait(false))
             {
                 if (turn is not null && file.Length > SmallFile) await turn.WaitAsync(ct).ConfigureAwait(false);
