@@ -1070,4 +1070,67 @@ public sealed class HuntRegressionTests : IDisposable
             Assert.Throws<InvalidOperationException>(() => new Hl7Pipeline(options));
         });
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("|")]
+    [InlineData("x\r")]
+    public void A_segment_terminator_that_does_not_separate_segments_is_refused(string? terminator)
+    {
+        var options = new Hl7FileWriteOptions();
+        Assert.Throws<ArgumentException>(() => options.SegmentTerminator = terminator!);
+        Assert.Equal("\r", options.SegmentTerminator);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(" ", false)]
+    [InlineData("NTE|1||", false)]
+    [InlineData("", true)]
+    [InlineData("\r\n", true)]
+    [InlineData("\x1C\r\x0B", true)]
+    public async Task A_message_separator_cannot_join_two_messages(string? separator, bool allowed)
+    {
+        var options = new Hl7FileWriteOptions();
+        if (!allowed)
+        {
+            Assert.Throws<ArgumentException>(() => options.MessageSeparator = separator!);
+            return;
+        }
+        options.MessageSeparator = separator!;
+        string path = Path.Combine(_dir.Path, "all.hl7");
+        await Hl7FileWriter.WriteManyAsync([Hl7Message.Parse(Msh + Pid), Hl7Message.Parse(Msh + Pid)], path, options, cancellationToken: Ct);
+        Assert.Equal(["PAT", "PAT"], (await Hl7FileReader.ReadAsync(path, cancellationToken: Ct)).Select(m => m["PID-5-2"]));
+    }
+
+    [Fact]
+    public void Folders_are_listed_as_dotnet_lists_them()
+    {
+        string root = _dir.Sub("in");
+        string[] names = ["a.hl7", "B.HL7", "c.hl7.bak", "d", "e.", "f g.hl7", "[h].hl7", "i.HL7x", ".hidden.hl7", "1.txt", "sub/a.hl7", "sub/deep/b.hl7", "Sub2/c.HL7", ".git/x.hl7"];
+        foreach (string name in names)
+        {
+            string path = Path.Combine(root, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "x");
+        }
+        foreach (string pattern in (string[])["*", "*.hl7", "*.HL7", "*.*", "?.hl7", "a*", "*.hl7*", "sub/*.hl7", "sub/*", "", "*.", "[*", "f *", "no.hl7", "../in/*.hl7", "*.h?7"])
+        {
+            foreach (bool recursive in (bool[])[false, true])
+            {
+                if (recursive && pattern.Contains('/')) continue; // .NET looks for the whole pattern below the sub-folder only
+                var options = new EnumerationOptions
+                {
+                    MatchCasing = MatchCasing.CaseInsensitive,
+                    IgnoreInaccessible = false,
+                    RecurseSubdirectories = recursive,
+                    AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
+                };
+                Assert.Equal(Directory.EnumerateFiles(root, pattern, options).Order(StringComparer.Ordinal),
+                    FolderFiles.List(root, pattern, recursive, followSymbolicLinks: false).Select(f => f.Path).Order(StringComparer.Ordinal));
+            }
+        }
+    }
 }

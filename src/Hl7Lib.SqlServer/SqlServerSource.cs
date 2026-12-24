@@ -74,6 +74,7 @@ public sealed class SqlServerSource : IHl7Source
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Query);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.IdColumn);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.MessageColumn);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.CommandTimeoutSeconds);
         _options = options;
     }
 

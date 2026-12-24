@@ -82,8 +82,9 @@ of materials) per package to `artifacts/sbom/`. It runs locally.
 
 To test on Windows without a Windows computer, start the **Windows tests** workflow by hand from the repository's
 Actions tab. It runs the release check on Windows Server 2025 and 2022 and on Windows 11 (ARM), with SQL Server LocalDB
-and a test share, and on the servers with deduplicated files. The **Linux ARM tests** workflow does the same on Linux ARM, with other distributions too. Both use
-GitHub's standard machines (free while the repository is public). Nothing else runs on GitHub.
+and a test share, and on the servers with deduplicated files. The **Linux ARM tests** workflow does the same on Linux
+ARM, with other distributions too. Both use GitHub's standard machines (free while the repository is public). Nothing
+else runs on GitHub.
 
 To test on other Linux distributions, in containers (needs Docker):
 

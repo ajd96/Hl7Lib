@@ -29,11 +29,23 @@ public sealed class Hl7FileWriteOptions
     /// <summary>Default: <see cref="OverwritePolicy.Rename"/>, so existing files are never replaced.</summary>
     public OverwritePolicy OverwritePolicy { get; set; } = OverwritePolicy.Rename;
 
-    /// <summary>Segment terminator. The HL7 standard uses a carriage return; some tools expect <c>"\r\n"</c>.</summary>
-    public string SegmentTerminator { get; set; } = Hl7Parser.SegmentTerminator;
+    /// <summary>Segment terminator: line breaks. The HL7 standard uses a carriage return; some tools expect <c>"\r\n"</c>.</summary>
+    /// <exception cref="ArgumentException">It is empty or has other characters: every segment would become part of the first.</exception>
+    public string SegmentTerminator
+    {
+        get;
+        set => field = !string.IsNullOrEmpty(value) && value.AsSpan().IndexOfAnyExcept('\r', '\n') < 0
+            ? value : throw new ArgumentException("The segment terminator must be one or more line breaks.", nameof(value));
+    } = Hl7Parser.SegmentTerminator;
 
     /// <summary>Text written between messages in a multi-message file without batch headers. Default: nothing.</summary>
-    public string MessageSeparator { get; set; } = string.Empty;
+    /// <exception cref="ArgumentException">It does not end in a line break: the next message would become part of the one before it.</exception>
+    public string MessageSeparator
+    {
+        get;
+        set => field = value is "" or [.., '\r' or '\n' or Hl7Parser.MllpStart]
+            ? value : throw new ArgumentException("The message separator must end in a line break.", nameof(value));
+    } = string.Empty;
 
     /// <summary>Linux permissions for new files and folders. Default: 0640 files, 0750 folders.</summary>
     public FilePermissions Permissions { get; set; } = FilePermissions.Default;

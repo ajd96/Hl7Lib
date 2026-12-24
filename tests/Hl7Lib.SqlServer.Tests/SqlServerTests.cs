@@ -48,6 +48,20 @@ public sealed class SqlServerTests : IAsyncLifetime
         Assert.SkipWhen(ConnectionString is null, "Set HL7LIB_SQL_CONNECTION to run SQL Server integration tests.");
 
     [Fact]
+    public void Settings_that_can_never_work_are_refused_at_the_start()
+    {
+        Action<SqlWriteBackOptions>[] mistakes = [o => o.CommandTimeoutSeconds = -1, o => o.StatusText = null!, o => o.ConnectionString = "Server=db;Sever=db", o => o.Command = " "];
+        Assert.All(mistakes, mistake =>
+        {
+            var options = new SqlWriteBackOptions { ConnectionString = "Server=db", Command = "UPDATE t SET s = @status WHERE id = @id" };
+            _ = new SqlServerWriteBack(options);
+            mistake(options);
+            Assert.ThrowsAny<ArgumentException>(() => new SqlServerWriteBack(options));
+        });
+        Assert.ThrowsAny<ArgumentException>(() => new SqlServerSource(new() { ConnectionString = "Server=db", Query = "SELECT 1", CommandTimeoutSeconds = -1 }));
+    }
+
+    [Fact]
     public async Task Reads_rows_processes_them_in_parallel_and_writes_back()
     {
         RequireDatabase();
