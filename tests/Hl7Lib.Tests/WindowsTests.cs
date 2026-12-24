@@ -333,6 +333,36 @@ public sealed class WindowsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_folder_that_is_made_to_lead_somewhere_else_is_read_there()
+    {
+        // Where the folder really is, is remembered from one file to the next. The folder the user names may be a junction.
+        string top = Path.Combine(_dir.Path, "top");
+        foreach (string place in (string[])["first", "second", "first"])
+        {
+            string file = Write(place, "a.hl7", place), sub = Path.Combine(_dir.Sub(place), "sub"), outside = _dir.Sub("outside");
+            Write("outside", "b.hl7");
+            await JunctionAsync(top, _dir.Sub(place));
+            using (var read = new StreamReader(SafeRead.Open(Path.Combine(top, "a.hl7"), top))) Assert.Equal(place, await read.ReadToEndAsync(Ct));
+
+            // Not checked by looking at the path, but only by where the opened file is.
+            using (var inside = File.OpenHandle(file)) NativeFiles.ThrowIfElsewhere(top, Path.Combine(top, "a.hl7"), inside);
+            using (var other = File.OpenHandle(Path.Combine(outside, "b.hl7")))
+                Assert.Throws<IOException>(() => NativeFiles.ThrowIfElsewhere(top, Path.Combine(top, "b.hl7"), other));
+            await JunctionAsync(sub, outside);
+            Assert.Throws<IOException>(() => SafeRead.Open(Path.Combine(top, "sub", "b.hl7"), top));
+            Directory.Delete(sub);
+            Directory.Delete(top);
+        }
+    }
+
+    private static async Task JunctionAsync(string junction, string target)
+    {
+        using var p = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", junction, target]) { RedirectStandardOutput = true })!;
+        await p.WaitForExitAsync(Ct);
+        Assert.Equal(0, p.ExitCode); // junctions need no special rights
+    }
+
+    [Fact]
     public void Symbolic_links_are_neither_read_nor_deleted()
     {
         string outside = Write("outside", "secret.hl7"), link = Path.Combine(_dir.Sub("in"), "link.hl7");
@@ -598,6 +628,17 @@ public sealed class WindowsShareTests : IDisposable
     }
 
     [Fact]
+    public void Folders_of_a_share_cannot_be_flushed_but_others_still_can()
+    {
+        using var connection = NetworkShareConnection.Connect(Share!, User());
+        for (int i = 0; i < 2; i++) // the second time it is known
+        {
+            Assert.False(NativeFiles.FlushFolder(Share!));
+            Assert.True(NativeFiles.FlushFolder(_dir.Sub("out")));
+        }
+    }
+
+    [Fact]
     public async Task Copies_to_the_share_as_the_given_account()
     {
         var result = await new Hl7FileTransfer().TransferFileAsync(MakeFile(), new TransferDestination($@"{Share}\{_name}", User()), Ct);
@@ -662,6 +703,19 @@ public sealed class WindowsShareTests : IDisposable
         Assert.Equal((TransferStatus.Failed, 1), (result.Status, result.Attempts));
         Assert.DoesNotContain(wrong, result.Error);
         Assert.False(Directory.Exists(Path.Combine(Folder, _name)));
+    }
+
+    [Fact]
+    public void The_right_password_is_accepted_right_after_a_wrong_one()
+    {
+        // On Windows 11 it was refused about one time in five, as if it were for a second account.
+        for (int i = 0; i < 3; i++)
+        {
+            NetworkShareConnection.Connect(Share!, User()).Dispose();
+            Assert.ThrowsAny<Exception>(() => NetworkShareConnection.Connect(Share!, User("not-the-right-one")));
+            using var connection = NetworkShareConnection.Connect(Share!, User());
+            Assert.True(Directory.Exists(Share));
+        }
     }
 
     [Fact]

@@ -47,7 +47,7 @@ public static class Hl7Parser
             bool isText = lines[i].Length > 3 && lines[i][3] != encoding.FieldSeparator && BoundaryName(lines[i].AsSpan()) is null;
             if (i > 0 && !isText && lines[i].StartsWith("MSH", StringComparison.Ordinal))
                 throw new Hl7ParseException("The text contains more than one message. Use Hl7Parser.ParseMany to read it.");
-            if (!isText && Hl7Segment.IsBatchName(lines[i][..Math.Min(3, lines[i].Length)]))
+            if (!isText && Hl7Segment.IsBatchName(lines[i].AsSpan(0, Math.Min(3, lines[i].Length))))
                 throw new Hl7ParseException("The text contains batch file segments (FHS, BHS, BTS or FTS). Use Hl7Parser.ParseMany to read it.");
             try
             {
@@ -68,7 +68,7 @@ public static class Hl7Parser
     /// </exception>
     public static IReadOnlyList<Hl7Message> ParseMany(string text)
     {
-        var messages = Hl7BatchSplitter.Split(text).Select(Parse).ToList();
+        var messages = Hl7BatchSplitter.Split(text, keepStrayText: false).ConvertAll(m => Parse(m.ToString()));
         return Hl7BatchSplitter.TotalsProblem([text]) is { } problem ? throw new Hl7ParseException(problem) : messages;
     }
 
@@ -76,7 +76,7 @@ public static class Hl7Parser
     /// <exception cref="Hl7ParseException">There are more than <paramref name="maxLines"/> lines.</exception>
     internal static List<string> SplitLines(string? text, int maxLines = int.MaxValue)
     {
-        var result = new List<string>();
+        var result = new List<string>(8);
         foreach (var line in new LineEnumerator(text))
         {
             if (result.Count == maxLines) throw new Hl7ParseException($"The message has more than {maxLines:N0} segments.");
@@ -88,15 +88,19 @@ public static class Hl7Parser
     /// <summary>Walks the segment lines of a text without copying them.</summary>
     internal ref struct LineEnumerator
     {
+        private readonly ReadOnlySpan<char> _text;
         private ReadOnlySpan<char> _rest;
 
         public LineEnumerator(string? text)
         {
-            _rest = text.AsSpan();
+            _text = _rest = text.AsSpan();
             Current = default;
         }
 
         public ReadOnlySpan<char> Current { get; private set; }
+
+        /// <summary>Where the current line starts in the text.</summary>
+        public readonly int Start => _text.Overlaps(Current, out int start) ? start : 0;
 
         public readonly LineEnumerator GetEnumerator() => this;
 
@@ -269,15 +273,18 @@ public static class Hl7BatchSplitter
 
     /// <summary>Returns the text of each message, with segments separated by carriage returns.</summary>
     /// <exception cref="Hl7ParseException">A segment comes before the first MSH, or there are too many messages.</exception>
-    public static IEnumerable<string> Split(string? text) => Split(text, keepStrayText: false);
+    public static IEnumerable<string> Split(string? text) => Split(text, keepStrayText: false).ConvertAll(m => m.ToString());
 
     /// <summary>
     /// Compares the totals in the batch trailers (BTS-1 messages, FTS-1 batches) with what is there. Returns the first
     /// difference, or null. Totals that are missing or not numbers are not checked.
     /// </summary>
     /// <param name="pieces">The text, in order, with null for each piece that could not be decoded: at most one message.</param>
-    internal static string? TotalsProblem(IEnumerable<string?> pieces)
+    internal static string? TotalsProblem(IReadOnlyList<string?> pieces)
     {
+        // Only a trailer can hold a wrong total, and most text has none.
+        if (!pieces.Any(p => p is not null && (p.Contains("BTS", StringComparison.Ordinal) || p.Contains("FTS", StringComparison.Ordinal)))) return null;
+
         // Lowest and highest possible counts: an unreadable piece may be a message or a batch segment.
         (long Min, long Max) messages = default, batches = default;
         foreach (string? piece in pieces)
@@ -330,34 +337,50 @@ public static class Hl7BatchSplitter
     /// With <paramref name="keepStrayText"/>, segments that belong to no message are returned as an item of their own,
     /// which does not parse, instead of making the whole text unreadable.
     /// </summary>
-    internal static List<string> Split(string? text, bool keepStrayText)
+    internal static List<ReadOnlyMemory<char>> Split(string? text, bool keepStrayText)
     {
-        var messages = new List<string>();
-        var current = new System.Text.StringBuilder();
+        var messages = new List<ReadOnlyMemory<char>>();
+        if (text is null) return messages;
 
-        foreach (var line in new Hl7Parser.LineEnumerator(text))
+        // The segments of the current message. While each one ends in a carriage return and follows straight on the one before,
+        // they are text[start..end]; anything else, such as line feeds or framing, has to be put together in the builder.
+        var current = new System.Text.StringBuilder();
+        int start = 0, end = 0;
+
+        for (var lines = new Hl7Parser.LineEnumerator(text); lines.MoveNext();)
         {
+            var line = lines.Current;
             string? boundary = Hl7Parser.BoundaryName(line);
             if (boundary is not null)
             {
                 Flush();
                 if (boundary != "MSH") continue; // a batch segment
             }
-            else if (current.Length == 0 && !keepStrayText)
+            else if (current.Length == 0 && start == end && !keepStrayText)
             {
                 throw new Hl7ParseException("Found a segment before the first MSH segment.");
             }
-            current.Append(line).Append('\r');
+
+            int lineStart = lines.Start, lineEnd = lineStart + line.Length;
+            if (current.Length == 0 && (start == end || lineStart == end) && lineEnd < text.Length && text[lineEnd] == '\r')
+            {
+                if (start == end) start = lineStart;
+                end = lineEnd + 1;
+                continue;
+            }
+            current.Append(text, start, end - start).Append(line).Append('\r');
+            start = end = 0;
         }
         Flush();
         return messages;
 
         void Flush()
         {
-            if (current.Length == 0) return;
+            if (current.Length == 0 && start == end) return;
             if (messages.Count == MaxMessages) throw new Hl7ParseException($"The text holds more than {MaxMessages:N0} messages.");
-            messages.Add(current.ToString());
+            messages.Add(current.Length > 0 ? current.ToString().AsMemory() : text.AsMemory(start, end - start));
             current.Clear();
+            start = end = 0;
         }
     }
 }

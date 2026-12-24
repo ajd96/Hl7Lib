@@ -153,9 +153,9 @@ public sealed class LinuxTests : IDisposable
         string path = Write("in", "a.hl7", "content");
         File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-5));
         await using var file = SafeRead.Open(path, null, out var date);
-        byte[]? read = await SafeRead.ReadBoundedAsync(file, 100, Ct);
+        var read = await SafeRead.ReadBoundedAsync(file, 100, Ct);
         await RunAsync("sh", "-c", change, "sh", path);
-        Assert.Equal(noticed, SafeRead.HasChanged(file, read!.Length, date));
+        Assert.Equal(noticed, SafeRead.HasChanged(file, read!.Value.Length, date));
     }
 
     [Fact]

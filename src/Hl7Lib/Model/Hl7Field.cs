@@ -30,7 +30,7 @@ public sealed class Hl7Field
     /// <summary>The field as encoded text, including all repetitions and delimiters.</summary>
     public string Raw
     {
-        get => _literal ?? _raw ?? string.Join(Encoding.RepetitionSeparator, _repetitions!.Select(r => r.Raw));
+        get => _literal ?? _raw ?? (_repetitions!.Count == 1 ? _repetitions[0].Raw : string.Join(Encoding.RepetitionSeparator, _repetitions.Select(r => r.Raw)));
         set
         {
             ThrowIfDelimiterField();
@@ -97,8 +97,19 @@ public sealed class Hl7Field
     }
 
     /// <summary>Encoded text of a repetition, component or sub-component, read without splitting the field.</summary>
-    internal string GetRawPart(int repetition, int? component, int? subComponent) =>
-        _literal is not null ? string.Empty : SlicePart(Raw, Encoding, repetition, component, subComponent).ToString();
+    internal string GetRawPart(int repetition, int? component, int? subComponent)
+    {
+        if (_literal is not null) return string.Empty;
+        if (_repetitions is null) return SlicePart(_raw, Encoding, repetition, component, subComponent).ToString();
+
+        // Already split: putting all of it together again to take one part out would take long for a field with many repetitions.
+        if (repetition < 1 || repetition > _repetitions.Count) return string.Empty;
+        var rep = _repetitions[repetition - 1];
+        if (component is not { } c) return rep.Raw;
+        if (c < 1 || c > rep.Components.Count) return string.Empty;
+        var part = rep.Components[c - 1];
+        return subComponent is { } s ? part.GetRawSubComponent(s) : part.Raw;
+    }
 
     internal static ReadOnlySpan<char> SlicePart(ReadOnlySpan<char> field, Hl7Encoding e, int repetition, int? component, int? subComponent)
     {
@@ -148,7 +159,7 @@ public sealed class Hl7Repetition
 
     public string Raw
     {
-        get => string.Join(Encoding.ComponentSeparator, _components.Select(c => c.Raw));
+        get => _components.Count == 1 ? _components[0].Raw : string.Join(Encoding.ComponentSeparator, _components.Select(c => c.Raw));
         set
         {
             value ??= string.Empty;
@@ -248,7 +259,7 @@ public sealed class Hl7Component
 
     internal string GetRawSubComponent(int number) =>
         _subComponents is null ? RawText.Part(_raw, Encoding.SubComponentSeparator, number).ToString()
-        : number <= _subComponents.Count ? _subComponents[number - 1] : string.Empty;
+        : number >= 1 && number <= _subComponents.Count ? _subComponents[number - 1] : string.Empty;
 
     /// <summary>Sets the plain text of a sub-component (1-based), adding empty ones if needed.</summary>
     public void SetSubComponent(int number, string? value) => SetRawSubComponent(number, Encoding.Escape(value));

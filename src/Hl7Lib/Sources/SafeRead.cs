@@ -10,16 +10,24 @@ namespace Hl7Lib.Sources;
 /// </summary>
 internal static class SafeRead
 {
-    private const int BufferSize = 128 * 1024;
+    /// <summary>
+    /// Up to this size a file is read, or written, on the calling thread. That takes a few microseconds, less than handing it to
+    /// another thread and back; opening the file and flushing it to disk happen on the calling thread anyway.
+    /// </summary>
+    public const int SmallFile = 64 * 1024;
 
+    /// <summary>Opens a file without a buffer: read it in large pieces.</summary>
     /// <param name="path">The file.</param>
     /// <param name="root">
     /// When set, the file was found by listing this folder: refuse it if it, or a folder between it and the root, is a link.
     /// </param>
-    public static FileStream Open(string path, string? root = null) => Open(path, root, out _);
+    public static FileStream Open(string path, string? root = null) => Open(path, root, out _, withDate: false);
 
-    /// <summary>Opens a file, and gives the date it had then for <see cref="HasChanged"/>.</summary>
-    public static FileStream Open(string path, string? root, out DateTime date)
+    /// <summary>
+    /// Opens a file, and gives the date it had then for <see cref="HasChanged"/>. Without <paramref name="withDate"/> the date is not
+    /// asked for if that takes another request to a network share.
+    /// </summary>
+    public static FileStream Open(string path, string? root, out DateTime date, bool withDate = true)
     {
         date = default;
         if (root is not null) NativeFiles.ThrowIfLink(path);
@@ -37,7 +45,7 @@ internal static class SafeRead
         try
         {
             if (!stream.CanSeek || stream.SafeFileHandle.Type != FileHandleType.RegularFile) throw new IOException("Not a regular file.");
-            if (date == default) date = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+            if (date == default && withDate) date = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
             if (root is not null)
             {
                 NativeFiles.ThrowIfLink(path);
@@ -73,38 +81,59 @@ internal static class SafeRead
         }
     }
 
-    /// <summary>Reads a whole file, or returns null if it holds more than <paramref name="maxBytes"/>.</summary>
+    /// <summary>
+    /// Reads a whole file, or returns null if it holds more than <paramref name="maxBytes"/>. One that is not small is only read
+    /// once <paramref name="turn"/> has completed, so that several of them together do not fill memory.
+    /// </summary>
     /// <exception cref="IOException">The file cannot be read, or is changed again each time.</exception>
-    public static async Task<byte[]?> ReadFileAsync(string path, string? root, long maxBytes, CancellationToken ct)
+    public static async Task<ReadOnlyMemory<byte>?> ReadFileAsync(string path, string? root, long maxBytes, CancellationToken ct, Task? turn = null)
     {
         for (int attempt = 0; attempt < 5; attempt++)
         {
-            var file = Open(path, root, out var date);
+            var file = Open(path, root, out var date, withDate: !OperatingSystem.IsWindows()); // HasChanged needs none on Windows
             await using (file.ConfigureAwait(false))
             {
-                byte[]? bytes = file.Length > maxBytes ? null : await ReadBoundedAsync(file, maxBytes, ct).ConfigureAwait(false);
-                if (bytes is null || !HasChanged(file, bytes.Length, date)) return bytes;
+                if (turn is not null && file.Length > SmallFile) await turn.WaitAsync(ct).ConfigureAwait(false);
+                if (file.Length > maxBytes) return null;
+                var read = await ReadBoundedAsync(file, maxBytes, ct).ConfigureAwait(false);
+                if (read is not { } bytes || !HasChanged(file, bytes.Length, date)) return read;
             }
         }
         throw new IOException("The file was changed while it was being read.");
     }
 
     /// <summary>Reads a whole stream, or returns null if it holds more than <paramref name="maxBytes"/>.</summary>
-    public static async Task<byte[]?> ReadBoundedAsync(Stream stream, long maxBytes, CancellationToken ct)
+    public static async Task<ReadOnlyMemory<byte>?> ReadBoundedAsync(Stream stream, long maxBytes, CancellationToken ct)
     {
-        using var result = new MemoryStream();
-        byte[] buffer = new byte[BufferSize];
-        int read;
-        while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        // The length is only a hint: the file can still change. One byte more, so that the end is found without a larger buffer.
+        long expected = stream.CanSeek ? Math.Clamp(stream.Length - stream.Position, 0, Math.Max(maxBytes, 0)) + 1 : 4096;
+        if (expected > Array.MaxLength) throw new IOException("The file is too large to hold in memory.");
+        byte[] buffer = new byte[expected];
+        int length = 0;
+        while (true)
         {
-            if (result.Length + read > maxBytes) return null;
-            result.Write(buffer, 0, read);
+            if (length == buffer.Length)
+            {
+                if (length == Array.MaxLength) throw new IOException("The file is too large to hold in memory.");
+                Array.Resize(ref buffer, (int)Math.Min(Math.Max(length * 2L, 4096), Array.MaxLength));
+            }
+            int read = await ReadAsync(stream, buffer.AsMemory(length), ct).ConfigureAwait(false);
+            if (read == 0) return buffer.AsMemory(0, length);
+            length += read;
+            if (length > maxBytes) return null;
         }
-        return result.ToArray();
+    }
+
+    /// <summary>Reads from a stream; on Linux, where .NET would use another thread for it, a small file is read on this one.</summary>
+    public static ValueTask<int> ReadAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsLinux() || stream is not FileStream || buffer.Length > SmallFile + 1) return stream.ReadAsync(buffer, ct);
+        ct.ThrowIfCancellationRequested();
+        return new(stream.Read(buffer.Span));
     }
 
     private static FileStream OpenManaged(string path) =>
-        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 0, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
     /// <summary>
     /// A new process holds everything its parent has open until its own program starts, so a finished file can look
@@ -133,7 +162,7 @@ internal static class SafeRead
             // writing it. Other programs take no lock, so ask the kernel about them.
             if (NativeFiles.IsLockedByAnother(handle, exclusive: false) || IsStillBeingWritten(handle, out date))
                 throw new IOException("The file is being used by another process.");
-            return new FileStream(handle, FileAccess.Read, BufferSize, isAsync: false);
+            return new FileStream(handle, FileAccess.Read, bufferSize: 0, isAsync: false);
         }
         catch
         {

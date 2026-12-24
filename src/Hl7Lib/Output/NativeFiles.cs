@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using Hl7Lib.Transfer;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hl7Lib.Output;
@@ -70,8 +72,17 @@ internal static class NativeFiles
         if (OperatingSystem.IsWindows())
         {
             const uint addFile = 2; // the only right that is certain: a file was just added here
+            const int notSupported = 1;
+            string? share = NetworkPaths.GetShareRoot(folder);
+            if (share is not null && SharesWithoutFolderFlush.ContainsKey(share)) return false;
             using var handle = Open(folder, addFile, ShareAll);
-            return !handle.IsInvalid && FlushFileBuffers(handle);
+            if (handle.IsInvalid) return false;
+            return FlushTurns.Flush(folder, () =>
+            {
+                if (FlushFileBuffers(handle)) return true;
+                if (Marshal.GetLastPInvokeError() == notSupported && share is not null) SharesWithoutFolderFlush.TryAdd(share, true);
+                return false;
+            });
         }
         if (!OperatingSystem.IsLinux()) return false;
         try
@@ -85,19 +96,55 @@ internal static class NativeFiles
         }
     }
 
+    /// <summary>
+    /// Shares for which Windows said that it cannot flush their folders; it says so for every SMB share. Opening the folder first
+    /// would take a request to the server for every file that is written.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, bool> SharesWithoutFolderFlush = new(StringComparer.OrdinalIgnoreCase);
+
+    // ----- Linux: who is it? -----
+
+    private sealed record Account(uint Id, string Name);
+
+    private static Account? s_account;
+
+    /// <summary>
+    /// The name of the account the process runs as. .NET reads the system's list of accounts each time it is asked, which can
+    /// even mean asking a server, so the name is kept for as long as the process has the same account.
+    /// </summary>
+    public static string LinuxAccount()
+    {
+        if (!OperatingSystem.IsLinux()) return Environment.UserName;
+        try
+        {
+            uint id = geteuid();
+            if (s_account is { } known && known.Id == id) return known.Name;
+            string name = Environment.UserName;
+            s_account = new(id, name);
+            return name;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return Environment.UserName; // no C library to ask
+        }
+    }
+
     // ----- Linux: which file is it? -----
 
     /// <summary>What tells a file from every other file, whatever it is called.</summary>
-    private readonly record struct FileStatus(ulong Number, ulong Device);
+    internal readonly record struct FileStatus(ulong Number, ulong Device);
 
-    /// <summary>Linux only: something that is equal for two paths only if they lead to the same file. Null when that cannot be told.</summary>
-    public static object? Identity(string path, bool askServer = false) => OperatingSystem.IsLinux() ? Status(path, askServer: askServer) : null;
+    /// <summary>Linux only: what tells an open file from every other one, or null when that cannot be told.</summary>
+    public static FileStatus? IdentityOf(SafeFileHandle file) => OperatingSystem.IsLinux() ? Status(string.Empty, file) : null;
+
+    /// <summary>Linux only: what is equal for two paths only if they lead to the same file, or null when that cannot be told.</summary>
+    public static FileStatus? IdentityOf(string path, bool askServer = false) => OperatingSystem.IsLinux() ? Status(path, askServer: askServer) : null;
 
     /// <summary>True when the path no longer leads to the open file: it was deleted, or renamed and perhaps replaced. False when that cannot be told.</summary>
-    public static bool IsNoLongerAt(string path, SafeFileHandle file)
+    public static bool IsNoLongerAt(string path, FileStatus? file)
     {
         if (!OperatingSystem.IsLinux()) return false; // Windows does not allow it while the file is open
-        return Status(string.Empty, file) is { } open && Status(path) is { } now ? now != open : SafeFile.IsGone(path);
+        return file is { } open && Status(path) is { } now ? now != open : SafeFile.IsGone(path);
     }
 
     /// <summary>
@@ -254,16 +301,39 @@ internal static class NativeFiles
     [SupportedOSPlatform("windows")]
     public static void ThrowIfElsewhere(string root, string path, SafeFileHandle file)
     {
-        const uint asOpened = 8, withoutDriveLetter = 2;
-        string top = Path.GetFullPath(root);
-        using var folder = Open(top, ReadAttributes, ShareAll, followLink: true);
-        if (folder.IsInvalid) throw WindowsError(Marshal.GetLastPInvokeError(), top);
-        // Names in full need the right to list every folder above, which a network share may refuse.
-        foreach (uint form in (ReadOnlySpan<uint>)[withoutDriveLetter, withoutDriveLetter | asOpened])
+        string top = Path.GetFullPath(root), relative = Path.GetRelativePath(top, Path.GetFullPath(path));
+        // On a network share, asking where the folder is takes about as long as reading a small file. So that is done again only when
+        // the file is not in the place that was found for the file before.
+        if (s_lastRoot is { } last && last.Path == top && IsIn(last) == true) return;
+        var now = RealFolder.Of(top);
+        s_lastRoot = now;
+        if (IsIn(now) == false) throw new IOException("Symbolic links are not followed.");
+
+        bool? IsIn(RealFolder folder)
         {
-            if (NameOf(folder, form) is not { } realTop || NameOf(file, form) is not { } real) continue;
-            if (string.Equals(real, Path.Join(realTop, Path.GetRelativePath(top, Path.GetFullPath(path))), StringComparison.OrdinalIgnoreCase)) return;
-            throw new IOException("Symbolic links are not followed.");
+            foreach (var (form, realTop) in folder.Names)
+            {
+                if (realTop is not null && NameOf(file, form) is { } real)
+                    return string.Equals(real, Path.Join(realTop, relative), StringComparison.OrdinalIgnoreCase);
+            }
+            return null; // Windows cannot tell
+        }
+    }
+
+    /// <summary>The folder that a file was last read from or deleted in.</summary>
+    private static volatile RealFolder? s_lastRoot;
+
+    /// <summary>A folder and where it really is, in one or two forms.</summary>
+    private sealed record RealFolder(string Path, (uint Form, string? Name)[] Names)
+    {
+        [SupportedOSPlatform("windows")]
+        public static RealFolder Of(string path)
+        {
+            const uint asOpened = 8, withoutDriveLetter = 2;
+            using var folder = Open(path, ReadAttributes, ShareAll, followLink: true);
+            if (folder.IsInvalid) throw WindowsError(Marshal.GetLastPInvokeError(), path);
+            // Names in full need the right to list every folder above, which a network share may refuse.
+            return new(path, [(withoutDriveLetter, NameOf(folder, withoutDriveLetter)), (withoutDriveLetter | asOpened, NameOf(folder, withoutDriveLetter | asOpened))]);
         }
     }
 
@@ -356,15 +426,18 @@ internal static class NativeFiles
     public static bool IsBeingWritten(SafeFileHandle file)
     {
         const int setLease = 1024, setSignal = 10, readLock = 0, unlock = 2, ignoredSignal = 23, eAgain = 11;
-        byte[] info = new byte[512];
-        if (fstatfs(file, info) != 0 || !LeaseFileSystems.Contains((uint)BitConverter.ToUInt64(info))) return false;
-
         // While the lease is held, a program opening the file for writing would send this process SIGIO, which ends it.
         // SIGURG is ignored unless asked for. The lease is given back at once.
         if (fcntl(file, setSignal, ignoredSignal) != 0) return false;
-        if (fcntl(file, setLease, readLock) != 0) return Marshal.GetLastPInvokeError() == eAgain;
-        _ = fcntl(file, setLease, unlock);
-        return false;
+        if (fcntl(file, setLease, readLock) == 0)
+        {
+            _ = fcntl(file, setLease, unlock);
+            return false;
+        }
+        if (Marshal.GetLastPInvokeError() != eAgain) return false;
+        // Asked last: on a network share it takes another request to the server.
+        byte[] info = new byte[512];
+        return fstatfs(file, info) == 0 && LeaseFileSystems.Contains((uint)BitConverter.ToUInt64(info));
     }
 
     /// <summary>
@@ -404,6 +477,9 @@ internal static class NativeFiles
 
     [DllImport("libc", SetLastError = true)]
     private static extern int fsync(SafeFileHandle fd);
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
 
     [DllImport("libc", SetLastError = true)]
     private static extern int statx(int folder, byte[] path, int flags, uint mask, byte[] info);

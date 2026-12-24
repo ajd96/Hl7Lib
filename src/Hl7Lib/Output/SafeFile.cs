@@ -52,8 +52,8 @@ internal static class SafeFile
     private const int MaxNumberedNames = 100;
 
     /// <summary>Writes a file safely. Returns the final path, or null when skipped because the file exists.</summary>
-    public static async Task<string?> WriteAsync(string path, OverwritePolicy policy,
-        Func<Stream, CancellationToken, Task> write, CancellationToken ct, FilePermissions? permissions = null)
+    public static async Task<string?> WriteAsync(string path, OverwritePolicy policy, ReadOnlyMemory<byte> content, CancellationToken ct,
+        FilePermissions? permissions = null)
     {
         string fullPath = Path.GetFullPath(path);
         string dir = Path.GetDirectoryName(fullPath)!;
@@ -63,20 +63,43 @@ internal static class SafeFile
         if (policy == OverwritePolicy.Fail && File.Exists(fullPath)) throw AlreadyExists(fullPath);
 
         string temp = TempPathFor(fullPath);
+        string? written = null;
         try
         {
-            var fs = CreateNew(temp, permissions);
+            var fs = CreateNew(temp, permissions, bufferSize: 0);
             await using (fs.ConfigureAwait(false))
             {
-                await write(fs, ct).ConfigureAwait(false);
-                await fs.FlushAsync(ct).ConfigureAwait(false);
-                fs.Flush(flushToDisk: true);
+                await WriteAsync(fs, content, ct).ConfigureAwait(false);
+                FlushToDisk(fs, content.Length);
             }
-            return CommitTemp(temp, fullPath, policy);
+            return written = CommitTemp(temp, fullPath, policy);
         }
         finally
         {
-            TryDelete(temp);
+            if (written is null) TryDelete(temp);
+        }
+    }
+
+    /// <summary>Writes to a file that has no buffer: a small piece on this thread, see <see cref="Sources.SafeRead.SmallFile"/>.</summary>
+    public static ValueTask WriteAsync(FileStream file, ReadOnlyMemory<byte> content, CancellationToken ct)
+    {
+        if (content.Length > Sources.SafeRead.SmallFile) return file.WriteAsync(content, ct);
+        ct.ThrowIfCancellationRequested();
+        file.Write(content.Span);
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>Makes what was written to a file survive a power cut.</summary>
+    public static void FlushToDisk(FileStream file, long length)
+    {
+        // A large file takes long on any disk, and small ones should not wait for it.
+        if (length > Sources.SafeRead.SmallFile) Flush();
+        else FlushTurns.Flush(file.Name, Flush);
+
+        bool Flush()
+        {
+            file.Flush(flushToDisk: true);
+            return true;
         }
     }
 
@@ -181,7 +204,8 @@ internal static class SafeFile
     /// <summary>Renames without replacing. Returns false if the target already exists.</summary>
     private static bool TryMoveNoReplace(string source, string target)
     {
-        if (File.Exists(target)) return false;
+        // On Linux the rename itself tells at once. On Windows it does so with an exception, which takes longer than looking first.
+        if (!OperatingSystem.IsLinux() && File.Exists(target)) return false;
         try
         {
             return Move(source, target, overwrite: false);
@@ -238,7 +262,7 @@ internal static class SafeFile
     {
         var file = new FileInfo(temp);
         var (exists, length, written) = file.Exists ? (true, file.Length, file.LastWriteTimeUtc) : default;
-        object? identity = NativeFiles.Identity(temp);
+        var identity = NativeFiles.IdentityOf(temp);
         try
         {
             return rename() || IsDone();
@@ -251,7 +275,7 @@ internal static class SafeFile
         // The target could also be an older file, but a rename keeps the size, and the date or the file's number. (On an SMB share,
         // Linux gives a new file a date of its own, and the server's date later.)
         bool IsDone() => exists && IsGone(temp) && new FileInfo(target) is { Exists: true } now && now.Length == length
-            && (now.LastWriteTimeUtc == written || (identity is not null && identity.Equals(NativeFiles.Identity(target, askServer: true))));
+            && (now.LastWriteTimeUtc == written || (identity is not null && identity == NativeFiles.IdentityOf(target, askServer: true)));
     }
 
     /// <summary>Deletes a file. An error does not count when the file is gone: on a network share only the answer can get lost.</summary>

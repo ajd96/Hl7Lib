@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 
 namespace Hl7Lib;
@@ -15,10 +16,25 @@ public static class Hl7Charset
     /// (<c>ISO-8859-1</c>, <c>WINDOWS-1252</c>). Empty and <c>ASCII</c> give UTF-8, which contains ASCII.
     /// Returns null for a character set that is not supported.
     /// </summary>
-    public static Encoding? FromName(string? name)
+    // A copy, because the caller could change what it does with characters that do not fit.
+    public static Encoding? FromName(string? name) => Find(name) is { } known ? known.IsReadOnly ? known : (Encoding)known.Clone() : null;
+
+    private static readonly ConcurrentDictionary<int, Encoding> Known = new();
+
+    /// <summary>The same as <see cref="FromName"/>, but shared by everyone: only for use inside this library.</summary>
+    internal static Encoding? Find(string? name)
     {
-        string key = string.Concat((name ?? string.Empty).Where(char.IsLetterOrDigit)).ToUpperInvariant();
-        if (key.StartsWith("ISO8859", StringComparison.Ordinal)) key = key[3..];
+        // Letters and digits only, in upper case. No name below has more than 14 of them.
+        Span<char> letters = stackalloc char[14];
+        int length = 0;
+        foreach (char c in name.AsSpan())
+        {
+            if (!char.IsLetterOrDigit(c)) continue;
+            if (length == letters.Length) return null;
+            letters[length++] = char.ToUpperInvariant(c);
+        }
+        ReadOnlySpan<char> key = letters[..length];
+        if (key.StartsWith("ISO8859")) key = key[3..];
         int codePage = key switch
         {
             "" or "ASCII" or "USASCII" or "ISOIR6" or "UNICODE" or "UNICODEUTF8" or "UTF8" => 65001,
@@ -34,8 +50,8 @@ public static class Hl7Charset
         {
             0 => null,
             65001 => StrictUtf8,
-            28591 => Strict(Encoding.Latin1),
-            _ => CodePagesEncodingProvider.Instance.GetEncoding(codePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback),
+            _ => Known.GetOrAdd(codePage, static page => page == 28591 ? Strict(Encoding.Latin1)
+                : CodePagesEncodingProvider.Instance.GetEncoding(page, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)!),
         };
     }
 
@@ -138,9 +154,12 @@ public static class Hl7Charset
         }
     }
 
+    private static readonly Encoding[] WithByteOrderMark =
+        [new UTF8Encoding(true), new UTF32Encoding(false, true), new UnicodeEncoding(false, true), new UnicodeEncoding(true, true)];
+
     private static Encoding? FromByteOrderMark(ReadOnlySpan<byte> bytes)
     {
-        foreach (var candidate in new Encoding[] { new UTF8Encoding(true), new UTF32Encoding(false, true), new UnicodeEncoding(false, true), new UnicodeEncoding(true, true) })
+        foreach (var candidate in WithByteOrderMark)
         {
             if (bytes.StartsWith(candidate.Preamble)) return candidate;
         }
@@ -155,25 +174,29 @@ public static class Hl7Charset
     public static byte[] Encode(string messageText, Encoding? encoding = null)
     {
         ArgumentNullException.ThrowIfNull(messageText);
-        string name = encoding?.WebName ?? string.Empty;
-        if (encoding is null)
+        Encoding strict;
+        if (encoding is not null)
+        {
+            strict = Strict(encoding);
+        }
+        else
         {
             // Reading would refuse it, so do not write it as if all were well.
             if (HasIso2022Escape(messageText))
                 throw new Hl7Exception("The message has ISO 2022 escape sequences (the ESC character), which cannot be read back by default. Set TextEncoding to write it (e.g. iso-2022-jp).");
             if (Ascii.IsValid(messageText)) return Encoding.ASCII.GetBytes(messageText);
             int end = messageText.AsSpan().IndexOfAny('\r', '\n');
-            name = messageText.StartsWith("MSH", StringComparison.Ordinal) ? DeclaredIn(end < 0 ? messageText : messageText[..end]) : string.Empty;
-            encoding = FromName(name)
+            string name = messageText.StartsWith("MSH", StringComparison.Ordinal) ? DeclaredIn(messageText.AsSpan(0, end < 0 ? messageText.Length : end)) : string.Empty;
+            strict = Find(name)
                 ?? throw new Hl7Exception("MSH-18 declares a character set that is not supported. Set TextEncoding to choose one.");
         }
         try
         {
-            if (encoding.CodePage == Greek)
+            if (strict.CodePage == Greek)
             {
                 foreach (var (dotNet, current) in GreekCorrections) messageText = messageText.Replace(current, dotNet);
             }
-            return Strict(encoding).GetBytes(messageText);
+            return strict.GetBytes(messageText);
         }
         catch (EncoderFallbackException)
         {
@@ -195,16 +218,11 @@ public static class Hl7Charset
         {
             foreach (string candidate in MultiByteCharsets)
             {
-                var encoding = FromName(candidate)!;
-                try
-                {
-                    string name = DeclaredIn(encoding.GetString(mshLine));
-                    if (name.Length > 0 && FromName(name)?.CodePage == encoding.CodePage) return name;
-                }
-                catch (DecoderFallbackException)
-                {
-                    // Not this character set.
-                }
+                var encoding = Marking(Find(candidate)!);
+                string line = encoding.GetString(mshLine);
+                if (line.Contains(NotACharacter)) continue; // not this character set
+                string name = DeclaredIn(line);
+                if (name.Length > 0 && Find(name)?.CodePage == encoding.CodePage) return name;
             }
         }
         return DeclaredIn(Encoding.Latin1.GetString(mshLine));
@@ -226,7 +244,7 @@ public static class Hl7Charset
     }
 
     /// <summary>The first character set named in MSH-18 of a header line.</summary>
-    internal static string DeclaredIn(string mshLine)
+    internal static string DeclaredIn(ReadOnlySpan<char> mshLine)
     {
         if (mshLine.Length < 8) return string.Empty;
         var field = RawText.Part(mshLine, mshLine[3], 18); // MSH-1 is the separator itself, so MSH-18 is the 18th part
@@ -253,7 +271,7 @@ public static class Hl7Charset
         if (Hl7Parser.ByteOrderMarkLength(bytes) is > 0 and var mark) return GetString(StrictUtf8, bytes[mark..], StrictUtf8.WebName);
         if (HasIso2022Escape(bytes)) throw Iso2022NotSupported();
         if (Ascii.IsValid(bytes)) return Encoding.ASCII.GetString(bytes);
-        var encoding = FromName(charset)
+        var encoding = Find(charset)
             ?? throw new Hl7ParseException("MSH-18 declares a character set that is not supported. Pass the encoding explicitly to read this file.");
         return GetString(encoding, bytes, encoding.WebName);
     }
@@ -291,19 +309,22 @@ public static class Hl7Charset
     internal static string? DecodeOrNull(Encoding strict, ReadOnlySpan<byte> bytes)
     {
         if (strict.CodePage == StrictUtf8.CodePage) return System.Text.Unicode.Utf8.IsValid(bytes) ? Encoding.UTF8.GetString(bytes) : null;
-        // This character never occurs in text, so it can only mean that something could not be decoded.
-        const char invalid = '\uFFFF';
-        var marking = Marking.GetOrAdd(strict.CodePage, static (_, strict) =>
-        {
-            var copy = (Encoding)strict.Clone();
-            copy.DecoderFallback = new DecoderReplacementFallback(invalid.ToString());
-            return copy;
-        }, strict);
-        string text = marking.GetString(bytes);
-        return text.Contains(invalid) ? null : Corrected(text, strict.CodePage);
+        string text = Marking(strict).GetString(bytes);
+        return text.Contains(NotACharacter) ? null : Corrected(text, strict.CodePage);
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, Encoding> Marking = new();
+    /// <summary>This character never occurs in text, so it can only mean that something could not be decoded.</summary>
+    private const char NotACharacter = '\uFFFF';
+
+    private static readonly ConcurrentDictionary<int, Encoding> MarkingEncodings = new();
+
+    /// <summary>The same encoding, but it gives <see cref="NotACharacter"/> for bytes that are not valid instead of an exception.</summary>
+    private static Encoding Marking(Encoding strict) => MarkingEncodings.GetOrAdd(strict.CodePage, static (_, strict) =>
+    {
+        var copy = (Encoding)strict.Clone();
+        copy.DecoderFallback = new DecoderReplacementFallback(NotACharacter.ToString());
+        return copy;
+    }, strict);
 
     /// <summary>The text with current characters in place of outdated ones, or null when it holds a character that stands for undefined bytes.</summary>
     private static string? Corrected(string text, int codePage)

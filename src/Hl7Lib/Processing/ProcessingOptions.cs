@@ -60,7 +60,7 @@ public sealed class ValidationOptions
     /// </summary>
     public IHl7Validator? Validator { get; set; }
 
-    /// <summary>Default: <see cref="ValidationStage.Both"/>.</summary>
+    /// <summary>Default: <see cref="ValidationStage.Both"/>. In a run without a modification, each message is checked once.</summary>
     public ValidationStage When { get; set; } = ValidationStage.Both;
 
     /// <summary>What happens to a message that fails validation or cannot be parsed. Default: <see cref="FailureAction.Skip"/>.</summary>

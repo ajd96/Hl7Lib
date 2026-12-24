@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -46,6 +47,7 @@ public sealed class NetworkShareConnection : IDisposable
     private const int ResourceTypeDisk = 1;
     private const int ErrorSessionCredentialConflict = 1219;
     private const int ErrorAlreadyAssigned = 85;
+    private static readonly TimeSpan ConflictMayPass = TimeSpan.FromMilliseconds(500);
 
     /// <summary>
     /// How many connections of this program use each share. Windows keeps only one per share and account, so closing it for
@@ -76,10 +78,17 @@ public sealed class NetworkShareConnection : IDisposable
         var resource = new NetResource { dwType = ResourceTypeDisk, lpRemoteName = root };
         var uses = InUse.GetOrAdd(root, _ => new Uses());
         int result;
-        lock (uses)
+        var clock = Stopwatch.StartNew();
+        while (true)
         {
-            result = WNetAddConnection2(ref resource, credential.Password, credential.UserName, 0);
-            if (result is 0 or ErrorAlreadyAssigned) uses.Count++;
+            lock (uses)
+            {
+                result = WNetAddConnection2(ref resource, credential.Password, credential.UserName, 0);
+                if (result is 0 or ErrorAlreadyAssigned) uses.Count++;
+            }
+            // For some milliseconds after a wrong password, Windows 11 takes the right one for a second account.
+            if (result != ErrorSessionCredentialConflict || clock.Elapsed > ConflictMayPass) break;
+            Thread.Sleep(50);
         }
         if (result == ErrorSessionCredentialConflict)
             throw new Hl7Exception(
